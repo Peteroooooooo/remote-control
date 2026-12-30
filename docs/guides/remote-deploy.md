@@ -1,35 +1,28 @@
 # 批量部署与远程运维
 
-面向多台 **Windows 被控电脑**的统一装机与日常维护：主控端发一份配置或批量码，被控电脑装完自动上线入组（权限严格**单向**，被控端不能反控主控端），后续改配置、换中转、升级软件全部在主控端远程完成。
+本指南供有权管理目标电脑的人员使用。操作前先核对主控身份、目标设备、所需权限和有效期。设备显示在线或出现在列表中，不代表它已授权本机远程管理。
 
 ---
 
-## 一、开启运维界面（默认隐藏）
+## 一、找到运维界面
 
-在主控端运行以下命令开启设置页的批量部署面板和右键「远程配置」（即时生效，无需重启）：
+打开 **设置**，在 **关于** 下方点 **高级 · 批量部署与运维 ›**，进入批量部署与远程运维。单台电脑可从设备卡片右键打开 **远程配置**；是否接受读取和修改，由目标电脑上的授权记录决定。
 
-```powershell
-remote-control.exe set fleet on     # 显示运维界面
-remote-control.exe set fleet off    # 隐藏界面（命令行照常可用）
-```
-
-![远程运维与批量部署设置面板](images/fleet-deploy-settings.png)
-
-> 未开启时，依然可以在设备右键菜单点「远程升级」，或在远控里点「立即更新」。
+批量码和含码的 `deploy.toml` 都是凭据，不要贴进工单、群聊或日志。作废批量码只阻止新的入组；要终止已入组主控的访问，还需在目标电脑撤销该主控。
 
 ---
 
 ## 二、批量部署新电脑
 
-### 方式 1：导出 `deploy.toml`（发给他人双击安装）
+### 方式 1：导出 `deploy.toml`（Windows）
 
-1. 主控端打开 **设置 → 远程运维与批量部署**，按需勾选 **仅被控模式** 和 **安装后台服务**，点 **导出 `deploy.toml`**（保存在 `%LOCALAPPDATA%\remote-control\deploy-export\deploy.toml`，自动填入批量码与当前中转）。
-2. 将 `remote-control.exe` 与 `deploy.toml` 放进同一文件夹发给目标电脑，双击 `remote-control.exe` 即可自动完成配置、安装服务并上线入组。
+1. 主控端打开上文的批量部署面板，在 **目标系统** 选 **Windows**，按需勾选 **仅被控模式** 和 **安装后台服务**，点 **导出 `deploy.toml`**（保存在 `%LOCALAPPDATA%\remote-control\deploy-export\deploy.toml`，自动填入批量码与当前中转）。
+2. 由目标电脑管理员核对 `deploy.toml` 中的主控、权限和服务选项后，再运行同目录下的 `remote-control.exe`。配置会在启动时应用，不是只读预览。
 3. 生效后原 `deploy.toml` 会自动删除，同目录仅保留不含任何凭据的 `deploy.toml.applied` 完成回执（可直接删掉）。
 
-### 方式 2：复制 PowerShell 一键命令
+### 方式 2：复制一键部署命令（Windows / macOS / Linux）
 
-在主控端点击 **复制 PowerShell 命令**，到目标电脑的管理员 PowerShell（程序所在目录）粘贴执行。命令通过临时文件完成配置并在结束后自动清理，不留残留文件。
+在主控端选择目标系统（**Windows** / **macOS** / **Linux 桌面** / **Linux 无头**），点击 **复制 PowerShell 命令**（Windows）或 **复制终端命令**（macOS / Linux），到目标电脑的对应终端粘贴执行（Windows 需在程序所在目录用管理员 PowerShell；macOS / Linux 在终端执行）。命令会自动清理临时配置文件，但剪贴板、终端历史或屏幕录制仍可能保留批量码。请勿将命令发到群聊或粘贴在共享终端中。
 
 ### 方式 3：命令行 / 脚本部署
 
@@ -56,7 +49,7 @@ remote-control.exe install-service
 
 ### 远程改配置与统一换中转
 
-- **统一换中转**：主控端 **设置 → 自建中转** 配好新中转，点 **同步到全部在线设备**。
+- **统一换中转**：先在主控端 **设置 → 自建中转** 配好列表，再到运维面板的 **批量同步中转配置** 点 **同步到全部在线设备**。看完成提示里的成功和失败台数；部分失败不等于全部生效。
 - **改单台配置**：设备卡片右键 → **远程配置**，可开关公网辅助、局域网发现、开机上线、锁屏控制、插电防休眠、仅被控模式，或同步本机中转。
 
 ### 更换或增删主控电脑
@@ -76,10 +69,17 @@ remote-control.exe set revoke <旧主控的64位ID>
 
 ### 远程升级
 
-- **主控端推送**：单台在线设备右键 → **远程升级**；批量升级在 **设置 → 远程运维与批量部署 → 升级旧版设备**（仅手动触发、不弹窗打扰，升级失败自动回滚）。
+- **主控端推送**：单台在线设备右键 → **远程升级**；批量升级在运维面板的 **升级旧版设备**（仅手动触发、不弹窗打扰，升级失败自动回滚）。
 - **远控中更新**：在被控电脑的 **设置 → 关于 → 检查更新 → 立即更新**，重启后自动重连（最长等待 45 秒）。
 - **旧版（0.57 / 1.0.4 等）首次升级**：在远程终端执行 `& "C:\路径\remote-control.exe" update -y`，升完后即可走界面操作。
-- **UAC 说明**：程序放在 `C:\Program Files` 等受保护目录时建议安装后台服务，否则远控中无法点击 UAC 弹窗。
+- **Windows UAC**：需要提升权限时，由有权的人员在目标电脑本地批准。服务运行、屏幕上出现提示，都不代表已批准。
+
+### 各平台的本机检查
+
+- **Windows**：在程序所在目录用 PowerShell 执行 `.\remote-control.exe --version`。核对版本与目标后再检查配置文件中的主控、权限和后台启动选项。
+- **macOS**：用 `"/Applications/Remote Control.app/Contents/MacOS/remote-control" --version` 核对应用。用户级 LaunchAgent 只负责登录后启动，不授予 TCC 权限。仅观看时在目标 Mac 的 **系统设置 → 隐私与安全性 → 录屏与系统录音** 授权；需要键鼠输入才开启 **辅助功能**。系统提示需重新打开时，请退出并重新打开应用。
+- **Linux 桌面**：用 `remote-control --version` 核对已安装的版本。现代桌面包的 Wayland 画面采集依赖 PipeWire 和桌面 Portal；共享来源由目标会话选择。会话关闭或拒绝共享时，应由本机用户重新授权。legacy 桌面包仅支持 X11 被控。
+- **Linux 无头**：便携包解压后可用 `./remote-control --help` 核对可用子命令；此包不提供图形桌面或屏幕采集。若由 systemd 管理，请核对实际单元、运行用户与状态；systemd 显示运行不等于有桌面或有桌面授权。
 
 ---
 
@@ -111,14 +111,14 @@ relays = [
 ]
 relay_primary = true
 
-# 开关项（省略按默认）
+# 示例不授予锁屏控制或 AI 管理权限，请逐项核对
 public_relays = false
 lan_visible = true
 boot_online = true
-lock_control = true
+lock_control = false
 stay_awake = true
 host_only = true
-ai_admin = true
+ai_admin = false
 
 # 部署动作
 install_service = true
@@ -138,7 +138,6 @@ remote-control.exe code --batch --revoke
 remote-control.exe deploy --config .\deploy.toml [--no-service]
 remote-control.exe set relay rcr1… public off host-only on allow <rcb1…>
 remote-control.exe set revoke <旧主控ID>
-remote-control.exe set fleet on
 
 # 后台服务与升级
 remote-control.exe install-service / uninstall-service / service-status
@@ -157,7 +156,7 @@ remote-control.exe ctl admin-trigger-update <目标设备ID>
 | 问题 | 原因 | 处理方式 |
 | :--- | :--- | :--- |
 | 部署后主控列表没出现该电脑 | 批量码过期/满额/已作废，或跨网漏填 `rcr1…` 中转码 | 主控重新生成批量码，并确认配置含自建中转码 |
-| 远程升级或改配置提示「无权限」 | 对方未将本机设为「我的设备」 | 在对方设为「我的设备」，或重新用 `deploy.toml` / `set allow` 授权 |
+| 远程管理提示「无权限」 | 目标电脑没有授权当前主控 | 在目标电脑核对主控身份与现有授权；若不需要后台管理，保留拒绝，不要为消除提示而扩大权限 |
 | 克隆后的电脑互相顶下线 | 系统母盘打包了 `device.key` | 删除 `%APPDATA%\remote-control\device.key` 后重启服务 |
 | 在线但无版本号、远程管理超时 | 对方仍为旧版本 | 在远程终端执行一次 `remote-control.exe update -y` |
 | 本机隔离测试不想影响现有服务 | 默认共用 `%APPDATA%\remote-control\device.key` | 加 `--key C:\Temp\test\device.key`（部署加 `--no-service`，大厅加 `--own-node`） |

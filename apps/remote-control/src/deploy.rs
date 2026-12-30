@@ -7,6 +7,7 @@
 //! for zero-touch provisioning with manual-only update policy.
 
 use std::path::{Path, PathBuf};
+#[cfg(feature = "desktop")]
 use std::process::Command;
 use std::time::Duration;
 
@@ -19,15 +20,17 @@ use rc_ident::{
     relay_code::RelayCode,
 };
 
+#[cfg(win_mac_desktop)]
+use crate::log;
 use crate::{
     batch::{self, PendingEnrolls},
-    log, net,
+    net,
     store::{self, Settings, Store},
 };
 
 #[derive(Args)]
 pub struct DeployArgs {
-    /// Path to deploy.toml (default: deploy.toml next to remote-control.exe).
+    /// Path to deploy.toml (required on Unix; Windows defaults to the file next to the executable).
     #[arg(short = 'c', long)]
     pub config: Option<PathBuf>,
     /// Override device key path (default: device.key in the current user's app data directory).
@@ -111,6 +114,7 @@ fn unquote(raw: &str) -> String {
                 match chars.next() {
                     Some('n') => out.push('\n'),
                     Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
                     Some('"') => out.push('"'),
                     Some('\\') => out.push('\\'),
                     Some(other) => {
@@ -184,7 +188,10 @@ fn parse_string_list(raw: &str) -> Result<Vec<String>> {
 
 /// Parses a `deploy.toml` document (subset of TOML: strings, booleans, string arrays, `#` comments).
 pub fn parse_deploy_toml(text: &str) -> Result<DeployConfig> {
-    let mut cfg = DeployConfig::default();
+    parse_config(text, DeployConfig::default())
+}
+
+fn parse_config(text: &str, mut cfg: DeployConfig) -> Result<DeployConfig> {
     let mut lines = text.trim_start_matches('\u{feff}').lines().peekable();
     while let Some(raw_line) = lines.next() {
         let line = strip_comment(raw_line).trim();
@@ -230,7 +237,8 @@ pub fn parse_deploy_toml(text: &str) -> Result<DeployConfig> {
 }
 
 fn quote(s: &str) -> String {
-    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"")
+        .replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t");
     format!("\"{escaped}\"")
 }
 
@@ -278,6 +286,7 @@ pub fn render_deploy_toml(cfg: &DeployConfig) -> String {
 }
 
 /// The export belongs to the controller, not its next startup's bootstrap.
+#[cfg(feature = "desktop")]
 pub fn export_config(cfg: &DeployConfig) -> Result<PathBuf> {
     #[cfg(windows)]
     let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")
@@ -285,7 +294,7 @@ pub fn export_config(cfg: &DeployConfig) -> Result<PathBuf> {
     #[cfg(unix)]
     let base = crate::service::user_data_dir();
     let path = base.join("deploy-export").join("deploy.toml");
-    let exe = crate::install::live_exe()?;
+    let exe = live_exe()?;
     if exe.parent().and_then(|p| p.canonicalize().ok()).zip(path.parent().and_then(|p| p.canonicalize().ok()))
         .is_some_and(|(a, b)| a == b)
     {
@@ -295,10 +304,63 @@ pub fn export_config(cfg: &DeployConfig) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Use a private, one-use temp file; never leave a live bootstrap beside the executable.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DeployTarget { Windows, MacOs, LinuxDesktop, LinuxHeadless }
+
+impl DeployTarget {
+    #[cfg(feature = "desktop")]
+    pub fn current_host() -> Self {
+        if cfg!(windows) { Self::Windows }
+        else if cfg!(target_os = "macos") { Self::MacOs }
+        else if cfg!(feature = "desktop") { Self::LinuxDesktop }
+        else { Self::LinuxHeadless }
+    }
+}
+
+// The payload is TOML data, never PowerShell source.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let [a, b, c] = [chunk[0], chunk.get(1).copied().unwrap_or(0), chunk.get(2).copied().unwrap_or(0)];
+        out.push(ALPHABET[(a >> 2) as usize] as char);
+        out.push(ALPHABET[((a & 3) << 4 | b >> 4) as usize] as char);
+        out.push(if chunk.len() > 1 { ALPHABET[((b & 15) << 2 | c >> 6) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { ALPHABET[(c & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// Render an explicit local CLI invocation; an export must never bootstrap the controller.
 pub fn render_powershell_command(cfg: &DeployConfig) -> String {
-    let toml = render_deploy_toml(cfg);
-    format!("$cfg = @'\n{toml}'@\n$p = New-TemporaryFile -ErrorAction Stop\ntry {{\n  Set-Content -Encoding UTF8 -LiteralPath $p.FullName -Value $cfg -ErrorAction Stop\n  $proc = Start-Process -FilePath '.\\remote-control.exe' -ArgumentList ('deploy --config \"' + $p.FullName + '\"') -PassThru -ErrorAction Stop\n  $proc.WaitForExit()\n  if ($proc.ExitCode -ne 0) {{ throw \"Deployment failed ($($proc.ExitCode))\" }}\n}} finally {{ Remove-Item -LiteralPath $p.FullName -Force }}")
+    let payload = base64(render_deploy_toml(cfg).as_bytes());
+    // Piping the GUI-subsystem executable makes even an interactive PowerShell wait.
+    format!(r#"& {{ $ErrorActionPreference = 'Stop'; $p = New-TemporaryFile; try {{ $acl = [Security.AccessControl.FileSecurity]::new(); $acl.SetAccessRuleProtection($true, $false); $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.WindowsIdentity]::GetCurrent().User, 'FullControl', 'Allow')); Set-Acl -LiteralPath $p.FullName -AclObject $acl; [IO.File]::WriteAllBytes($p.FullName, [Convert]::FromBase64String('{payload}')); & '.\remote-control.exe' deploy --config $p.FullName | Out-Host; if ($LASTEXITCODE -ne 0) {{ throw "Deployment failed ($LASTEXITCODE)" }} }} finally {{ Remove-Item -LiteralPath $p.FullName -Force }} }}"#)
+}
+
+pub fn render_posix_command(cfg: &DeployConfig, target: DeployTarget) -> String {
+    let bin = if target == DeployTarget::MacOs { r#""/Applications/Remote Control.app/Contents/MacOS/remote-control""# } else { "remote-control" };
+    let lines = render_deploy_toml(cfg).lines()
+        .map(|line| format!("'{}'", line.replace('\'', "'\\''")))
+        .collect::<Vec<_>>().join(" ");
+    // Keep the trap local to this invocation, not the operator's interactive shell.
+    format!(r#"(f=$(mktemp "${{TMPDIR:-/tmp}}/rc.XXXXXX") && trap 'rm -f "$f"' EXIT && chmod 600 "$f" && printf '%s\n' {lines} > "$f" && {bin} deploy --config "$f")"#)
+}
+
+pub fn render_command(cfg: &DeployConfig, target: DeployTarget) -> String {
+    match target {
+        DeployTarget::Windows => render_powershell_command(cfg),
+        _ => render_posix_command(cfg, target),
+    }
+}
+
+#[cfg(any(windows, feature = "desktop"))]
+fn live_exe() -> Result<PathBuf> {
+    #[cfg(win_mac_desktop)]
+    let exe = crate::install::live_exe();
+    #[cfg(not(win_mac_desktop))]
+    let exe = std::env::current_exe();
+    exe.context("locate current executable")
 }
 
 fn find_to_relays(find: Find) -> Vec<RelayUrl> {
@@ -349,6 +411,7 @@ fn parse_relay_entry(raw: &str) -> Result<Vec<RelayUrl>> {
 const ACTIVE_NODE_HINT: &str = "close the active lobby/host before file deployment, or use online set allow";
 
 /// Only the service holding this identity may be paused, and only if its local protocol matches.
+#[cfg(any(windows, test))]
 fn check_deploy_service(id: EndpointId, mut request: impl FnMut(&str) -> Result<String>) -> Result<()> {
     let reply = request("peek").context(ACTIVE_NODE_HINT)?;
     if !reply.starts_with(&format!("ok\tme\t{id}\t1\t")) {
@@ -380,7 +443,10 @@ pub fn apply_config(cfg: &DeployConfig, key_path: &Path) -> Result<ApplySummary>
         persist_config(cfg, key_path, device_id, entries, relay_groups)
     };
     match net::IdLock::acquire(key_path, Duration::ZERO) {
-        Ok(_lock) => return apply(),
+        Ok(_lock) => apply(),
+        #[cfg(not(windows))]
+        Err(lock_error) => Err(lock_error.context(ACTIVE_NODE_HINT)),
+        #[cfg(windows)]
         Err(lock_error) => {
             // Never interrupt an active lobby or an unrelated service. Only
             // pause the service pipe that advertises this exact device ID.
@@ -393,24 +459,26 @@ pub fn apply_config(cfg: &DeployConfig, key_path: &Path) -> Result<ApplySummary>
             };
             check_deploy_service(id, |cmd| crate::pipe::call(crate::node::PIPE, cmd, Duration::from_secs(1)))
                 .map_err(|e| lock_error.context(e))?;
+
+            // Even a failed stop may already have signaled the service. Always
+            // attempt to restart it, including failed configuration writes.
+            let applied = (|| {
+                crate::install::stop_service_now()?;
+                let _lock = net::IdLock::acquire(key_path, Duration::from_secs(3))?;
+                apply()
+            })();
+            let restart = crate::install::start_service().and_then(|_| ensure_running());
+            match (applied, restart) {
+                (Ok(summary), Ok(())) => Ok(summary),
+                (Err(e), Ok(())) => Err(e),
+                (Ok(_), Err(e)) => Err(e.context("deployment written, but the previous service did not restart")),
+                (Err(e), Err(r)) => Err(anyhow::anyhow!("deployment failed: {e:#}; restoring the previous service also failed: {r:#}")),
+            }
         }
-    }
-    // Even a failed stop may already have signaled the service. Always
-    // attempt to restart it, including failed configuration writes.
-    let applied = (|| {
-        crate::install::stop_service_now()?;
-        let _lock = net::IdLock::acquire(key_path, Duration::from_secs(3))?;
-        apply()
-    })();
-    let restart = crate::install::start_service().and_then(|_| ensure_running());
-    match (applied, restart) {
-        (Ok(summary), Ok(())) => Ok(summary),
-        (Err(e), Ok(())) => Err(e),
-        (Ok(_), Err(e)) => Err(e.context("deployment written, but the previous service did not restart")),
-        (Err(e), Err(r)) => Err(anyhow::anyhow!("deployment failed: {e:#}; restoring the previous service also failed: {r:#}")),
     }
 }
 
+#[cfg(windows)]
 pub(super) fn ensure_running() -> Result<()> {
     for _ in 0..25 {
         if crate::install::service_running() == Some(true) { return Ok(()); }
@@ -507,15 +575,27 @@ fn persist_config(cfg: &DeployConfig, key_path: &Path, device_id: EndpointId, en
 pub fn run_cli(args: DeployArgs) -> Result<()> {
     let config_path = match args.config {
         Some(p) => p,
-        None => {
-            let exe = crate::install::live_exe().context("locate current executable")?;
-            exe.with_file_name("deploy.toml")
-        }
+        #[cfg(windows)]
+        None => live_exe()?.with_file_name("deploy.toml"),
+        #[cfg(not(windows))]
+        None => bail!("explicit local deployment requires --config PATH"),
     };
     let text = std::fs::read_to_string(&config_path)
         .with_context(|| format!("read {}", config_path.display()))?;
+    #[cfg(windows)]
     let mut cfg = parse_deploy_toml(&text)?;
+    // An omitted Unix lifecycle option is not a request to change the user's login items.
+    #[cfg(not(windows))]
+    let mut cfg = parse_config(&text, DeployConfig { install_service: false, boot_online: None, lock_control: None, stay_awake: None, ..DeployConfig::default() })?;
     cfg.install_service &= !args.no_service;
+    #[cfg(feature = "desktop")]
+    let default_identity = args.key.is_none();
+    #[cfg(target_os = "macos")]
+    let mac_boot = default_identity.then(|| {
+        if cfg.install_service || cfg.boot_online == Some(true) { Some(true) }
+        else if cfg.boot_online == Some(false) { Some(false) }
+        else { None }
+    }).flatten();
     let key_path = args.key.unwrap_or_else(net::default_key_path);
     let summary = apply_config(&cfg, &key_path)?;
 
@@ -526,25 +606,45 @@ pub fn run_cli(args: DeployArgs) -> Result<()> {
         summary.relay_count
     );
 
+    #[cfg(windows)]
     if cfg.install_service {
         println!("Installing background service...");
         crate::install::install(&[], Some(&key_path), None)?;
         ensure_running().context("deployment configured, but service startup failed")?;
     }
 
-    if cfg.open_lobby {
-        let exe = crate::install::live_exe().context("locate current executable")?;
+    #[cfg(target_os = "macos")]
+    if let Some(on) = mac_boot {
+        crate::install::set_auto_start(on)?;
+    }
+    #[cfg(linux_desktop)]
+    {
+        if cfg.install_service {
+            println!("No system service was installed; Linux desktop uses per-user login autostart.");
+        }
+        if default_identity && let Some(on) = cfg.boot_online {
+            crate::install::set_auto_start(on)?;
+        }
+    }
+    #[cfg(all(target_os = "linux", not(feature = "desktop")))]
+    println!("For a systemd-managed headless host, configure StateDirectory= and RuntimeDirectory= in your unit; no service was installed.");
+
+    #[cfg(feature = "desktop")]
+    if default_identity && cfg.open_lobby {
+        let exe = live_exe()?;
         Command::new(&exe).spawn().context("launch lobby")?;
     }
     Ok(())
 }
 
 /// Bind acknowledgment to the configuration read before a possibly long UAC prompt.
+#[cfg(any(win_mac_desktop, test))]
 pub struct DeployReceipt {
     path: PathBuf,
     input: String,
 }
 
+#[cfg(any(win_mac_desktop, test))]
 impl DeployReceipt {
     #[cfg(not(windows))]
     pub fn finish(self) -> Result<()> {
@@ -591,6 +691,7 @@ impl DeployReceipt {
     }
 }
 
+#[cfg(win_mac_desktop)]
 pub struct AdjacentDeployOutcome {
     pub after_elevation: Option<DeployReceipt>,
     pub open_lobby: bool,
@@ -598,24 +699,30 @@ pub struct AdjacentDeployOutcome {
 
 /// Consume an adjacent bootstrap only once requested local setup succeeds.
 /// Enrollment itself may remain pending while the controller is offline.
+#[cfg(win_mac_desktop)]
 pub fn maybe_apply_adjacent_deploy_toml(key: &Path) -> Option<AdjacentDeployOutcome> {
     let path = crate::install::live_exe().ok()?.with_file_name("deploy.toml");
     if !path.exists() { return None; }
     let run = || -> Result<AdjacentDeployOutcome> {
         let input = std::fs::read_to_string(&path)?;
+        #[cfg(windows)]
         let cfg = parse_deploy_toml(&input)?;
+        #[cfg(not(windows))]
+        let cfg = parse_config(&input, DeployConfig { install_service: false, boot_online: None, lock_control: None, stay_awake: None, ..DeployConfig::default() })?;
         let summary = apply_config(&cfg, key)?;
         let receipt = DeployReceipt { path, input };
+        #[cfg(windows)]
         if cfg.install_service {
-            #[cfg(windows)]
             let is_admin = unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool();
-            #[cfg(not(windows))]
-            let is_admin = unsafe { libc::geteuid() } == 0;
             if !is_admin {
                 return Ok(AdjacentDeployOutcome { after_elevation: Some(receipt), open_lobby: cfg.open_lobby });
             }
             crate::install::install(&[], Some(key), None)?;
             ensure_running().context("installed service did not start")?;
+        }
+        #[cfg(target_os = "macos")]
+        if cfg.install_service || cfg.boot_online == Some(true) {
+            crate::install::set_auto_start(true)?;
         }
         receipt.finish()?;
         log!("Deployment configured ({} controller(s), {} relay(s)); batch enrollment is acknowledged separately",
@@ -659,6 +766,57 @@ mod tests {
                 assert!(result.unwrap_err().to_string().contains("local IPC version mismatch"));
             }
         }
+    }
+
+    fn quoting_fixture() -> DeployConfig {
+        DeployConfig { name: Some("中文 A's \"B\" \\path\tand\nline\r$(x)".into()), ..DeployConfig::default() }
+    }
+
+    #[test]
+    fn command_renderers_quote_data_and_dispatch() {
+        let cfg = quoting_fixture();
+        let toml = render_deploy_toml(&cfg);
+        assert_eq!(parse_deploy_toml(&toml).unwrap(), cfg);
+        for (input, encoded) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("中文", "5Lit5paH")] {
+            assert_eq!(base64(input.as_bytes()), encoded);
+        }
+        let ps = render_powershell_command(&cfg);
+        assert!(ps.contains(&format!("FromBase64String('{}')", base64(toml.as_bytes()))));
+        assert!(ps.contains("deploy --config $p.FullName | Out-Host") && ps.contains("$LASTEXITCODE"));
+        assert!(ps.contains("finally { Remove-Item -LiteralPath $p.FullName -Force }"));
+        assert!(!ps.contains(['\r', '\n']) && !ps.contains("$(x)"));
+        assert_eq!(render_command(&cfg, DeployTarget::Windows), ps);
+        for target in [DeployTarget::MacOs, DeployTarget::LinuxDesktop, DeployTarget::LinuxHeadless] {
+            let cmd = render_posix_command(&cfg, target);
+            assert!(!cmd.contains(['\r', '\n']) && cmd.contains("'\\''") && cmd.contains("chmod 600"));
+            assert_eq!(cmd.contains("\"/Applications/Remote Control.app/Contents/MacOS/remote-control\""), target == DeployTarget::MacOs);
+            assert_eq!(render_command(&cfg, target), cmd);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_sh_preserves_exact_utf8_and_cleans_on_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rc-render-sh-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("remote-control");
+        std::fs::write(&exe, b"#!/bin/sh\n[ \"$#\" = 3 ] && [ \"$1\" = deploy ] && [ \"$2\" = --config ] || exit 55\ncat \"$3\" && printf '%s' \"$3\" >&2 && exit \"$RC_TEST_EXIT\"\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut paths = vec![dir.clone()];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let path = std::env::join_paths(paths).unwrap();
+        let cfg = quoting_fixture();
+        for code in [0, 23] {
+            let out = std::process::Command::new("sh").args(["-c", &render_command(&cfg, DeployTarget::LinuxDesktop)])
+                .env("PATH", &path).env("TMPDIR", &dir).env("RC_TEST_EXIT", code.to_string()).output().unwrap();
+            assert_eq!(out.status.code(), Some(code));
+            assert_eq!(out.stdout, render_deploy_toml(&cfg).as_bytes());
+            let temp = PathBuf::from(String::from_utf8(out.stderr).unwrap());
+            assert_eq!(temp.parent(), Some(dir.as_path()));
+            assert!(!temp.exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -725,6 +883,40 @@ mod tests {
         assert!(dev.tell);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "desktop")))]
+    #[test]
+    fn headless_cli_requires_explicit_config_and_never_opens_a_lobby() {
+        let dir = std::env::temp_dir().join(format!("rc-deploy-cli-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let key = dir.join("device.key");
+        let args = |config| DeployArgs { config, key: Some(key.clone()), no_service: false };
+        assert!(run_cli(args(None)).unwrap_err().to_string().contains("--config PATH"));
+        assert!(!key.exists());
+        let before = Settings { boot_online: false, ..Settings::default() };
+        before.save(&store::settings_path(&key)).unwrap();
+        let file = dir.join("explicit.toml");
+        std::fs::write(&file, "name = \"Fixture\"\nopen_lobby = true\ninstall_service = true\n").unwrap();
+        run_cli(args(Some(file.clone()))).unwrap();
+        let after = Settings::load(&store::settings_path(&key));
+        assert_eq!(after.name, "Fixture");
+        assert!(!after.boot_online, "omitted boot_online must not reverse the existing choice");
+        assert!(file.exists(), "explicit CLI input is not a one-time startup file");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn occupied_identity_refuses_disk_changes() {
+        let dir = std::env::temp_dir().join(format!("rc-deploy-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("device.key");
+        let lock = net::IdLock::acquire(&key, Duration::ZERO).unwrap();
+        let err = apply_config(&DeployConfig::default(), &key).unwrap_err();
+        assert!(err.to_string().contains(ACTIVE_NODE_HINT));
+        assert!(!key.exists() && !store::settings_path(&key).exists() && !store::devices_path(&key).exists());
+        drop(lock);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

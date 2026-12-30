@@ -5,7 +5,9 @@
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{Args, Subcommand};
+use clap::Args;
+#[cfg(win_mac_desktop)]
+use clap::Subcommand;
 use iroh::EndpointId;
 use rc_ident::{
     batch_code::BatchCode,
@@ -16,8 +18,9 @@ use rc_ident::{
 use crate::{
     log, net, node,
     store::{self, Settings, Store},
-    vdisplay, vdisplay_driver,
 };
+#[cfg(win_mac_desktop)]
+use crate::{vdisplay, vdisplay_driver};
 
 #[derive(Args)]
 pub struct DevicesArgs {
@@ -276,11 +279,10 @@ Settings (as on the Settings page; the ones not given stay as they are):
   lan on|off           LAN discovery
   name <name>          this computer's name (\"\" for the computer name)
   language auto|zh|en
-  boot on|off          start with Windows (service) or at login (macOS)
+  boot on|off          start with Windows (service) or at login (macOS / Linux desktop)
   lock on|off          lock screen control (background service)
   awake on|off         keep awake on AC power (background service)
   host-only on|off     only be controlled: the lobby leaves out every way of controlling others
-  fleet on|off         show fleet management & batch deploy UI in Settings and device menus (off by default)
   ai-admin on|off      allow remote AI / CLI `exec --admin` elevation in service mode (on by default)
 
 The running lobby or background service takes them at once; with neither
@@ -382,23 +384,23 @@ fn set_requests(items: &[String]) -> Result<Vec<(String, String)>> {
                 }
                 switches.push((format!("language {value}"), format!("set-language\t{value}")));
             }
-            "public" | "lan" | "boot" | "lock" | "awake" | "host-only" | "fleet" | "ai-admin" => {
+            "public" | "lan" | "boot" | "lock" | "awake" | "host-only" | "ai-admin" => {
                 switches.push((format!("{key} {value}"), format!("set\t{key}\t{}", on()?)));
             }
-            _ => bail!("unknown setting `{key}` (one of relay, allow, revoke, public, lan, name, language, boot, lock, awake, host-only, fleet, ai-admin)"),
+            _ => bail!("unknown setting `{key}` (one of relay, allow, revoke, public, lan, name, language, boot, lock, awake, host-only, ai-admin)"),
         }
     }
     relays.reverse();
     Ok(name.into_iter().chain(switches).chain(relays).chain(devices).collect())
 }
 
-#[cfg(all(target_os = "macos", feature = "desktop", not(feature = "preview")))]
-fn sync_macos_offline_boot(on: bool) -> Result<()> {
+#[cfg(any(linux_desktop, all(target_os = "macos", feature = "desktop", not(feature = "preview"))))]
+fn sync_offline_boot(on: bool) -> Result<()> {
     crate::install::set_auto_start(on)
 }
 
-#[cfg(not(all(target_os = "macos", feature = "desktop", not(feature = "preview"))))]
-fn sync_macos_offline_boot(_on: bool) -> Result<()> {
+#[cfg(not(any(linux_desktop, all(target_os = "macos", feature = "desktop", not(feature = "preview")))))]
+fn sync_offline_boot(_on: bool) -> Result<()> {
     Ok(())
 }
 
@@ -411,7 +413,7 @@ pub fn set(a: SetArgs) -> Result<()> {
     let offline = !is_default_key || node::call_here("peek").is_err();
     if offline && !requests.iter().any(|(_, line)| line.starts_with("relay-claim\t")) {
         let key_path = a.key.unwrap_or_else(net::default_key_path);
-        return apply_offline_set(&key_path, &requests, is_default_key, sync_macos_offline_boot);
+        return apply_offline_set(&key_path, &requests, is_default_key, sync_offline_boot);
     }
     let mut here = None;
     if offline {
@@ -420,12 +422,7 @@ pub fn set(a: SetArgs) -> Result<()> {
             .worker_threads(crate::runtime_worker_threads())
             .enable_all()
             .build()?;
-        let mut opts = crate::host::HostArgs::defaults().node_options(false);
-        opts.lan = false;
-        opts.manage_vdisplays = false;
-        if let Some(k) = a.key {
-            opts.key = k;
-        }
+        let opts = node::Options::ephemeral(a.key.unwrap_or_else(net::default_key_path));
         let n = rt.block_on(node::Node::start(opts)).context("start remote-control")?;
         here = Some((rt, n));
     }
@@ -434,7 +431,10 @@ pub fn set(a: SetArgs) -> Result<()> {
         None => node::call_here(line),
     });
     if let Some((rt, n)) = here {
+        #[cfg(feature = "desktop")]
         rt.block_on(n.stop());
+        #[cfg(not(feature = "desktop"))]
+        rt.block_on(n.goodbye(net::CLOSE_STOPPED));
         rt.shutdown_timeout(Duration::from_secs(1));
     }
     result?;
@@ -443,7 +443,7 @@ pub fn set(a: SetArgs) -> Result<()> {
             let mut f = line.split('\t');
             (f.next() == Some("set") && f.next() == Some("boot")).then(|| (what.as_str(), f.next() == Some("1")))
         }) {
-            sync_macos_offline_boot(on).with_context(|| what.to_owned())?;
+            sync_offline_boot(on).with_context(|| what.to_owned())?;
         }
     }
     Ok(())
@@ -457,6 +457,12 @@ fn apply_offline_set(
     is_default_key: bool,
     mut sync_boot: impl FnMut(bool) -> Result<()>,
 ) -> Result<()> {
+    if let Some(parent) = key_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let _lock = net::IdLock::acquire(key_path, Duration::ZERO).context(
+        "cannot lock the offline device key; use the running node's RUNTIME_DIRECTORY or stop it before retrying",
+    )?;
     let settings_path = store::settings_path(key_path);
     let devices_path = store::devices_path(key_path);
     let pending_path = crate::batch::pending_path(key_path);
@@ -491,7 +497,6 @@ fn apply_offline_set(
                     "lock" => s.lock_control = on,
                     "awake" => s.stay_awake = on,
                     "host-only" => s.host_only = on,
-                    "fleet" => s.fleet_mode = on,
                     "ai-admin" => s.ai_admin = on,
                     _ => bail!("{what}: unknown settings key {key}"),
                 }
@@ -604,6 +609,7 @@ fn submit_set_requests(requests: &[(String, String)], mut request: impl FnMut(&s
     Ok(())
 }
 
+#[cfg(win_mac_desktop)]
 #[derive(Args)]
 pub struct VdisplayArgs {
     /// Device key file (default: device.key in the current user's app data directory); used when no node is running.
@@ -613,6 +619,7 @@ pub struct VdisplayArgs {
     cmd: VdisplayCmd,
 }
 
+#[cfg(win_mac_desktop)]
 #[derive(Subcommand)]
 enum VdisplayCmd {
     #[cfg_attr(target_os = "macos", command(about = "Show virtual display support status and how many virtual displays are active."))]
@@ -639,6 +646,7 @@ enum VdisplayCmd {
     },
 }
 
+#[cfg(win_mac_desktop)]
 fn parse_node_reply(reply: &str) -> Result<&str> {
     if reply == "ok" {
         return Ok("");
@@ -652,6 +660,7 @@ fn parse_node_reply(reply: &str) -> Result<&str> {
     bail!("unexpected node reply: {reply:?}")
 }
 
+#[cfg(win_mac_desktop)]
 pub fn vdisplay(a: VdisplayArgs) -> Result<()> {
     let cfg_path = vdisplay::config_path(&a.key.unwrap_or_else(net::default_key_path));
     match a.cmd {
@@ -664,11 +673,12 @@ pub fn vdisplay(a: VdisplayArgs) -> Result<()> {
     }
 }
 
+#[cfg(win_mac_desktop)]
 fn vdisplay_driver_tag() -> &'static str {
     if cfg!(target_os = "macos") { "系统内置" } else { "SudoVDA" }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(win_mac_desktop, target_os = "macos"))]
 fn builtin_vdisplay_cli_label(
     state: Option<&str>,
     probe: impl FnOnce() -> vdisplay_driver::BuiltinCapability,
@@ -694,7 +704,7 @@ fn builtin_vdisplay_cli_label(
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, win_mac_desktop, target_os = "macos"))]
 #[test]
 fn builtin_vdisplay_cli_distinguishes_helper_and_local_session_states() {
     use vdisplay_driver::BuiltinCapability::*;
@@ -711,6 +721,7 @@ fn builtin_vdisplay_cli_distinguishes_helper_and_local_session_states() {
     assert_eq!(builtin_vdisplay_cli_label(Some("failed"), || Unavailable), "当前会话无法使用内置虚拟屏");
 }
 
+#[cfg(win_mac_desktop)]
 fn vdisplay_status(cfg_path: &std::path::Path) -> Result<()> {
     if let Ok(raw) = node::call("vdisplay-status")
         && let Ok(body) = parse_node_reply(&raw)
@@ -759,7 +770,7 @@ fn vdisplay_status(cfg_path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(win_mac_desktop, not(target_os = "macos")))]
 fn print_vdisplay_variant() {
     match vdisplay_driver::selected_variant_label() {
         Ok(label) => println!("适用驱动:   {label}"),
@@ -767,6 +778,7 @@ fn print_vdisplay_variant() {
     }
 }
 
+#[cfg(win_mac_desktop)]
 fn vdisplay_install() -> Result<()> {
     vdisplay_driver::check_install_supported()?;
     let tag = vdisplay_driver_tag();
@@ -793,6 +805,7 @@ fn vdisplay_install() -> Result<()> {
     bail!("安装虚拟屏驱动需要管理员权限（请以管理员身份运行，或先安装后台服务）")
 }
 
+#[cfg(win_mac_desktop)]
 fn vdisplay_uninstall(cfg_path: &std::path::Path) -> Result<()> {
     // Try delegating to the running node first (works directly when the background service runs as SYSTEM).
     if let Ok(raw) = node::call("vdisplay-uninstall") {
@@ -829,6 +842,7 @@ fn vdisplay_uninstall(cfg_path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(win_mac_desktop)]
 fn clear_saved_persistent_displays(cfg_path: &std::path::Path) {
     let mut cfg = vdisplay::PersistentConfig::load(cfg_path);
     if !cfg.displays.is_empty() {
@@ -837,6 +851,7 @@ fn clear_saved_persistent_displays(cfg_path: &std::path::Path) {
     }
 }
 
+#[cfg(win_mac_desktop)]
 fn vdisplay_add(cfg_path: &std::path::Path, width: u16, height: u16, hz: u16) -> Result<()> {
     let (w, h, hz) = vdisplay::validate_spec(width, height, hz)?;
     match node::call(&format!("vdisplay-add\t{w}\t{h}\t{hz}")) {
@@ -881,6 +896,7 @@ fn vdisplay_add(cfg_path: &std::path::Path, width: u16, height: u16, hz: u16) ->
     }
 }
 
+#[cfg(win_mac_desktop)]
 fn vdisplay_list(cfg_path: &std::path::Path) -> Result<()> {
     match node::call("vdisplay-list") {
         Ok(raw) => {
@@ -927,6 +943,7 @@ fn vdisplay_list(cfg_path: &std::path::Path) -> Result<()> {
     }
 }
 
+#[cfg(win_mac_desktop)]
 fn vdisplay_close(cfg_path: &std::path::Path, slot: u8) -> Result<()> {
     match node::call(&format!("vdisplay-close\t{slot}")) {
         Ok(raw) => {
@@ -1005,6 +1022,7 @@ mod tests {
     fn wrong_pairs_change_nothing() {
         for bad in [
             &["public"][..],
+            &["fleet", "on"],
             &["public", "no"],
             &["relay", "https://203.0.113.7:7843"],
             &["allow", "not-an-id"],
@@ -1152,8 +1170,7 @@ mod tests {
     fn offline_set_boot_syncs_default_config_and_propagates_error() {
         let dir = std::env::temp_dir().join(format!("rc-cli-boot-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let key_path = dir.join("device.key");
+        let key_path = dir.join("profile").join("device.key");
         let settings_path = store::settings_path(&key_path);
 
         // Non-default (--key) must only update settings.txt without syncing LaunchAgent.
@@ -1165,6 +1182,14 @@ mod tests {
         }).unwrap();
         assert!(calls.is_empty());
         assert!(!Settings::load(&settings_path).boot_online);
+
+        // A live owner blocks all changes, including the boot hook.
+        let lock = net::IdLock::acquire(&key_path, Duration::ZERO).unwrap();
+        let blocked = set_requests(&items(&["boot", "on"])).unwrap();
+        let err = apply_offline_set(&key_path, &blocked, true, |_| panic!("boot while locked")).unwrap_err();
+        assert!(err.to_string().contains("RUNTIME_DIRECTORY"));
+        assert!(!Settings::load(&settings_path).boot_online);
+        drop(lock);
 
         // Default config writes settings.txt first, then calls sync hook.
         let reqs = set_requests(&items(&["boot", "on"])).unwrap();

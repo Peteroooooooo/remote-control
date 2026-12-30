@@ -252,10 +252,13 @@ impl RemoteConfigModal {
     }
 }
 
+fn configured_relay_primary(snap: &Snap) -> bool {
+    snap.relay_primary && snap.relays.first().is_some_and(|r| r.state != "off")
+}
+
 fn append_relay_config(lines: &mut Vec<String>, snap: &Snap) {
     lines.push("clear_relays=1".into());
-    let primary = snap.relay_primary && snap.relays.first().is_some_and(|r| r.state != "off");
-    lines.push(format!("relay_primary={}", primary as u8));
+    lines.push(format!("relay_primary={}", configured_relay_primary(snap) as u8));
     for r in snap.active_relays() {
         if !r.url.is_empty() {
             lines.push(format!("relay={}", r.url));
@@ -321,6 +324,9 @@ mod config_tests {
         let cfg = export(&snap);
         assert_eq!(cfg.relays, ["https://on.test/"]);
         assert_eq!(cfg.relay_primary, Some(false));
+        let mut lines = Vec::new();
+        append_relay_config(&mut lines, &snap);
+        assert_eq!(lines, ["clear_relays=1", "relay_primary=0", "relay=https://on.test/"]);
     }
 
     #[test]
@@ -358,39 +364,107 @@ impl RemoteAdminEvent {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct DeployExportOpts {
+    pub(super) advanced_open: bool,
+    pub(super) initialized: bool,
+    pub(super) target: crate::deploy::DeployTarget,
+    pub(super) ttl_text: String,
+    pub(super) max_devices_text: String,
+    pub(super) sync_local_relays: bool,
+    pub(super) custom_relays: String,
+    pub(super) public_relays: bool,
+    pub(super) name: String,
     pub(super) host_only: bool,
     pub(super) install_service: bool,
+    pub(super) boot_online: bool,
+    pub(super) lan_visible: bool,
+    pub(super) lock_control: bool,
+    pub(super) stay_awake: bool,
     pub(super) open_lobby: bool,
+    pub(super) ai_admin: bool,
+    pub(super) preview_open: bool,
 }
 
 impl Default for DeployExportOpts {
     fn default() -> Self {
-        Self { host_only: false, install_service: true, open_lobby: false }
+        Self {
+            advanced_open: false,
+            initialized: false,
+            target: crate::deploy::DeployTarget::current_host(),
+            ttl_text: crate::batch::DEFAULT_TTL_HOURS.to_string(),
+            max_devices_text: crate::batch::DEFAULT_MAX_DEVICES.to_string(),
+            sync_local_relays: true,
+            custom_relays: String::new(),
+            public_relays: true,
+            name: String::new(),
+            host_only: true,
+            install_service: true,
+            boot_online: true,
+            lan_visible: true,
+            lock_control: true,
+            stay_awake: true,
+            open_lobby: false,
+            ai_admin: false,
+            preview_open: false,
+        }
     }
 }
 
-
-#[cfg(win_mac_desktop)]
 impl DeployExportOpts {
+    pub(super) fn init_from_snap(&mut self, snap: &Snap) {
+        if self.initialized {
+            return;
+        }
+        self.initialized = true;
+        let has_relays = snap.active_relays().any(|r| !r.url.is_empty());
+        self.sync_local_relays = has_relays;
+        self.public_relays = if has_relays { snap.public } else { true };
+        self.lan_visible = snap.lan;
+        self.lock_control = snap.lock;
+        self.stay_awake = snap.awake;
+    }
+
+    pub(super) fn parsed_ttl(&self) -> Option<u64> {
+        self.ttl_text.trim().parse::<u64>().ok()
+            .filter(|&v| (1..=crate::batch::MAX_TTL_HOURS).contains(&v))
+    }
+
+    pub(super) fn parsed_max_devices(&self) -> Option<usize> {
+        self.max_devices_text.trim().parse::<usize>().ok()
+            .filter(|&v| (1..=crate::batch::MAX_DEVICES_CAP).contains(&v))
+    }
+
     pub(super) fn build_deploy_config(&self, snap: &Snap, allow_entry: String) -> crate::deploy::DeployConfig {
-        let relays: Vec<_> = snap.active_relays().filter(|r| !r.url.is_empty()).map(|r| r.url.clone()).collect();
-        let primary = snap.relay_primary && snap.relays.first().is_some_and(|r| r.state != "off");
+        let mut relays = Vec::new();
+        let mut use_local_primary = false;
+        if self.sync_local_relays {
+            relays.extend(snap.active_relays().filter(|r| !r.url.is_empty()).map(|r| r.url.clone()));
+            use_local_primary = !relays.is_empty();
+        }
+        for raw in self.custom_relays.split(|c| c == '\n' || c == '\r' || c == ',') {
+            let entry = raw.trim();
+            if !entry.is_empty() && !relays.iter().any(|r| r == entry) {
+                relays.push(entry.to_string());
+            }
+        }
+        let cleaned = crate::store::clean(&self.name);
+        let is_win = self.target == crate::deploy::DeployTarget::Windows;
+        let is_headless = self.target == crate::deploy::DeployTarget::LinuxHeadless;
         crate::deploy::DeployConfig {
-            name: None,
+            name: (!cleaned.is_empty()).then_some(cleaned),
             allow: if allow_entry.is_empty() { Vec::new() } else { vec![allow_entry] },
-            relay_primary: (!relays.is_empty()).then_some(primary),
+            relay_primary: (!relays.is_empty()).then(|| if use_local_primary { configured_relay_primary(snap) } else { true }),
             relays,
-            public_relays: Some(snap.public),
-            lan_visible: Some(snap.lan),
-            boot_online: Some(true),
-            lock_control: Some(snap.lock),
-            stay_awake: Some(snap.awake),
-            host_only: Some(self.host_only),
-            ai_admin: None,
-            install_service: self.install_service,
-            open_lobby: self.open_lobby,
+            public_relays: Some(self.public_relays),
+            lan_visible: Some(self.lan_visible),
+            boot_online: if is_headless { None } else { Some(self.boot_online) },
+            lock_control: if is_headless { None } else { Some(self.lock_control) },
+            stay_awake: if is_headless { None } else { Some(self.stay_awake) },
+            host_only: if is_headless { None } else { Some(self.host_only) },
+            ai_admin: (is_win && self.ai_admin).then_some(true),
+            install_service: is_win && self.install_service,
+            open_lobby: !is_headless && self.open_lobby,
         }
     }
 }
@@ -543,7 +617,7 @@ impl App {
         if let Err(e) = worker { self.toast(Tone::Warn, e.to_string()); }
     }
 
-    pub(super) fn sync_relays_to_all(&mut self, ctx: &egui::Context, snap: &Snap, targets: Vec<(EndpointId, String)>) {
+    pub(super) fn sync_relays_to_all(&mut self, ctx: &egui::Context, snap: &Snap, targets: Vec<EndpointId>) {
         if super::backend::PREVIEW {
             self.b.preview_only();
             return;
@@ -564,13 +638,13 @@ impl App {
         std::thread::spawn(move || {
             let mut ok = 0usize;
             let mut failed = 0usize;
-            for (id, _) in targets {
+            for id in targets {
                 match b.request(&format!("admin-set-config\t{id}\t{encoded_payload}")) {
                     Ok(_) => ok += 1,
                     Err(_) => failed += 1,
                 }
             }
-            let tone = if failed > 0 && ok == 0 { Tone::Warn } else { Tone::Ok };
+            let tone = if failed > 0 { Tone::Warn } else { Tone::Ok };
             let text = if is_en() {
                 format!("Relay sync finished: {ok} succeeded, {failed} failed")
             } else {

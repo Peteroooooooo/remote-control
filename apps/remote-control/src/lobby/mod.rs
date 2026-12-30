@@ -475,7 +475,7 @@ pub fn run(a: LobbyArgs) -> Result<()> {
     crate::goaway::install(false);
     let view_args = a.view_args.map(|s| s.split_whitespace().map(String::from).collect()).unwrap_or_default();
     let b = backend::Backend::start(key.clone(), view_args, !a.no_lan, !hidden, a.own_node)?;
-    #[cfg(win_mac_desktop)]
+    #[cfg(windows)]
     if let Some(receipt) = deploy_outcome.and_then(|o| o.after_elevation) {
         b.service_after_deploy(receipt);
     }

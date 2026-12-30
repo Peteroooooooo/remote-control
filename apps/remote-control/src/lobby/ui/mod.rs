@@ -361,8 +361,6 @@ pub struct App {
     net_check: NetCheck,
     /// 只被控 in this frame's snapshot: no way of controlling other devices.
     pub(super) host_only: bool,
-    /// 远程运维与批量部署 UI 开关（默认隐藏，通过 `remote-control set fleet on` 开启）。
-    pub(super) fleet_mode: bool,
     #[cfg(win_mac_desktop)]
     vdisp: plugins::VdispUi,
     #[cfg(windows)]
@@ -452,7 +450,6 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 update_channel: crate::update::UpdateChannel::default(),
                 net_check: NetCheck::default(),
                 host_only: false,
-                fleet_mode: false,
                 #[cfg(win_mac_desktop)]
                 vdisp: plugins::VdispUi::default(),
                 #[cfg(windows)]
@@ -620,6 +617,7 @@ impl LobbyApp for App {
             self.hotkeys_load_failed = false;
             self.local_passthrough = None;
             self.local_passthrough_load_failed = false;
+            self.deploy_opts.advanced_open = false;
         }
         let ctx = ui.ctx().clone();
         if let Some((peer, rx)) = &self.file_picker {
@@ -701,7 +699,9 @@ impl LobbyApp for App {
             self.snapshot_at = Instant::now();
         }
         self.host_only = snap.host_only;
-        self.fleet_mode = snap.fleet_mode;
+        if self.host_only {
+            self.deploy_opts.advanced_open = false;
+        }
         self.hosting_active = snap.hosting.is_some();
         self.take_notices(&snap);
         for event in self.b.take_file_events(self.incoming_text.is_some()) {
@@ -800,7 +800,12 @@ impl LobbyApp for App {
                 }
             }
         }
-        if let Some(text) = global_paste(&ctx, self.confirm.is_some(), self.text_send.is_some(), self.remote_cfg.is_some())
+        if let Some(text) = global_paste(
+            &ctx,
+            self.confirm.is_some(),
+            self.text_send.is_some(),
+            self.remote_cfg.is_some() || self.deploy_opts.advanced_open,
+        )
             && (!self.host_only || text.trim().to_ascii_lowercase().starts_with("rc-theme:"))
         {
             self.submit_code(&text);
@@ -817,6 +822,8 @@ impl LobbyApp for App {
             self.confirm = None;
         } else if esc && self.qr.is_some() {
             self.qr = None;
+        } else if esc && self.page == Page::Settings && self.deploy_opts.advanced_open {
+            self.deploy_opts.advanced_open = false;
         } else if esc && self.page != Page::Devices {
             self.set_page(Page::Devices);
         }
@@ -854,9 +861,9 @@ impl LobbyApp for App {
             }
             None => (1.0, 0.0),
         };
-        let cur_page = self.page;
+        let cur_page = (self.page, self.page == Page::Settings && self.deploy_opts.advanced_open);
         let page_changed = ctx.data_mut(|d| {
-            let was = d.get_temp::<Page>(Id::new("chrome-page"));
+            let was = d.get_temp::<(Page, bool)>(Id::new("chrome-page"));
             d.insert_temp(Id::new("chrome-page"), cur_page);
             was.is_some_and(|was| was != cur_page)
         });

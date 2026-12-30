@@ -101,7 +101,23 @@ impl Node {
         Ok(text)
     }
 
-    pub(super) fn issue_batch_code(&self, ttl_hours: u64, max_devices: usize, reuse: bool) -> Result<String> {
+    fn batch_code(&self, st: &St, token: [u8; 16]) -> BatchCode {
+        BatchCode {
+            controller: self.sh.me,
+            token,
+            find: code_find(self.sh.home_list(st)),
+            addrs: code_addrs(&self.sh.ep()),
+        }
+    }
+
+    pub(super) fn current_batch_code(&self) -> Result<String> {
+        let st = self.sh.st.lock().unwrap();
+        let batch = st.batch.as_ref().filter(|b| b.is_usable(rc_ident::proof::unix_now()))
+            .context("no active batch code")?;
+        Ok(self.batch_code(&st, batch.token).encode())
+    }
+
+    pub(super) fn issue_batch_code(&self, ttl_hours: u64, max_devices: usize) -> Result<String> {
         if !(1..=crate::batch::MAX_TTL_HOURS).contains(&ttl_hours) {
             bail!("ttl must be between 1 and {} hours", crate::batch::MAX_TTL_HOURS);
         }
@@ -112,29 +128,10 @@ impl Node {
         let now = rc_ident::proof::unix_now();
         let recover_listed = st.batch.as_ref().and_then(|b| b.in_flight).is_some_and(|id| st.store.get(&id).is_some());
         if let Some(batch) = st.batch.as_mut() { batch.reconcile(&crate::batch::batch_path(&self.sh.opts.key), recover_listed)?; }
-        let existing = st.batch.as_ref().filter(|b| reuse && b.is_usable(now));
-        let token = if let Some(b) = existing { b.token } else {
-            let mut fresh = [0u8; 16];
-            getrandom::fill(&mut fresh).map_err(|e| anyhow!("random: {e}"))?;
-            fresh
-        };
-        let find = code_find(self.sh.home_list(&st));
-        let code = BatchCode {
-            controller: self.sh.me,
-            token,
-            find,
-            addrs: code_addrs(&self.sh.ep()),
-        };
+        let mut token = [0u8; 16];
+        getrandom::fill(&mut token).map_err(|e| anyhow!("random: {e}"))?;
+        let code = self.batch_code(&st, token);
         let text = code.encode();
-        if let Some(b) = existing {
-            if b.code_text != text {
-                let mut refreshed = b.clone();
-                refreshed.code_text.clone_from(&text);
-                refreshed.save(&crate::batch::batch_path(&self.sh.opts.key))?;
-                st.batch = Some(refreshed);
-            }
-            return Ok(text);
-        }
         let batch = crate::batch::ActiveBatch {
             token,
             created_at: now,
@@ -170,27 +167,21 @@ impl Node {
     pub(super) fn paste(&self, text: &str) -> Result<String> {
         let Some((code, _)) = ConnCode::find(text) else {
             if BatchCode::find(text).is_some() || text.contains("rcb1") {
-                #[cfg(win_mac_desktop)]
                 return Err(anyhow!("{}", crate::i18n::tr(
                     "这是批量注册码，请通过 `remote-control set allow <注册码>` 或 deploy.toml 使用",
                     "This is a batch enrollment code; use `remote-control set allow <code>` or deploy.toml",
                 )));
-                #[cfg(not(win_mac_desktop))]
-                return Err(anyhow!("{}", crate::i18n::tr(
-                    "此处仅支持 rc1 连接码，当前版本大厅不支持此类型",
-                    "Paste an rc1 connection code here; this code type isn't supported in this lobby",
-                )));
             }
             if RelayCode::find(text).is_some() {
-                #[cfg(win_mac_desktop)]
+                #[cfg(feature = "desktop")]
                 return Err(anyhow!("{}", crate::i18n::tr(
-                    "这是中转码，请贴到「设置 → 自建中转」里",
-                    "This is a relay code; paste it under Settings → Private Relays",
+                    "这是中转码，请去「设置 → 自建中转」里粘贴加入",
+                    "This is a relay code; paste it under Settings → Private Relays to join",
                 )));
-                #[cfg(not(win_mac_desktop))]
+                #[cfg(not(feature = "desktop"))]
                 return Err(anyhow!("{}", crate::i18n::tr(
-                    "此处仅支持 rc1 连接码，当前版本大厅不支持此类型",
-                    "Paste an rc1 connection code here; this code type isn't supported in this lobby",
+                    "这是中转码，请通过 `remote-control set relay <中转码>` 加入中转",
+                    "This is a relay code; use `remote-control set relay <code>` to join the relay",
                 )));
             }
             return Err(anyhow!("{}", if text.contains("rc1") {

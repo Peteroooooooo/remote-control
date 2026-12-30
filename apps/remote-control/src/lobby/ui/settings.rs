@@ -450,6 +450,11 @@ impl App {
         // The page spaces its parts itself (the demo's margins); put back at the end.
         let spacing = ui.spacing().item_spacing;
         ui.spacing_mut().item_spacing.y = 0.0;
+        if !self.host_only && self.deploy_opts.advanced_open {
+            self.advanced_deploy(ui, snap);
+            ui.spacing_mut().item_spacing = spacing;
+            return;
+        }
         set_title(ui, tr("设置", "Settings"));
         let b = self.b.clone();
 
@@ -939,175 +944,6 @@ impl App {
         });
 
         ui.add_space(22.0);
-        if !self.host_only && snap.fleet_mode {
-            let online_pcs: Vec<_> = snap.devs.iter()
-                .filter(|d| d.listed && !d.phone && matches!(d.status, Status::Online { .. }))
-                .collect();
-            let updatable: Vec<_> = online_pcs.iter().filter(|d| d.can_remote_update()).collect();
-            set_head(
-                ui,
-                tr("远程运维与批量部署", "Fleet Management & Batch Deploy"),
-                Some(tr(
-                    "仅对已设本机为「我的设备」（免确认）的在线电脑生效，升级均为手动触发",
-                    "Applies only to online PCs that auto-accept this computer; updates are strictly manual",
-                )),
-            );
-            group(ui, |ui| {
-                let updating = self.remote_update.upgrade().is_some();
-                if !updatable.is_empty() || updating {
-                    let targets: Vec<_> = updatable.iter()
-                        .filter(|d| d.version.is_empty() || crate::update::is_newer(crate::update::APP_VERSION, &d.version))
-                        .map(|d| d.id)
-                        .collect();
-                    let batch_desc = if is_en() {
-                        format!("{} updatable PCs online, {} older/unknown version", updatable.len(), targets.len())
-                    } else {
-                        format!("当前 {} 台可远程升级电脑在线，其中 {} 台版本较旧或未知", updatable.len(), targets.len())
-                    };
-                    Item::new(Lead::Icon(ic::REFRESH), tr("批量远程升级", "Batch Remote Update"))
-                        .desc(&batch_desc)
-                        .first(true)
-                        .show(ui, |ui| {
-                            let label = if updating { tr("升级中…", "Updating…") } else { tr("升级旧版设备", "Update Outdated") };
-                            if Btn::new(label)
-                                .enabled(!updating && !targets.is_empty())
-                                .show(ui)
-                                .clicked()
-                            {
-                                self.trigger_batch_remote_update(ui.ctx(), targets);
-                            }
-                        });
-                }
-                let sync_desc = if snap.active_relays().next().is_none() {
-                    tr("同步本机公网中转开关到全部在线设备", "Sync public relay setting to all online PCs")
-                } else {
-                    tr("把本机自建中转列表和策略同步到全部在线设备", "Sync this PC's private relays and policy to all online PCs")
-                };
-                Item::new(Lead::Icon(ic::SERVER), tr("批量同步中转配置", "Sync Relay Config"))
-                    .desc(sync_desc)
-                    .first(updatable.is_empty() && !updating)
-                    .show(ui, |ui| {
-                        let targets: Vec<(EndpointId, String)> =
-                            online_pcs.iter().map(|d| (d.id, d.name.clone())).collect();
-                        if Btn::new(tr("同步到全部在线设备", "Sync to Online PCs"))
-                            .enabled(!targets.is_empty())
-                            .show(ui)
-                            .clicked()
-                        {
-                            self.sync_relays_to_all(ui.ctx(), snap, targets);
-                        }
-                    });
-                #[cfg(win_mac_desktop)]
-                {
-                Item::new(Lead::Icon(ic::SHIELD), tr("批量部署：仅被控模式", "Batch Deploy: Host-Only"))
-                    .desc(tr("部署后的电脑隐藏主控入口，只接受远控", "Provisioned PCs hide viewer UI and only accept control"))
-                    .show(ui, |ui| {
-                        switch(ui, &mut self.deploy_opts.host_only, true, "deploy-host-only");
-                    });
-                Item::new(Lead::Icon(ic::SERVICE), tr("批量部署：安装后台服务", "Batch Deploy: Install Service"))
-                    .desc(tr("自动安装系统服务，支持开机上线与锁屏/UAC 远控", "Install Windows service for boot-online, lock screen & UAC"))
-                    .show(ui, |ui| {
-                        switch(ui, &mut self.deploy_opts.install_service, true, "deploy-install-svc");
-                    });
-                if let Some(batch) = &snap.batch {
-                    let remaining = LabelTime::remaining(batch.remaining_secs, self.snapshot_at.elapsed(), false).display(ui.ctx());
-                    let rem = if remaining == 0 {
-                        tr("已过期", "expired").to_string()
-                    } else if remaining >= 3600 {
-                        if is_en() {
-                            format!("{}h left", remaining / 3600)
-                        } else {
-                            format!("剩余 {} 小时", remaining / 3600)
-                        }
-                    } else {
-                        let mins = (remaining / 60).max(1);
-                        if is_en() {
-                            format!("{mins}m left")
-                        } else {
-                            format!("剩余 {mins} 分钟")
-                        }
-                    };
-                    let status_desc = if is_en() {
-                        format!(
-                            "Enrolled {}/{} ({}){}",
-                            batch.enrolled,
-                            batch.max_devices,
-                            rem,
-                            if batch.usable { "" } else { " — inactive" }
-                        )
-                    } else {
-                        format!(
-                            "已注册 {}/{} 台（{}）{}",
-                            batch.enrolled,
-                            batch.max_devices,
-                            rem,
-                            if batch.usable { "" } else { " — 已失效" }
-                        )
-                    };
-                    Item::new(Lead::Icon(ic::SHIELD), tr("当前批量注册码", "Current Batch Code"))
-                        .desc(&status_desc)
-                        .show(ui, |ui| {
-                            if Btn::new(tr("撤销注册码", "Revoke")).show(ui).clicked() {
-                                if super::backend::PREVIEW {
-                                    self.b.preview_only();
-                                } else {
-                                    match self.b.request("batch-revoke") {
-                                        Ok(reply) if reply.is_empty() => self.toast(Tone::Ok, tr(
-                                            "已撤销批量注册码（已注册设备不受影响）", "Batch code revoked (enrolled devices kept)",
-                                        )),
-                                        _ => self.toast(Tone::Err, tr("撤销失败，请检查后台服务版本和连接", "Revocation failed; check the service version and connection")),
-                                    }
-                                }
-                            }
-                        });
-                }
-                let deploy_desc = if cfg!(target_os = "macos") {
-                    tr(
-                        "生成含批量注册码与当前中转的 deploy.toml（用于批量部署 Windows 被控端）",
-                        "Generate deploy.toml or a PowerShell one-liner with a batch code and current relays for Windows hosts",
-                    )
-                } else {
-                    tr(
-                        "生成含批量注册码与当前中转的 deploy.toml，放 exe 同目录双击或运行 deploy 命令即可",
-                        "Generate deploy.toml with a batch enrollment code and current relays; place next to exe or run `deploy`",
-                    )
-                };
-                Item::new(Lead::Icon(ic::COPY), tr("导出批量部署配置", "Export Batch Deploy Config"))
-                    .desc(deploy_desc)
-                    .show(ui, |ui| {
-                        let export = Btn::new(tr("导出 deploy.toml", "Export deploy.toml")).show(ui).clicked();
-                        let copy_lbl = if cfg!(target_os = "macos") {
-                            tr("复制 Windows PowerShell 命令", "Copy Windows PowerShell")
-                        } else {
-                            tr("复制 PowerShell 命令", "Copy PowerShell")
-                        };
-                        let copy = Btn::new(copy_lbl).look(Look::Primary).show(ui).clicked();
-                        if !export && !copy { return; }
-                        if super::backend::PREVIEW { self.b.preview_only(); return; }
-                        let Ok(code) = self.b.request("batch-code-reuse") else {
-                            self.toast(Tone::Err, tr("未能生成批量注册码，请检查后台服务是否在线且已更新", "Could not get a batch code; check that the service is online and up to date"));
-                            return;
-                        };
-                        let code = code.trim();
-                        if !rc_ident::batch_code::BatchCode::decode(code).is_ok_and(|c| c.controller.to_string() == snap.me) {
-                            self.toast(Tone::Err, tr("未收到本机的有效批量注册码", "No valid batch code for this controller"));
-                            return;
-                        }
-                        let cfg = self.deploy_opts.build_deploy_config(snap, code.to_owned());
-                        if export {
-                            match crate::deploy::export_config(&cfg) {
-                                Ok(path) => self.toast(Tone::Ok, format!("{} {}", tr("已导出至", "Saved to"), path.display())),
-                                Err(e) => self.toast(Tone::Err, format!("{e:#}")),
-                            }
-                        } else {
-                            ui.ctx().copy_text(crate::deploy::render_powershell_command(&cfg));
-                            self.toast(Tone::Ok, tr("已复制；命令含有效注册码，请仅交给管理员", "Copied; this command contains a live enrollment code. Share only with administrators."));
-                        }
-                    });
-                }
-            });
-        }
-
         let title = format!("Remote Control v{}", crate::update::APP_VERSION);
         #[cfg(target_os = "linux")]
         {
@@ -1127,8 +963,6 @@ impl App {
             group(ui, |ui| {
                 Item::new(Lead::Icon(ic::INFO), &title).desc(desc).first(true).show(ui, |_| {});
             });
-            ui.spacing_mut().item_spacing = spacing;
-            return;
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -1315,8 +1149,404 @@ impl App {
             self.update_channel = ch;
             self.self_update.start_check(ui.ctx(), ch);
         }
-        ui.spacing_mut().item_spacing = spacing;
         }
+        if !self.host_only {
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if Btn::new(tr("高级 · 批量部署与运维 ›", "Advanced · Batch Deploy & Ops ›"))
+                    .look(Look::Ghost)
+                    .show(ui)
+                    .clicked()
+                {
+                    self.deploy_opts.advanced_open = true;
+                    self.page_anim = Some(std::time::Instant::now());
+                }
+            });
+        }
+        ui.spacing_mut().item_spacing = spacing;
+    }
+
+    fn fetch_batch_code(&mut self, snap: &Snap, force_new: bool) -> Option<String> {
+        if super::backend::PREVIEW {
+            self.b.preview_only();
+            return None;
+        }
+        let Some(ttl) = self.deploy_opts.parsed_ttl() else {
+            self.toast(Tone::Err, tr("有效期需为 1–720 小时", "TTL must be 1–720 hours"));
+            return None;
+        };
+        let Some(max_devices) = self.deploy_opts.parsed_max_devices() else {
+            self.toast(Tone::Err, tr("设备上限需为 1–5000", "Device limit must be 1–5000"));
+            return None;
+        };
+        let reply = if !force_new {
+            match self.b.request("batch-code-current") {
+                Ok(code) if !code.trim().is_empty() => Ok(code),
+                Err(e) if e.to_string().contains("no active batch code") => {
+                    self.b.request(&format!("batch-code\t{ttl}\t{max_devices}"))
+                }
+                other => other,
+            }
+        } else {
+            self.b.request(&format!("batch-code\t{ttl}\t{max_devices}"))
+        };
+        let Ok(raw) = reply else {
+            self.toast(Tone::Err, tr("未能获取批量注册码，请检查后台服务是否在线且已更新", "Could not get a batch code; check that the service is online and up to date"));
+            return None;
+        };
+        let code = raw.trim();
+        if !rc_ident::batch_code::BatchCode::decode(code).is_ok_and(|c| c.controller.to_string() == snap.me) {
+            self.toast(Tone::Err, tr("未收到本机的有效批量注册码", "No valid batch code for this controller"));
+            return None;
+        }
+        Some(code.to_owned())
+    }
+
+    fn advanced_deploy(&mut self, ui: &mut egui::Ui, snap: &Snap) {
+        use crate::deploy::DeployTarget;
+        self.deploy_opts.init_from_snap(snap);
+
+        ui.horizontal(|ui| {
+            if Btn::new(tr("← 返回设置", "← Back to Settings")).look(Look::Ghost).show(ui).clicked() {
+                self.deploy_opts.advanced_open = false;
+                self.page_anim = Some(std::time::Instant::now());
+            }
+        });
+        ui.add_space(6.0);
+        set_title(ui, tr("高级 · 批量部署与运维", "Advanced · Batch Deploy & Ops"));
+
+        // 1. 批量注册码
+        set_head(
+            ui,
+            tr("批量注册码", "Batch Enrollment Code"),
+            Some(tr("单向免确认入组；撤销仅拦截后续新机，不影响已入组设备", "One-way unattended enrollment; revoking keeps enrolled devices")),
+        );
+        group(ui, |ui| {
+            let status_desc = if let Some(batch) = &snap.batch {
+                let remaining = LabelTime::remaining(batch.remaining_secs, self.snapshot_at.elapsed(), false).display(ui.ctx());
+                let rem = if remaining == 0 {
+                    tr("已过期", "expired").to_string()
+                } else if remaining >= 3600 {
+                    if is_en() { format!("{}h left", remaining / 3600) } else { format!("剩余 {} 小时", remaining / 3600) }
+                } else {
+                    let mins = (remaining / 60).max(1);
+                    if is_en() { format!("{mins}m left") } else { format!("剩余 {mins} 分钟") }
+                };
+                if is_en() {
+                    format!("Enrolled {}/{} ({}){}", batch.enrolled, batch.max_devices, rem, if batch.usable { "" } else { " — inactive" })
+                } else {
+                    format!("已注册 {}/{} 台（{}）{}", batch.enrolled, batch.max_devices, rem, if batch.usable { "" } else { " — 已失效" })
+                }
+            } else {
+                tr("当前无生效批量码；点右侧生成，或在复制/导出时按下方额度自动签发", "No active batch code; generate now or mint automatically on Copy/Export").to_string()
+            };
+            let has_batch = snap.batch.is_some();
+            let mut gen_new = false;
+            let mut do_revoke = false;
+            Item::new(Lead::Icon(ic::SHIELD), tr("当前状态", "Current Status"))
+                .desc(&status_desc)
+                .first(true)
+                .show(ui, |ui| {
+                    let lbl = if has_batch { tr("重新生成", "Regenerate") } else { tr("生成注册码", "Generate") };
+                    if Btn::new(lbl).look(Look::Primary).show(ui).clicked() {
+                        gen_new = true;
+                    }
+                    if has_batch && Btn::new(tr("撤销", "Revoke")).show(ui).clicked() {
+                        do_revoke = true;
+                    }
+                });
+            if do_revoke {
+                if super::backend::PREVIEW {
+                    self.b.preview_only();
+                } else {
+                    match self.b.request("batch-revoke") {
+                        Ok(reply) if reply.is_empty() => {
+                            self.toast(Tone::Ok, tr("已撤销批量注册码（已注册设备不受影响）", "Batch code revoked (enrolled devices kept)"));
+                        }
+                        _ => self.toast(Tone::Err, tr("撤销失败，请检查后台服务版本和连接", "Revocation failed; check the service version and connection")),
+                    }
+                }
+            }
+            if gen_new && self.fetch_batch_code(snap, true).is_some() {
+                self.toast(Tone::Ok, tr("已生成新的批量注册码", "Issued a new batch enrollment code"));
+            }
+
+            Item::new(Lead::Icon(ic::REFRESH), tr("新码额度（小时 / 台数）", "New Code Quota (Hours / Devices)"))
+                .desc(tr("范围 1–720 小时、1–5000 台；修改后点击「重新生成」生效", "Range 1–720h, 1–5000 devices; click Regenerate to apply"))
+                .right_width(310.0)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    // Item right slot is right-to-left: emit reversed so it reads (24h) (72h) (7d) [hours] / [devices].
+                    set_num(ui, &mut self.deploy_opts.max_devices_text);
+                    ui.label(egui::RichText::new("/").color(pal().text3));
+                    set_num(ui, &mut self.deploy_opts.ttl_text);
+                    for &(h, lbl) in &[(168u64, "7d"), (72, "72h"), (24, "24h")] {
+                        if set_chip(ui, lbl, self.deploy_opts.ttl_text.trim() == h.to_string()).clicked() {
+                            self.deploy_opts.ttl_text = h.to_string();
+                        }
+                    }
+                });
+        });
+
+        // 2. 表格式部署配置
+        ui.add_space(22.0);
+        set_head(
+            ui,
+            tr("新设备部署配置", "New Device Provisioning"),
+            Some(tr("选择目标系统与参数，实时生成对应一键命令或 deploy.toml", "Pick target OS and options to generate a one-liner or deploy.toml")),
+        );
+        let active_relay_count = snap.active_relays().filter(|r| !r.url.is_empty()).count();
+        group(ui, |ui| {
+            let targets = [DeployTarget::Windows, DeployTarget::MacOs, DeployTarget::LinuxDesktop, DeployTarget::LinuxHeadless];
+            let labels = [
+                "Windows",
+                "macOS",
+                tr("Linux 桌面", "Linux Desktop"),
+                tr("Linux 无头", "Linux Headless"),
+            ];
+            let cur_idx = targets.iter().position(|&t| t == self.deploy_opts.target).unwrap_or(0);
+            Item::new(Lead::Icon(ic::DEVICES), tr("目标系统", "Target OS"))
+                .desc(match self.deploy_opts.target {
+                    DeployTarget::Windows => tr("支持 PowerShell 一键命令与同目录 deploy.toml 零接触装服务", "Supports PowerShell one-liner and adjacent deploy.toml with service install"),
+                    DeployTarget::MacOs => tr("远程桌面仍需本机或 MDM 授予屏幕录制与辅助功能权限；仅用户级登录自启", "Remote desktop still requires Screen Recording & Accessibility TCC; per-user LaunchAgent only"),
+                    DeployTarget::LinuxDesktop => tr("支持 XDG 登录后自启；Wayland 首次连接需本机确认 Portal 授权", "Uses XDG login autostart; Wayland requires local Portal consent on first connect"),
+                    DeployTarget::LinuxHeadless => tr("纯命令行/文件托管，无桌面界面；常驻请配 systemd StateDirectory/RuntimeDirectory", "Headless CLI/files only; use systemd StateDirectory/RuntimeDirectory for persistence"),
+                })
+                .first(true)
+                .right_width(340.0)
+                .show(ui, |ui| {
+                    if let Some(next) = set_seg(ui, &labels, cur_idx) {
+                        self.deploy_opts.target = targets[next];
+                    }
+                });
+
+            let relay_desc = if active_relay_count == 0 {
+                tr("本机未配置自建中转（空列表将保留目标机既有中转）", "No local private relays configured (empty list keeps target's relays)").to_string()
+            } else if is_en() {
+                format!("Include this PC's {active_relay_count} active private relay(s)")
+            } else {
+                format!("自动带上本机当前 {active_relay_count} 个自建中转")
+            };
+            Item::new(Lead::Icon(ic::SERVER), tr("同步本机自建中转", "Include Local Private Relays"))
+                .desc(&relay_desc)
+                .show(ui, |ui| {
+                    switch(ui, &mut self.deploy_opts.sync_local_relays, active_relay_count > 0, "deploy-sync-relays");
+                });
+
+            Item::new(Lead::Icon(ic::SERVER), tr("额外中转码 / URL", "Extra Relay Codes / URLs"))
+                .desc(tr("选填，逗号分隔 rcr1… 或中转地址", "Optional, comma-separated rcr1… or relay URLs"))
+                .show(ui, |ui| {
+                    set_field(
+                        ui,
+                        egui::TextEdit::singleline(&mut self.deploy_opts.custom_relays)
+                            .hint_text("rcr1…"),
+                        Vec2::new(220.0, 28.0),
+                        8,
+                        FontId::proportional(13.0),
+                        true,
+                    );
+                });
+
+            Item::new(Lead::Icon(ic::SERVER), tr("公网中转辅助", "Public Relay Assist"))
+                .desc(tr("无自建中转时建议开启", "Recommended when no private relay is configured"))
+                .show(ui, |ui| {
+                    switch(ui, &mut self.deploy_opts.public_relays, true, "deploy-public-relays");
+                });
+
+            Item::new(Lead::Icon(ic::RENAME), tr("设备名称（选填）", "Device Name (Optional)"))
+                .desc(tr("留空使用目标计算机名（批量装机建议留空）", "Leave blank to use each machine's hostname"))
+                .show(ui, |ui| {
+                    set_field(
+                        ui,
+                        egui::TextEdit::singleline(&mut self.deploy_opts.name)
+                            .hint_text(tr("默认计算机名", "Hostname")),
+                        Vec2::new(220.0, 28.0),
+                        8,
+                        FontId::proportional(13.0),
+                        true,
+                    );
+                });
+
+            let is_win = self.deploy_opts.target == DeployTarget::Windows;
+            let is_headless = self.deploy_opts.target == DeployTarget::LinuxHeadless;
+            if !is_headless {
+                Item::new(Lead::Icon(ic::SHIELD), tr("仅被控模式", "Host-Only Mode"))
+                    .desc(tr("对方大厅隐藏主控入口，只接受远控", "Hide viewer controls on the target machine"))
+                    .show(ui, |ui| {
+                        switch(ui, &mut self.deploy_opts.host_only, true, "deploy-host-only");
+                    });
+            }
+            if is_win {
+                Item::new(Lead::Icon(ic::SERVICE), tr("安装后台服务", "Install Windows Service"))
+                    .desc(tr("自动安装系统服务，支持开机上线与锁屏/UAC 远控", "Install Windows service for boot-online, lock screen & UAC"))
+                    .show(ui, |ui| {
+                        switch(ui, &mut self.deploy_opts.install_service, true, "deploy-install-svc");
+                    });
+            } else if !is_headless {
+                let boot_desc = if self.deploy_opts.target == DeployTarget::MacOs {
+                    tr("写入用户级 LaunchAgent，登录后自动后台上线", "Configure per-user LaunchAgent to start hidden at login")
+                } else {
+                    tr("写入 XDG autostart，桌面登录后自动后台上线", "Configure XDG autostart to start hidden at desktop login")
+                };
+                Item::new(Lead::Icon(ic::SERVICE), tr("登录自动上线", "Start at Login"))
+                    .desc(boot_desc)
+                    .show(ui, |ui| {
+                        switch(ui, &mut self.deploy_opts.boot_online, true, "deploy-boot-online");
+                    });
+            }
+
+            Item::new(Lead::Icon(ic::SHIELD), tr("常用权限与行为", "Permissions & Behavior"))
+                .desc(tr("点击切换目标端默认开关", "Toggle target default capabilities"))
+                .show(ui, |_| {});
+            egui::Frame::new()
+                .inner_margin(Margin { left: 50, right: 18, top: 0, bottom: 14 })
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        if set_chip(ui, tr("局域网发现", "LAN"), self.deploy_opts.lan_visible).clicked() {
+                            self.deploy_opts.lan_visible = !self.deploy_opts.lan_visible;
+                        }
+                        if !is_headless {
+                            if set_chip(ui, tr("锁屏控制", "Lock Screen"), self.deploy_opts.lock_control).clicked() {
+                                self.deploy_opts.lock_control = !self.deploy_opts.lock_control;
+                            }
+                            if set_chip(ui, tr("插电防休眠", "Stay Awake"), self.deploy_opts.stay_awake).clicked() {
+                                self.deploy_opts.stay_awake = !self.deploy_opts.stay_awake;
+                            }
+                            if set_chip(ui, tr("部署后开大厅", "Open Lobby"), self.deploy_opts.open_lobby).clicked() {
+                                self.deploy_opts.open_lobby = !self.deploy_opts.open_lobby;
+                            }
+                        }
+                        if is_win && set_chip(ui, tr("允许 --admin", "Allow --admin"), self.deploy_opts.ai_admin).clicked() {
+                            self.deploy_opts.ai_admin = !self.deploy_opts.ai_admin;
+                        }
+                    });
+                });
+        });
+
+        // 3. 实时预览与导出
+        ui.add_space(22.0);
+        set_head(
+            ui,
+            tr("导出与一键命令", "Export & One-Liner"),
+            Some(tr("预览默认脱敏；点击复制或导出时才填入真实批量码", "Preview masks the live code; real token is filled only on Copy or Export")),
+        );
+        let is_win = self.deploy_opts.target == DeployTarget::Windows;
+        let mut do_copy = false;
+        let mut do_export = false;
+        group(ui, |ui| {
+            let copy_lbl = match self.deploy_opts.target {
+                DeployTarget::Windows => tr("复制 PowerShell 命令", "Copy PowerShell"),
+                DeployTarget::MacOs => tr("复制 macOS 命令", "Copy macOS Command"),
+                DeployTarget::LinuxDesktop | DeployTarget::LinuxHeadless => tr("复制 Linux 命令", "Copy Linux Command"),
+            };
+            Item::new(Lead::Icon(ic::COPY), tr("生成并导出", "Generate & Export"))
+                .desc(tr("剪贴板和导出文件均含有效入组凭据，请仅交给管理员", "Copied commands and exported files contain live enrollment credentials"))
+                .first(true)
+                .right_width(360.0)
+                .show(ui, |ui| {
+                    if Btn::new(copy_lbl).look(Look::Primary).show(ui).clicked() {
+                        do_copy = true;
+                    }
+                    if is_win && Btn::new(tr("导出 deploy.toml", "Export deploy.toml")).show(ui).clicked() {
+                        do_export = true;
+                    }
+                    let prev_lbl = if self.deploy_opts.preview_open { tr("收起预览", "Hide Preview") } else { tr("查看预览", "Preview") };
+                    if Btn::new(prev_lbl).look(Look::Ghost).show(ui).clicked() {
+                        self.deploy_opts.preview_open = !self.deploy_opts.preview_open;
+                    }
+                });
+            if self.deploy_opts.preview_open {
+                let preview_token = if snap.batch.as_ref().is_some_and(|b| b.usable) {
+                    tr("<rcb1…(已签发)>", "<rcb1…(active)>")
+                } else {
+                    tr("<生成后自动填入 rcb1…>", "<rcb1…(auto-minted on copy/export)>")
+                };
+                let preview_cfg = self.deploy_opts.build_deploy_config(snap, preview_token.to_owned());
+                let mut text = crate::deploy::render_command(&preview_cfg, self.deploy_opts.target);
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(pal().field)
+                    .stroke(Stroke::new(1.0, pal().stroke))
+                    .corner_radius(8.0)
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut text)
+                                    .font(FontId::monospace(11.5))
+                                    .desired_width(f32::INFINITY)
+                                    .interactive(false),
+                            );
+                        });
+                    });
+            }
+        });
+        if (do_copy || do_export) && let Some(code) = self.fetch_batch_code(snap, false) {
+            let cfg = self.deploy_opts.build_deploy_config(snap, code);
+            if do_export {
+                match crate::deploy::export_config(&cfg) {
+                    Ok(path) => self.toast(Tone::Ok, format!("{} {}", tr("已导出至", "Saved to"), path.display())),
+                    Err(e) => self.toast(Tone::Err, format!("{e:#}")),
+                }
+            } else {
+                ui.ctx().copy_text(crate::deploy::render_command(&cfg, self.deploy_opts.target));
+                self.toast(Tone::Ok, tr("已复制；命令含有效注册码，请仅交给管理员", "Copied; this command contains a live enrollment code. Share only with administrators."));
+            }
+        }
+
+        // 4. 已登记设备批量运维
+        ui.add_space(22.0);
+        let online_pcs: Vec<_> = snap.devs.iter()
+            .filter(|d| d.listed && !d.phone && matches!(d.status, Status::Online { .. }))
+            .collect();
+        let updatable: Vec<_> = online_pcs.iter().filter(|d| d.can_remote_update()).collect();
+        set_head(
+            ui,
+            tr("已登记设备批量运维", "Fleet Operations"),
+            Some(tr("仅对已设本机为「我的设备」（免确认）的在线电脑生效；同步中转会替换目标端原有私有列表", "Applies only to online PCs that auto-accept this computer; relay sync replaces target private relays")),
+        );
+        group(ui, |ui| {
+            let updating = self.remote_update.upgrade().is_some();
+            if !updatable.is_empty() || updating {
+                let targets: Vec<_> = updatable.iter()
+                    .filter(|d| d.version.is_empty() || crate::update::is_newer(crate::update::APP_VERSION, &d.version))
+                    .map(|d| d.id)
+                    .collect();
+                let batch_desc = if is_en() {
+                    format!("{} updatable PCs online, {} older/unknown version", updatable.len(), targets.len())
+                } else {
+                    format!("当前 {} 台可远程升级电脑在线，其中 {} 台版本较旧或未知", updatable.len(), targets.len())
+                };
+                Item::new(Lead::Icon(ic::REFRESH), tr("批量远程升级", "Batch Remote Update"))
+                    .desc(&batch_desc)
+                    .first(true)
+                    .show(ui, |ui| {
+                        let label = if updating { tr("升级中…", "Updating…") } else { tr("升级旧版设备", "Update Outdated") };
+                        if Btn::new(label).enabled(!updating && !targets.is_empty()).show(ui).clicked() {
+                            self.trigger_batch_remote_update(ui.ctx(), targets);
+                        }
+                    });
+            }
+            let sync_desc = if active_relay_count == 0 {
+                tr("同步本机公网中转开关到全部在线设备（清空对方私有列表）", "Sync public relay setting to all online PCs (clears private relays)")
+            } else {
+                tr("把本机自建中转列表和策略同步到全部在线设备（替换对方私有列表）", "Sync this PC's private relays and policy to all online PCs (replaces target list)")
+            };
+            Item::new(Lead::Icon(ic::SERVER), tr("批量同步中转配置", "Sync Relay Config"))
+                .desc(sync_desc)
+                .first(updatable.is_empty() && !updating)
+                .show(ui, |ui| {
+                    let targets: Vec<EndpointId> = online_pcs.iter().map(|d| d.id).collect();
+                    if Btn::new(tr("同步到全部在线设备", "Sync to Online PCs"))
+                        .enabled(!targets.is_empty())
+                        .show(ui)
+                        .clicked()
+                    {
+                        self.sync_relays_to_all(ui.ctx(), snap, targets);
+                    }
+                });
+        });
     }
 
 

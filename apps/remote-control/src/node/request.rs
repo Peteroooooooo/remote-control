@@ -92,11 +92,7 @@ pub(super) fn text_lobby_active(sh: &Shared) -> bool {
 fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
     let dir = super::handoff_tests::temp_dir("snapshot-generation");
     std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n")?;
-    let mut options = super::test_options();
-    options.key = dir.join("device.key");
-    options.lan = false;
-    #[cfg(win_mac_desktop)]
-    { options.manage_vdisplays = false; }
+    let options = Options::ephemeral(dir.join("device.key"));
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let node = rt.block_on(Node::start(options))?;
     rt.block_on(async {
@@ -110,6 +106,15 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
         node.sh.changed();
         tokio::time::timeout(Duration::from_millis(500), wait).await.unwrap();
     });
+    let peek = node.request("peek");
+    let row = peek.lines().find(|line| line.starts_with("settings\t")).context("settings missing")?;
+    assert_eq!(row.split('\t').count(), 16);
+    assert!(node.request("set\tfleet\t1").starts_with("err\tunknown settings key"));
+    #[cfg(not(win_mac_desktop))]
+    {
+        assert_eq!(node.request("admin-trigger-update\tbad-id"), "err\tbad id\n");
+        assert_eq!(node.request("prepare-update"), "err\tself-update is not supported on Linux\n");
+    }
     let before = node.state_generation();
     Node::check_local_ipc_version(|req| Ok(node.request(req)))?;
     assert_eq!(node.state_generation(), before, "version queries must not wake lobby polling");
@@ -186,6 +191,55 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn current_batch_code_only_reads_a_usable_batch() -> Result<()> {
+    let dir = super::handoff_tests::temp_dir("batch-code-current");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n")?;
+    let key = dir.join("device.key");
+    let path = crate::batch::batch_path(&key);
+    let opts = Options::ephemeral(key);
+    assert!(!opts.lan && !opts.service && opts.allow.is_empty());
+    #[cfg(win_mac_desktop)]
+    assert!(!opts.manage_vdisplays);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let node = rt.block_on(Node::start(opts))?;
+    let read = || node.request("batch-code-current");
+    let inactive = "err\tno active batch code";
+    assert_eq!(read(), inactive);
+    assert!(!path.exists());
+    assert!(node.request("batch-code\t1\t1").starts_with("ok\t"));
+    let saved = std::fs::read(&path)?;
+    let generation = node.state_generation();
+    let token = {
+        let mut st = node.sh.st.lock().unwrap();
+        let b = st.batch.as_mut().unwrap();
+        b.code_text.clear(); // Stale stored hints must not be echoed back.
+        b.token
+    };
+    let answer = read();
+    let code = BatchCode::decode(answer.strip_prefix("ok\t").context("missing current code")?)?;
+    assert!(code.token == token && code.controller == node.sh.me);
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        st.batch.as_mut().unwrap().enrolled.push(SecretKey::generate().public());
+    }
+    assert_eq!(read(), inactive);
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        let b = st.batch.as_mut().unwrap();
+        b.enrolled.clear();
+        b.expires_at = rc_ident::proof::unix_now();
+    }
+    assert_eq!(read(), inactive);
+    assert_eq!(generation, node.state_generation());
+    assert!(std::fs::read(&path)? == saved);
+    rt.block_on(node.stop());
+    drop((node, rt));
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 // A local node without any window reports is a headless host. Only an explicit
 // close from a named lobby may replace that initial state.
 fn record_lobby_close(current: &mut Option<String>, closed: &mut Option<String>, seen: &mut Option<Instant>, window: &str) -> bool {
@@ -224,9 +278,8 @@ fn issue111_initial_close_reopen_and_close_ignores_stale_reports() {
 
 impl Node {
     /// Version of the local node command protocol, independent of the release version.
-    pub(crate) const LOCAL_IPC_VERSION: u32 = 2;
+    pub(crate) const LOCAL_IPC_VERSION: u32 = 3;
 
-    #[cfg(any(test, feature = "desktop"))]
     pub(crate) fn check_local_ipc_version(request: impl FnOnce(&str) -> Result<String>) -> Result<()> {
         let reply = request("ipc-version").context("could not check the running node's local IPC version")?;
         if reply != format!("ok\t{}", Self::LOCAL_IPC_VERSION) {
@@ -318,7 +371,7 @@ impl Node {
             "version" => return format!("ok\n{}\n", crate::release::APP_VERSION),
             "ipc-version" if f.len() == 1 => return format!("ok\t{}", Self::LOCAL_IPC_VERSION),
             #[cfg(not(win_mac_desktop))]
-            "prepare-update" | "admin-check-update" | "admin-trigger-update" => {
+            "prepare-update" => {
                 return "err\tself-update is not supported on Linux\n".into();
             }
             #[cfg(win_mac_desktop)]
@@ -339,14 +392,12 @@ impl Node {
                     None => "err\tbad id\n".into(),
                 };
             }
-            #[cfg(win_mac_desktop)]
             "admin-check-update" => {
                 return match parse_id(1) {
                     Some(id) => self.format_admin_res(self.admin_call(id, proto::ADMIN_CHECK_UPDATE, String::new(), Duration::from_secs(20))),
                     None => "err\tbad id\n".into(),
                 };
             }
-            #[cfg(win_mac_desktop)]
             "admin-trigger-update" => {
                 return match parse_id(1) {
                     Some(id) => {
@@ -438,9 +489,12 @@ impl Node {
                     .map(|s| s.parse().context("bad max_devices"))
                     .transpose()?
                     .unwrap_or(crate::batch::DEFAULT_MAX_DEVICES);
-                self.issue_batch_code(ttl_hours, max_devices, false)
+                self.issue_batch_code(ttl_hours, max_devices)
             })(),
-            "batch-code-reuse" => self.issue_batch_code(crate::batch::DEFAULT_TTL_HOURS, crate::batch::DEFAULT_MAX_DEVICES, true),
+            "batch-code-current" if f.len() == 1 => {
+                notify = false;
+                self.current_batch_code()
+            }
             "batch-revoke" => self.revoke_batch_code(),
             "revoke" => self.revoke(f.get(1).copied().unwrap_or("")),
             "paste" => self.paste(f.get(1).copied().unwrap_or("")),
@@ -509,7 +563,6 @@ impl Node {
                     },
                     "host-only" => Ok(self.settings(|s| s.host_only = on)),
                     "hide-trans-tip" => Ok(self.settings(|s| s.hide_trans_tip = on)),
-                    "fleet" => Ok(self.settings(|s| s.fleet_mode = on)),
                     "ai-admin" => Ok(self.settings(|s| s.ai_admin = on)),
                     _ => Err(anyhow!("unknown settings key {key}")),
                 }
@@ -718,7 +771,7 @@ impl Node {
         }
         let s = &st.settings;
         out += &format!(
-            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             s.shown_name(),
             s.name,
             s.public_relays as u8,
@@ -731,7 +784,6 @@ impl Node {
             s.theme.as_str(),
             s.hide_trans_tip as u8,
             s.theme_axes.as_str(),
-            s.fleet_mode as u8,
             s.file_save_dir.as_deref().unwrap_or(""),
             s.primary as u8,
             s.wake_display_on_connect as u8,
@@ -1593,9 +1645,6 @@ fn write_row(
     let _ = writeln!(out, "\t{rtt:.1}\t{path}\t{lan}\t{name}\t{ask}\t{phone}\t{form}\t{version}\t{platform}\t{group}");
 }
 
-/// The pipe the lobby uses to reach the node in the service's helper.
-pub const PIPE: &str = r"\\.\pipe\remote-control-node";
-
 /// The pipe of a node without the service (in the lobby or `host`) in
 /// Windows session `session`, for `remote-control ctl`.
 fn user_pipe(session: u32) -> String {
@@ -1674,7 +1723,7 @@ pub(crate) fn request_timeout(req: &str, default: Duration) -> Duration {
         "easytier-room" | "easytier-save" => 5,
         "admin-trigger-update" => 200,
         "admin-check-update" | "admin-get-config" | "admin-set-config" | "prepare-update" => 30,
-        "code" | "batch-code" | "batch-code-reuse" | "batch-revoke" | "revoke" |
+        "code" | "batch-code" | "batch-revoke" | "revoke" |
         "paste" | "allow-batch" | "relay-claim" | "relay-use" | "vdisplay-install" | "vdisplay-uninstall" |
         "vdisplay-add" | "vdisplay-close" => 60,
         _ => 0,
@@ -1726,15 +1775,7 @@ pub fn call(req: &str) -> Result<String> {
     Err(last)
 }
 
-/// One request to the node whose settings are this user's: the service's,
-/// else the one in this Windows session, never another session's.
-#[cfg(feature = "desktop")]
-pub fn call_here(req: &str) -> Result<String> {
-    call_here_with_wait(req, request_timeout(req, Duration::from_secs(2)))
-}
-
 /// Like [`call_here`], with a custom pipe connect/reply timeout.
-#[cfg(feature = "desktop")]
 pub fn call_here_with_wait(req: &str, wait: Duration) -> Result<String> {
     if let Some(p) = test_pipe() {
         return crate::pipe::call(&p, req, wait);

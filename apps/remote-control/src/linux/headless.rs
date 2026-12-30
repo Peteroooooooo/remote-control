@@ -40,10 +40,3 @@ pub fn run(args: HostArgs) -> Result<()> {
     let r = crate::runtime()?.block_on(node::run_headless(opts));
     crate::leave_after_goodbye(r)
 }
-
-pub fn devices() -> Result<()> {
-    for (id, name, status) in crate::term::devices()? {
-        println!("{id}\t{status}\t{name}");
-    }
-    Ok(())
-}

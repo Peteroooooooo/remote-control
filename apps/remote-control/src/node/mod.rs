@@ -78,13 +78,20 @@ mod state;
 pub use lifecycle::run_headless;
 #[cfg(linux_desktop)]
 pub(crate) use lifecycle::start_local;
-pub use request::call;
+pub use request::{call, call_here_with_wait};
 #[cfg(feature = "desktop")]
 pub(crate) use request::request_timeout;
-#[cfg(feature = "desktop")]
-pub use request::{PIPE, call_here, call_here_with_wait};
 #[cfg(win_mac_desktop)]
 pub use request::serve_pipe;
+
+/// The pipe the lobby uses to reach the node in the service's helper.
+pub const PIPE: &str = r"\\.\pipe\remote-control-node";
+
+/// One request to the node whose settings are this user's: the service's,
+/// else the one in this Windows session, never another session's.
+pub fn call_here(req: &str) -> Result<String> {
+    call_here_with_wait(req, request::request_timeout(req, Duration::from_secs(2)))
+}
 
 pub struct Options {
     pub key: PathBuf,
@@ -100,6 +107,21 @@ pub struct Options {
     #[cfg(win_mac_desktop)]
     /// Own the SudoVDA virtual display manager (true for helper/lobby/host; false for short-lived CLI/tests).
     pub manage_vdisplays: bool,
+}
+
+impl Options {
+    pub(crate) fn ephemeral(key: PathBuf) -> Self {
+        Self {
+            key,
+            service: false,
+            allow: Vec::new(),
+            lan: false,
+            #[cfg(win_mac_desktop)]
+            pipe: host::HostArgs::defaults().pipe_config(),
+            #[cfg(win_mac_desktop)]
+            manage_vdisplays: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

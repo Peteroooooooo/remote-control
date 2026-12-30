@@ -9,6 +9,8 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 mod batch;
+mod cli;
+mod deploy;
 mod discovery;
 mod files;
 #[cfg(feature = "desktop")]
@@ -186,7 +188,6 @@ enum Cmd {
         #[arg(long)]
         key: Option<std::path::PathBuf>,
     },
-    #[cfg(win_mac_desktop)]
     /// Print a one-time `rc1…` connection code from the running service, lobby, or host.
     Code(cli::CodeArgs),
     #[cfg(win_mac_desktop)]
@@ -203,15 +204,19 @@ enum Cmd {
         #[arg(long)]
         key: Option<std::path::PathBuf>,
     },
-    #[cfg(win_mac_desktop)]
     /// List the device list (and, with --scan, devices on the LAN).
     Devices(cli::DevicesArgs),
     #[cfg(not(win_mac_desktop))]
     /// Run the node for explicitly authorized devices without a lobby.
     Host(headless::HostArgs),
-    #[cfg(not(win_mac_desktop))]
-    /// List devices known to the running node.
-    Devices,
+    /// Change settings as the Settings page does, e.g. `set relay rcr1… public off`.
+    #[command(after_help = cli::SET_HELP)]
+    Set(cli::SetArgs),
+    /// Send one request to the running lobby, host or service (for tests).
+    #[command(hide = true)]
+    Ctl(cli::CtlArgs),
+    /// Provision this computer from a deploy.toml config file (batch deployment).
+    Deploy(deploy::DeployArgs),
     #[cfg(not(win_mac_desktop))]
     /// Self-update is unavailable on this build.
     Update,
@@ -343,12 +348,6 @@ enum Cmd {
 #[cfg(win_mac_desktop)]
 #[derive(Subcommand)]
 enum DesktopCmd {
-    /// Change settings as the Settings page does, e.g. `set relay rcr1… public off`.
-    #[command(after_help = cli::SET_HELP)]
-    Set(cli::SetArgs),
-    /// Send one request to the running lobby, host or service (for tests).
-    #[command(hide = true)]
-    Ctl(cli::CtlArgs),
     /// Check how the encoder follows bitrate changes (no network; for tests).
     EncTest(enctest::EncTestArgs),
     /// Install the service (admin): starts with Windows, works on the UAC
@@ -382,8 +381,6 @@ enum DesktopCmd {
     Vdisplay(cli::VdisplayArgs),
     /// Check for a newer release and optionally download and install it.
     Update(update::UpdateArgs),
-    /// Provision this computer from a deploy.toml config file (batch deployment).
-    Deploy(deploy::DeployArgs),
     /// Elevated network fix helper invoked by the lobby.
     #[command(hide = true)]
     FixNet(doctor::FixNetArgs),
@@ -693,7 +690,6 @@ fn main() -> Result<()> {
             println!("{}", k.public());
             Ok(())
         }
-        #[cfg(win_mac_desktop)]
         Cmd::Code(a) => cli::code(a),
         #[cfg(win_mac_desktop)]
         Cmd::Host(a) => {
@@ -743,7 +739,6 @@ fn main() -> Result<()> {
         Cmd::InstallUnlockHelper => unlock::install_helper(),
         #[cfg(linux_desktop)]
         Cmd::UninstallUnlockHelper => unlock::uninstall_helper(),
-        #[cfg(win_mac_desktop)]
         Cmd::Devices(a) => cli::devices(a),
         Cmd::Shell { device } => exit_with(term::shell(&device)),
         Cmd::Exec {
@@ -823,8 +818,9 @@ fn main() -> Result<()> {
         },
         #[cfg(not(win_mac_desktop))]
         Cmd::Host(a) => headless::run(a),
-        #[cfg(not(win_mac_desktop))]
-        Cmd::Devices => headless::devices(),
+        Cmd::Set(a) => cli::set(a),
+        Cmd::Ctl(a) => cli::ctl(a),
+        Cmd::Deploy(a) => deploy::run_cli(a),
         #[cfg(not(win_mac_desktop))]
         Cmd::Update => anyhow::bail!("self-update is not supported on Linux ({})", release::MANIFEST),
         #[cfg(win_mac_desktop)]
@@ -835,8 +831,6 @@ fn main() -> Result<()> {
 #[cfg(win_mac_desktop)]
 fn run_desktop(cmd: DesktopCmd) -> Result<()> {
     match cmd {
-        DesktopCmd::Set(a) => cli::set(a),
-        DesktopCmd::Ctl(a) => cli::ctl(a),
         DesktopCmd::EncTest(a) => enctest::run(a),
         DesktopCmd::InstallService { allow, from_lobby, lobby_pid } => {
             if from_lobby.is_some() {
@@ -854,7 +848,6 @@ fn run_desktop(cmd: DesktopCmd) -> Result<()> {
         DesktopCmd::RestartService => install::restart_service(),
         DesktopCmd::Vdisplay(a) => cli::vdisplay(a),
         DesktopCmd::Update(a) => update::run_cli(a),
-        DesktopCmd::Deploy(a) => deploy::run_cli(a),
         DesktopCmd::FixNet(a) => doctor::run_fix_net(a),
         DesktopCmd::ApplyUpdate(a) => update::apply_update(a),
         DesktopCmd::Service { key } => {
@@ -949,6 +942,15 @@ fn leave_after_goodbye(r: Result<()>) -> Result<()> {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn management_commands_parse_on_every_build() {
+        assert!(matches!(parse(&["code", "--batch"]).cmd, Some(Cmd::Code(_))));
+        assert!(matches!(parse(&["devices", "--json"]).cmd, Some(Cmd::Devices(_))));
+        assert!(matches!(parse(&["set", "name", "test"]).cmd, Some(Cmd::Set(_))));
+        assert!(matches!(parse(&["ctl", "peek"]).cmd, Some(Cmd::Ctl(_))));
+        assert!(matches!(parse(&["deploy", "--config", "test.toml"]).cmd, Some(Cmd::Deploy(_))));
+    }
 
     fn parse(args: &[&str]) -> Cli {
         Cli::try_parse_from(std::iter::once("remote-control").chain(args.iter().copied()))

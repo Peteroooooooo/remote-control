@@ -50,8 +50,6 @@ pub struct Snap {
     pub host_only: bool,
     /// User dismissed the lobby banner suggesting enabling Windows transparency effects.
     pub hide_trans_tip: bool,
-    /// Show fleet management & batch deployment UI (enabled via `remote-control set fleet on`).
-    pub fleet_mode: bool,
     pub file_save_dir: String,
     pub files_active: bool,
     pub files_supported: bool,
@@ -228,7 +226,7 @@ pub const PREVIEW: bool = cfg!(feature = "preview");
 fn preview_snap() -> String {
     let id = |n: u8| SecretKey::from_bytes(&[n; 32]).public();
     let mut t = format!("me\t{}\t0\t{}\n", id(9), crate::discovery::local_device_form());
-    t.push_str("settings\t主力机\t主力机\t1\t1\t0\t0\t0\tzh\t0\tauto\t0\t\t0\t\t0\t1\n");
+    t.push_str("settings\t主力机\t主力机\t1\t1\t0\t0\t0\tzh\t0\tauto\t0\t\t\t0\t1\n");
     t.push_str("easytier\t运行中 · 2 个节点，其中 1 个直连\t1\n");
     t.push_str("relay\thttps://relay-a.example.com\thome\t\t23\n");
     t.push_str("relay\thttps://relay-b.example.com\ton\t\t41\n");
@@ -296,7 +294,7 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         let width = match f[0] {
-            "me" | "code" => 4, "settings" => 17, "dev" => 16, "batch" | "relay" => 5,
+            "me" | "code" => 4, "settings" | "dev" => 16, "batch" | "relay" => 5,
             "hosting" | "notice" | "easytier" | "gdriver" => 3, "asking" | "suggest" | "gen" | "group" => 2,
             "files-supported" | "files-active" | "file-text" | "file-received" => 1,
             "vdriver" => 6, "vdisp" => 12,
@@ -331,10 +329,9 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
                     s.theme_axes = a;
                     has_axes = true;
                 }
-                s.fleet_mode = on(13);
-                s.file_save_dir = g(14);
-                s.relay_primary = on(15);
-                s.wake_display_on_connect = on(16);
+                s.file_save_dir = g(13);
+                s.relay_primary = on(14);
+                s.wake_display_on_connect = on(15);
             }
             "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3), rtt_ms: f[4].parse().ok() }),
             "files-active" => s.files_active = true,
@@ -1193,7 +1190,7 @@ impl Sh {
             Some(n) => n.request(line),
             None => {
                 let call = |req: &str| crate::pipe::call(node::PIPE, req, node::request_timeout(req, Duration::from_secs(1)));
-                if matches!(line, "batch-revoke" | "batch-code-reuse") {
+                if line == "batch-revoke" || line.starts_with("batch-code") {
                     node::Node::check_local_ipc_version(call)?;
                 }
                 call(line)?
@@ -2388,19 +2385,23 @@ impl Backend {
         );
     }
     pub fn service(&self, install: bool) {
-        #[cfg(win_mac_desktop)]
+        #[cfg(windows)]
         self.start_service_setup(install, None);
-        #[cfg(not(win_mac_desktop))]
+        #[cfg(not(windows))]
         self.start_service_setup(install);
     }
 
-    #[cfg(win_mac_desktop)]
+    #[cfg(windows)]
     pub fn service_after_deploy(&self, receipt: crate::deploy::DeployReceipt) {
         self.start_service_setup(true, Some(receipt));
     }
 
     #[cfg(win_mac_desktop)]
-    fn start_service_setup(&self, install: bool, receipt: Option<crate::deploy::DeployReceipt>) {
+    fn start_service_setup(
+        &self,
+        install: bool,
+        #[cfg(windows)] receipt: Option<crate::deploy::DeployReceipt>,
+    ) {
         if PREVIEW {
             return self.preview_only();
         }
@@ -2453,6 +2454,7 @@ impl Backend {
                 sh.changed();
             };
             let r = run_elevated(install, &sh.key, on_started).and_then(|msg| {
+                #[cfg(windows)]
                 if let Some(receipt) = receipt {
                     crate::deploy::ensure_running().context("deploy.toml retained for retry")?;
                     receipt.finish()?;
@@ -3541,14 +3543,14 @@ mod tests {
 
     #[test]
     fn current_settings_do_not_infer_primary_from_probe_and_reject_missing_columns() {
-        let row = "settings\tPC\t\t1\t1\t0\t1\t0\ten\t0\tauto\t0\t\t1\tfolder";
+        let row = "settings\tPC\t\t1\t1\t0\t1\t0\ten\t0\tauto\t0\t\tfolder";
         for primary in [false, true] {
             for wake in [false, true] {
                 for state in ["home", "pdown", "wait", "fail"] {
                     let snap = parse(&format!("{row}\t{}\t{}\nrelay\thttps://a.test/\t{state}\t\t\n",
                         primary as u8, wake as u8));
                     assert_eq!(snap.file_save_dir, "folder");
-                    assert!(snap.fleet_mode && !snap.awake);
+                    assert!(!snap.awake);
                     assert_eq!((snap.relay_primary, snap.wake_display_on_connect), (primary, wake));
                 }
             }

@@ -7,8 +7,6 @@ mod audio;
 #[cfg(windows)]
 mod capture;
 #[cfg(win_mac_desktop)]
-mod cli;
-#[cfg(win_mac_desktop)]
 #[cfg_attr(target_os = "macos", path = "mac/consent.rs")]
 mod consent;
 #[cfg(win_mac_desktop)]
@@ -27,8 +25,6 @@ mod ccd;
 mod cursor;
 #[cfg(windows)]
 mod decode;
-#[cfg(win_mac_desktop)]
-mod deploy;
 #[cfg(win_mac_desktop)]
 #[cfg_attr(target_os = "macos", path = "mac/desktop.rs")]
 mod desktop;

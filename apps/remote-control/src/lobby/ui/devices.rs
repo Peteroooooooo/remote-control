@@ -3032,9 +3032,7 @@ impl App {
                     self.trigger_remote_update(ui.ctx(), d.id, d.name.clone());
                 }
             }
-            if self.fleet_mode
-                && menu_item_enabled(ui, Some(ic::GEAR), tr("远程配置", "Remote Config"), None, false, false, online).clicked()
-            {
+            if menu_item_enabled(ui, Some(ic::GEAR), tr("远程配置", "Remote Config"), None, false, false, online).clicked() {
                 ui.close();
                 self.open_remote_config(ui.ctx(), d.id, d.name.clone(), d.platform);
             }
