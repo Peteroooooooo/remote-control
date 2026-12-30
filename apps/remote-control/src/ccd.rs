@@ -7,7 +7,8 @@ use windows::Win32::{
         DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
         DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
         DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
-        DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TOPOLOGY_CLONE,
+        DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_ROTATION_ROTATE90, DISPLAYCONFIG_ROTATION_ROTATE270,
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TOPOLOGY_CLONE,
         DISPLAYCONFIG_TOPOLOGY_ID, DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo,
         GetDisplayConfigBufferSizes, QDC_DATABASE_CURRENT, QDC_ONLY_ACTIVE_PATHS, QDC_VIRTUAL_MODE_AWARE,
         QDC_VIRTUAL_REFRESH_RATE_AWARE, QUERY_DISPLAY_CONFIG_FLAGS, QueryDisplayConfig,
@@ -145,7 +146,7 @@ pub(crate) fn source_device_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<Strin
     }
 }
 
-fn source_mode_index(p: &DISPLAYCONFIG_PATH_INFO) -> usize {
+pub(crate) fn source_mode_index(p: &DISPLAYCONFIG_PATH_INFO) -> usize {
     let raw = unsafe { p.sourceInfo.Anonymous.modeInfoIdx };
     if (p.flags & windows::Win32::Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE) != 0 {
         (raw >> 16) as usize
@@ -162,23 +163,16 @@ pub(crate) fn normalize_topology_positions(
     paths: &[DISPLAYCONFIG_PATH_INFO],
     modes: &mut [DISPLAYCONFIG_MODE_INFO],
 ) {
-    let mut idxs: Vec<usize> = Vec::new();
+    let mut sources: Vec<(usize, &DISPLAYCONFIG_PATH_INFO)> = Vec::new();
     for p in paths {
         let idx = source_mode_index(p);
-        if idx < modes.len()
-            && modes[idx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
-            && !idxs.contains(&idx)
-        {
-            idxs.push(idx);
+        if !sources.iter().any(|&(seen, _)| seen == idx) && source_rect(p, modes).is_some() {
+            sources.push((idx, p));
         }
     }
-    if idxs.is_empty() {
+    if sources.is_empty() {
         return;
     }
-    let rect_of = |modes: &[DISPLAYCONFIG_MODE_INFO], idx: usize| -> (i32, i32, u32, u32) {
-        let s = unsafe { modes[idx].Anonymous.sourceMode };
-        (s.position.x, s.position.y, s.width, s.height)
-    };
     let touch = |a: (i32, i32, u32, u32), b: (i32, i32, u32, u32)| -> bool {
         let (ax1, ay1, ax2, ay2) = (a.0 as i64, a.1 as i64, a.0 as i64 + a.2 as i64, a.1 as i64 + a.3 as i64);
         let (bx1, by1, bx2, by2) = (b.0 as i64, b.1 as i64, b.0 as i64 + b.2 as i64, b.1 as i64 + b.3 as i64);
@@ -189,18 +183,18 @@ pub(crate) fn normalize_topology_positions(
         (x_touch && y_overlap) || (y_touch && x_overlap)
     };
     let origin = |modes: &[DISPLAYCONFIG_MODE_INFO]| {
-        idxs.iter().position(|&idx| matches!(rect_of(modes, idx), (0, 0, _, _)))
+        sources.iter().position(|&(_, p)| matches!(source_rect(p, modes), Some((0, 0, _, _))))
     };
     let anchor = origin(modes).unwrap_or(0);
-    for _ in 1..idxs.len() {
+    for _ in 1..sources.len() {
         let component = |seed: usize| {
-            let mut included = vec![false; idxs.len()];
+            let mut included = vec![false; sources.len()];
             let mut stack = vec![seed];
             included[seed] = true;
             while let Some(u) = stack.pop() {
-                let ru = rect_of(modes, idxs[u]);
-                for v in 0..idxs.len() {
-                    if !included[v] && touch(ru, rect_of(modes, idxs[v])) {
+                let ru = source_rect(sources[u].1, modes).unwrap();
+                for v in 0..sources.len() {
+                    if !included[v] && touch(ru, source_rect(sources[v].1, modes).unwrap()) {
                         included[v] = true;
                         stack.push(v);
                     }
@@ -211,13 +205,13 @@ pub(crate) fn normalize_topology_positions(
         let comp = component(anchor);
         if comp.iter().all(|&c| c) { break; }
         let mut best: Option<(i64, usize, i32, i32)> = None;
-        for u in 0..idxs.len() {
+        for u in 0..sources.len() {
             if !comp[u] { continue; }
-            let a = rect_of(modes, idxs[u]);
+            let a = source_rect(sources[u].1, modes).unwrap();
             let (ax1, ay1, ax2, ay2) = (a.0 as i64, a.1 as i64, a.0 as i64 + a.2 as i64, a.1 as i64 + a.3 as i64);
-            for v in 0..idxs.len() {
+            for v in 0..sources.len() {
                 if comp[v] { continue; }
-                let b = rect_of(modes, idxs[v]);
+                let b = source_rect(sources[v].1, modes).unwrap();
                 let (bx1, by1, bx2, by2) = (b.0 as i64, b.1 as i64, b.0 as i64 + b.2 as i64, b.1 as i64 + b.3 as i64);
                 let mut dx = if bx1 > ax2 { ax2 - bx1 } else if bx2 < ax1 { ax1 - bx2 } else { 0 };
                 let mut dy = if by1 > ay2 { ay2 - by1 } else if by2 < ay1 { ay1 - by2 } else { 0 };
@@ -237,7 +231,7 @@ pub(crate) fn normalize_topology_positions(
         }
         let Some((_, seed, dx, dy)) = best else { break; };
         let move_set = component(seed);
-        for (&idx, mv) in idxs.iter().zip(move_set) {
+        for (&(idx, _), mv) in sources.iter().zip(move_set) {
             if mv {
                 unsafe {
                     modes[idx].Anonymous.sourceMode.position.x += dx;
@@ -247,8 +241,8 @@ pub(crate) fn normalize_topology_positions(
         }
     }
     if origin(modes).is_none() {
-        let anchor = unsafe { modes[idxs[0]].Anonymous.sourceMode.position };
-        for &idx in &idxs {
+        let anchor = unsafe { modes[sources[0].0].Anonymous.sourceMode.position };
+        for &(idx, _) in &sources {
             unsafe {
                 modes[idx].Anonymous.sourceMode.position.x -= anchor.x;
                 modes[idx].Anonymous.sourceMode.position.y -= anchor.y;
@@ -262,7 +256,12 @@ pub(crate) fn source_rect(p: &DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MO
     let m = modes.get(idx)?;
     if m.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE { return None; }
     let src = unsafe { m.Anonymous.sourceMode };
-    Some((src.position.x, src.position.y, src.width, src.height))
+    // CCD keeps the source dimensions; layout needs the rotated desktop footprint.
+    let (w, h) = match p.targetInfo.rotation {
+        DISPLAYCONFIG_ROTATION_ROTATE90 | DISPLAYCONFIG_ROTATION_ROTATE270 => (src.height, src.width),
+        _ => (src.width, src.height),
+    };
+    Some((src.position.x, src.position.y, w, h))
 }
 
 // Undocumented DisplayConfig DPI packets used by Windows Settings.
@@ -402,20 +401,84 @@ pub(crate) fn apply_monitor_dpi(adapter_luid: LUID, source_id: u32, target_perce
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Devices::Display::QDC_ALL_PATHS;
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_ROTATION, DISPLAYCONFIG_ROTATION_IDENTITY, DISPLAYCONFIG_ROTATION_ROTATE180,
+        QDC_ALL_PATHS,
+    };
+
+    fn mode((x, y, w, h): (i32, i32, u32, u32)) -> DISPLAYCONFIG_MODE_INFO {
+        let mut m = DISPLAYCONFIG_MODE_INFO { infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, ..Default::default() };
+        let s = unsafe { &mut m.Anonymous.sourceMode };
+        s.position = windows::Win32::Foundation::POINTL { x, y };
+        s.width = w;
+        s.height = h;
+        m
+    }
+
+    fn path(index: u32, rotation: DISPLAYCONFIG_ROTATION) -> DISPLAYCONFIG_PATH_INFO {
+        let mut p = DISPLAYCONFIG_PATH_INFO::default();
+        p.sourceInfo.id = index;
+        p.sourceInfo.Anonymous.modeInfoIdx = index;
+        p.targetInfo.id = index;
+        p.targetInfo.rotation = rotation;
+        p
+    }
+
+    #[test]
+    fn source_rect_projects_only_quarter_turns() {
+        for (rotation, w, h, expected) in [
+            (DISPLAYCONFIG_ROTATION_IDENTITY, 2560, 1600, (2560, 1600)),
+            (DISPLAYCONFIG_ROTATION_IDENTITY, 1600, 2560, (1600, 2560)),
+            (DISPLAYCONFIG_ROTATION_ROTATE90, 2560, 1600, (1600, 2560)),
+            (DISPLAYCONFIG_ROTATION_ROTATE180, 2560, 1600, (2560, 1600)),
+            (DISPLAYCONFIG_ROTATION_ROTATE270, 2560, 1600, (1600, 2560)),
+        ] {
+            let modes = [mode((123, -617, w, h))];
+            assert_eq!(source_rect(&path(0, rotation), &modes), Some((123, -617, expected.0, expected.1)));
+        }
+    }
+
+    fn assert_normalized<const N: usize>(
+        paths: &[DISPLAYCONFIG_PATH_INFO], rects: [(i32, i32, u32, u32); N], positions: [(i32, i32); N],
+    ) {
+        let mut modes = rects.map(mode);
+        normalize_topology_positions(paths, &mut modes);
+        for ((m, (_, _, w, h)), (x, y)) in modes.iter().zip(rects).zip(positions) {
+            let s = unsafe { m.Anonymous.sourceMode };
+            assert_eq!((s.position.x, s.position.y, s.width, s.height), (x, y, w, h));
+        }
+    }
+
+    #[test]
+    fn normalize_closes_only_the_gap_after_right_portrait() {
+        let paths = [path(0, DISPLAYCONFIG_ROTATION_IDENTITY), path(1, DISPLAYCONFIG_ROTATION_ROTATE90),
+                     path(2, DISPLAYCONFIG_ROTATION_IDENTITY)];
+        for virtual_x in [5120, 4160] {
+            assert_normalized(&paths, [(0, 0, 2560, 1440), (2560, -617, 2560, 1600), (virtual_x, -617, 1920, 1080)],
+                              [(0, 0), (2560, -617), (4160, -617)]);
+        }
+    }
+
+    #[test]
+    fn normalize_preserves_portrait_above_primary() {
+        assert_normalized(&[path(0, DISPLAYCONFIG_ROTATION_IDENTITY), path(1, DISPLAYCONFIG_ROTATION_ROTATE90)],
+                          [(0, 0, 2560, 1440), (0, -2560, 2560, 1600)], [(0, 0), (0, -2560)]);
+    }
+
+    #[test]
+    fn normalize_translates_shared_source_only_once_beside_rotated_primary() {
+        let primary = path(0, DISPLAYCONFIG_ROTATION_ROTATE270);
+        let extended = path(1, DISPLAYCONFIG_ROTATION_IDENTITY);
+        let mut clone = extended;
+        clone.targetInfo.id = 2;
+        assert_normalized(&[primary, extended, clone], [(0, 0, 2560, 1440), (2560, 0, 1920, 1080)],
+                          [(0, 0), (1440, 0)]);
+    }
 
     #[test]
     fn closing_a_gap_keeps_the_origin_even_when_its_path_is_last() {
-        let mut modes = [0, 200].map(|x| {
-            let mut mode = DISPLAYCONFIG_MODE_INFO { infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, ..Default::default() };
-            let src = unsafe { &mut mode.Anonymous.sourceMode };
-            src.width = 100;
-            src.height = 100;
-            src.position.x = x;
-            mode
-        });
-        let mut paths = [DISPLAYCONFIG_PATH_INFO::default(); 2];
-        paths[0].sourceInfo.Anonymous.modeInfoIdx = 1; // Virtual first; primary second.
+        let mut modes = [mode((0, 0, 100, 100)), mode((200, 0, 100, 100))];
+        let paths = [path(1, DISPLAYCONFIG_ROTATION_IDENTITY), path(0, DISPLAYCONFIG_ROTATION_IDENTITY)];
 
         normalize_topology_positions(&paths, &mut modes);
         assert_eq!(source_rect(&paths[1], &modes), Some((0, 0, 100, 100)));

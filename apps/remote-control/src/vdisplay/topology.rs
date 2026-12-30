@@ -197,7 +197,7 @@ pub(super) fn place_extended_sources(
             if anchor.is_none_or(|(r, _)| oright > r) { anchor = Some((oright, oy)); }
         }
         if overlaps && let Some((ax, ay)) = anchor && let Ok(ax) = i32::try_from(ax) {
-            let idx = unsafe { path.sourceInfo.Anonymous.modeInfoIdx } as usize;
+            let idx = ccd::source_mode_index(path);
             modes[idx].Anonymous.sourceMode.position = windows::Win32::Foundation::POINTL { x: ax, y: ay as i32 };
             changed = true;
         }
@@ -345,6 +345,44 @@ mod tests {
         p.targetInfo.id = target;
         p.targetInfo.targetAvailable = BOOL::from(avail);
         p
+    }
+
+    #[test]
+    fn place_extended_source_uses_projected_portrait_bounds_and_is_idempotent() {
+        use windows::Win32::Devices::Display::{
+            DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_ROTATION_IDENTITY, DISPLAYCONFIG_ROTATION_ROTATE90,
+        };
+        use windows::Win32::Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
+
+        let mut paths = [0, 1, 2].map(|i| {
+            let mut p = path_with(1, i, true);
+            p.sourceInfo.id = i;
+            p.sourceInfo.Anonymous.modeInfoIdx = i;
+            p.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+            p
+        });
+        paths[1].targetInfo.rotation = DISPLAYCONFIG_ROTATION_ROTATE90;
+        let managed = [TargetKey::from_raw(&paths[2])];
+
+        for packed in [false, true] {
+            if packed {
+                paths[2].flags |= DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
+                paths[2].sourceInfo.Anonymous.modeInfoIdx = (2 << 16) | 0xffff;
+            }
+            for (initial_x, moved, final_y) in [(4160, false, 0), (3000, true, -617)] {
+                let mut modes = [(0, 0, 2560, 1440), (2560, -617, 2560, 1600), (initial_x, 0, 1920, 1080)].map(|(x, y, w, h)| {
+                    let mut m = DISPLAYCONFIG_MODE_INFO { infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, ..Default::default() };
+                    let s = unsafe { &mut m.Anonymous.sourceMode };
+                    s.position = windows::Win32::Foundation::POINTL { x, y };
+                    s.width = w;
+                    s.height = h;
+                    m
+                });
+                assert_eq!(place_extended_sources(&paths, &mut modes, &managed), moved);
+                assert_eq!(source_rect(&paths[2], &modes), Some((4160, final_y, 1920, 1080)));
+                assert!(!place_extended_sources(&paths, &mut modes, &managed));
+            }
+        }
     }
 
     #[test]
