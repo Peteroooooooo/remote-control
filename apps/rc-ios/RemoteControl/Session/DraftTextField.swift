@@ -10,6 +10,8 @@ final class DraftFieldHandle {
     var clear: (() -> Void)?
     /// Commits any active IME marked text into the binding immediately.
     var flushComposing: (() -> Void)?
+    /// Drops the local Direct IME shadow buffer when a remote key or submit invalidates caret context.
+    var resetDirectShadow: (() -> Void)?
     weak var owner: UIView?
 }
 
@@ -22,7 +24,9 @@ struct DraftTextField: UIViewRepresentable {
     let currentDirectGeneration: () -> UInt64?
     let onDirectPreedit: (UInt64, String) -> Void
     let onDirectCancelComposition: (UInt64) -> Void
-    let onDirectFinalize: (UInt64, String) -> Void
+    let onDirectBackspace: (UInt64, Int) -> Bool
+    let onDirectFinalize: (UInt64, String) -> Bool
+    var onDirectInvalidText: () -> Void = {}
     @Binding var text: String
     @Binding var isFocused: Bool
     @Binding var isComposing: Bool
@@ -59,6 +63,9 @@ struct DraftTextField: UIViewRepresentable {
         view.onFlushOnResign = { [weak coord = context.coordinator] tv in
             coord?.flushDraftText(from: tv)
         }
+        view.onDirectResign = { [weak coord = context.coordinator] in
+            coord?.clearDirectShadowState()
+        }
         view.onForwardKey = { [weak coord = context.coordinator] scan in
             guard let coord, coord.current else { return }
             coord.parent.onForwardKey(scan)
@@ -67,6 +74,7 @@ struct DraftTextField: UIViewRepresentable {
         handle?.deleteBackward = Self.deleteAction(view: view)
         handle?.clear = Self.clearAction(view: view, coordinator: context.coordinator)
         handle?.flushComposing = Self.flushAction(view: view, coordinator: context.coordinator)
+        handle?.resetDirectShadow = Self.resetDirectShadowAction(view: view, coordinator: context.coordinator)
         view.direct = directGeneration != nil
         view.placeholderText = placeholder
         view.textColor = .label
@@ -124,6 +132,12 @@ struct DraftTextField: UIViewRepresentable {
         let verticalInsets = uiView.textContainerInset.top + uiView.textContainerInset.bottom
         let effectiveMaxLines = directGeneration != nil ? 1 : max(1, maxLines)
         let minHeight = ceil(lineHeight + verticalInsets)
+        if directGeneration != nil {
+            if !uiView.isScrollEnabled {
+                uiView.isScrollEnabled = true
+            }
+            return CGSize(width: width, height: minHeight)
+        }
         let maxHeight = ceil(lineHeight * CGFloat(effectiveMaxLines) + verticalInsets)
         let fitting = uiView.sizeThatFits(CGSize(width: max(width, 1), height: .greatestFiniteMagnitude))
         let clampedHeight = min(max(ceil(fitting.height), minHeight), maxHeight)
@@ -139,16 +153,19 @@ struct DraftTextField: UIViewRepresentable {
             view.unmarkText()
             coordinator.flushDraftText(from: view)
         }
+        coordinator.clearDirectShadowState()
         view.delegate = nil
         view.onEmptyBackspace = {}
         view.onForwardKey = { _ in }
         view.onLocalDeletion = { _ in }
         view.onFlushOnResign = { _ in }
+        view.onDirectResign = {}
         if let handle = coordinator.parent.handle, handle.owner === view {
             handle.owner = nil
             handle.deleteBackward = nil
             handle.clear = nil
             handle.flushComposing = nil
+            handle.resetDirectShadow = nil
         }
         _ = view.resignFirstResponder()
     }
@@ -184,6 +201,14 @@ struct DraftTextField: UIViewRepresentable {
         }
     }
 
+    @MainActor
+    private static func resetDirectShadowAction(view: BackspaceTextView, coordinator: Coordinator) -> () -> Void {
+        return { [weak view, weak coordinator] in
+            guard let view, let coordinator else { return }
+            coordinator.resetDirectShadow(in: view)
+        }
+    }
+
     final class BackspaceTextView: UITextView {
         var direct = false
         private(set) var retiring = false
@@ -191,6 +216,7 @@ struct DraftTextField: UIViewRepresentable {
         var onForwardKey: (Int) -> Void = { _ in }
         var onLocalDeletion: (UITextView) -> Void = { _ in }
         var onFlushOnResign: (UITextView) -> Void = { _ in }
+        var onDirectResign: () -> Void = {}
         /// Hardware presses handled here instead of passed to UIKit.
         private var consumedPresses = Set<UIPress>()
         /// A hardware Backspace that began in the draft stays local for its entire hold.
@@ -254,6 +280,24 @@ struct DraftTextField: UIViewRepresentable {
         // remote screen toggle the key bar.
         override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
 
+        // Prevent shake-to-undo or Cmd+Z on the hidden direct-IME view from replaying shadow edits.
+        override var undoManager: UndoManager? { direct ? nil : super.undoManager }
+
+        override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+            if direct {
+                switch action {
+                case #selector(UIResponderStandardEditActions.cut(_:)),
+                     #selector(UIResponderStandardEditActions.copy(_:)),
+                     #selector(UIResponderStandardEditActions.select(_:)),
+                     #selector(UIResponderStandardEditActions.selectAll(_:)):
+                    return false
+                default:
+                    break
+                }
+            }
+            return super.canPerformAction(action, withSender: sender)
+        }
+
         override func resignFirstResponder() -> Bool {
             if direct {
                 retiring = true
@@ -264,6 +308,7 @@ struct DraftTextField: UIViewRepresentable {
             let resigned = super.resignFirstResponder()
             if direct && resigned {
                 text = ""
+                onDirectResign()
             } else if !direct && resigned {
                 onFlushOnResign(self)
             }
@@ -296,7 +341,12 @@ struct DraftTextField: UIViewRepresentable {
             } else {
                 let caret = (0...length).contains(start) && start == end ? start : (forward ? 0 : length)
                 let index = forward ? caret : caret - 1
-                guard (0..<length).contains(index) else { return }
+                guard (0..<length).contains(index) else {
+                    if direct && !forward && localBackspaces.isEmpty {
+                        onEmptyBackspace()
+                    }
+                    return
+                }
                 span = utf16.rangeOfComposedCharacterSequence(at: index)
             }
             guard let from = position(from: beginningOfDocument, offset: span.location),
@@ -322,7 +372,7 @@ struct DraftTextField: UIViewRepresentable {
             switch key.keyCode {
             case .keyboardEscape: return Scan.esc
             case .keyboardTab: return Scan.tab
-            case .keyboardDeleteForward: return (text ?? "").isEmpty ? Scan.delete : nil
+            case .keyboardDeleteForward: return (direct || (text ?? "").isEmpty) ? Scan.delete : nil
             default: return nil
             }
         }
@@ -331,7 +381,7 @@ struct DraftTextField: UIViewRepresentable {
             var rest = Set<UIPress>()
             for p in presses {
                 if p.key?.keyCode == .keyboardDeleteOrBackspace,
-                   (markedTextRange != nil || !(text ?? "").isEmpty) {
+                   (markedTextRange != nil || (!direct && !(text ?? "").isEmpty)) {
                     localBackspaces.insert(p)
                 }
                 if consumedPresses.contains(p) { continue }
@@ -377,12 +427,28 @@ struct DraftTextField: UIViewRepresentable {
         var parent: DraftTextField
         /// True while the coordinator rewrites the editor itself; those changes are not typing.
         private var rewriting = false
+        /// Bounded local tail of already-forwarded direct-IME text for LCP diffing.
+        private var directShadow = DirectImeShadow()
 
         init(_ parent: DraftTextField) {
             self.parent = parent
         }
 
         var current: Bool { parent.directGeneration == nil || parent.directGeneration == parent.currentDirectGeneration() }
+
+        func clearDirectShadowState() {
+            directShadow.reset()
+        }
+
+        func resetDirectShadow(in textView: UITextView) {
+            guard parent.directGeneration != nil else { return }
+            directShadow.reset()
+            guard textView.markedTextRange == nil, !(textView.text ?? "").isEmpty else { return }
+            rewriting = true
+            textView.text = ""
+            rewriting = false
+            (textView as? BackspaceTextView)?.updatePlaceholderVisibility()
+        }
 
         private static func appended(old: String, new: String) -> String? {
             guard new.count > old.count, new.hasPrefix(old) else { return nil }
@@ -444,29 +510,66 @@ struct DraftTextField: UIViewRepresentable {
                 }
                 return
             }
-            if parent.isComposing {
+            let wasComposing = parent.isComposing
+            if wasComposing {
                 parent.isComposing = false
-                if let gen = parent.directGeneration, next.isEmpty {
+                if let gen = parent.directGeneration, next == directShadow.text {
                     parent.onDirectCancelComposition(gen)
                     return
                 }
             } else if parent.modifierActive(),
-                      let typed = Self.appended(old: parent.text, new: next),
+                      let typed = Self.appended(old: parent.directGeneration != nil ? directShadow.text : parent.text, new: next),
                       typed.utf8.allSatisfy({ $0 < 128 }) {
-                rewriting = true
-                textView.text = parent.text
-                rewriting = false
-                (textView as? BackspaceTextView)?.updatePlaceholderVisibility()
+                if parent.directGeneration != nil {
+                    resetDirectShadow(in: textView)
+                } else {
+                    rewriting = true
+                    textView.text = parent.text
+                    rewriting = false
+                    (textView as? BackspaceTextView)?.updatePlaceholderVisibility()
+                }
                 parent.onModifierText(typed)
                 return
             }
             if let gen = parent.directGeneration {
-                guard !next.isEmpty else { return }
-                rewriting = true
-                textView.text = ""
-                rewriting = false
-                (textView as? BackspaceTextView)?.updatePlaceholderVisibility()
-                parent.onDirectFinalize(gen, next)
+                let delta = DirectImeShadow.diff(from: directShadow.text, to: next)
+                guard !delta.isEmpty else { return }
+                if !delta.insertText.isEmpty, delta.insertText.utf8.contains(0) {
+                    parent.onDirectInvalidText()
+                    resetDirectShadow(in: textView)
+                    return
+                }
+                if wasComposing && delta.deleteCount > 0 {
+                    parent.onDirectCancelComposition(gen)
+                }
+                if delta.deleteCount > 0 {
+                    guard parent.onDirectBackspace(gen, delta.deleteCount) else {
+                        resetDirectShadow(in: textView)
+                        return
+                    }
+                }
+                if !delta.insertText.isEmpty {
+                    guard parent.onDirectFinalize(gen, delta.insertText) else {
+                        resetDirectShadow(in: textView)
+                        return
+                    }
+                }
+                if parent.modifierActive() || DirectImeShadow.shouldResetAfterCommit(delta.insertText) {
+                    resetDirectShadow(in: textView)
+                    return
+                }
+                let atEnd: Bool = {
+                    guard let range = textView.selectedTextRange, range.isEmpty else { return false }
+                    return textView.offset(from: range.end, to: textView.endOfDocument) == 0
+                }()
+                if let trimmed = directShadow.commit(next, canTrim: atEnd) {
+                    rewriting = true
+                    textView.text = trimmed
+                    let end = textView.endOfDocument
+                    textView.selectedTextRange = textView.textRange(from: end, to: end)
+                    rewriting = false
+                    (textView as? BackspaceTextView)?.updatePlaceholderVisibility()
+                }
             } else if parent.text != next {
                 parent.text = next
             }
@@ -483,6 +586,7 @@ struct DraftTextField: UIViewRepresentable {
             guard current else { return }
             if let gen = parent.directGeneration {
                 if parent.isComposing { parent.onDirectCancelComposition(gen) }
+                directShadow.reset()
                 rewriting = true
                 textView.text = ""
                 rewriting = false

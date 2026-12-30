@@ -99,6 +99,7 @@ targets:
       - path: RemoteControl/Video/VideoPipeline.swift
       - path: RemoteControl/Video/VideoSample.swift
       - path: RemoteControl/UI/MobileUiSpec.swift
+      - path: RemoteControl/Session/DraftTextField.swift
       - path: RemoteControl/Session/KeyBarTopRowLayout.swift
       - path: RemoteControl/Files/TransferReceipt.swift
       - path: RemoteControl/Files/LocalMediaSaver.swift

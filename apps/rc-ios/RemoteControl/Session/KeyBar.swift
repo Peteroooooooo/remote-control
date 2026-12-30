@@ -290,20 +290,35 @@ struct KeyBar: View {
                 onDirectCancelComposition: { gen in
                     model.bridge.imeReducerEvent(sessionToken: token, kind: RC_IME_CANCEL_COMPOSITION, generation: gen)
                 },
+                onDirectBackspace: { gen, count in
+                    guard count > 0 else { return true }
+                    beforeRemoteInput()
+                    for _ in 0..<count {
+                        if !model.bridge.imeReducerEvent(sessionToken: token, kind: RC_IME_BACKSPACE, generation: gen) {
+                            return false
+                        }
+                    }
+                    return true
+                },
                 onDirectFinalize: { gen, text in
                     guard !text.utf8.contains(0) else {
                         draftSendErrorMessage = "文字含空字符或单个字符过长，未发送。"
                         showDraftSendError = true
-                        return
+                        return false
                     }
                     beforeRemoteInput()
                     if !model.bridge.imeReducerEvent(sessionToken: token, kind: RC_IME_FINALIZE, generation: gen, text: text) {
                         draftSendErrorMessage = "文字含空字符或单个字符过长，未发送。"
                         showDraftSendError = true
-                        return
+                        return false
                     }
                     // A modifier chord is consumed by ime_chord_text on the main queue.
                     if text.contains(where: { $0.isNewline || $0 == "\t" }) { modifiers.releaseArmed() }
+                    return true
+                },
+                onDirectInvalidText: {
+                    draftSendErrorMessage = "文字含空字符或单个字符过长，未发送。"
+                    showDraftSendError = true
                 },
                 text: model.directIme ? .constant("") : $draft,
                 isFocused: $focused,
@@ -653,6 +668,7 @@ struct KeyBar: View {
         }
         guard model.canSendSessionInput else { return }
         playFeedbackHaptic(level: model.feedbackPrefs.keyboardWheelHaptic, style: .selection)
+        draftHandle.resetDirectShadow?()
         beforeRemoteInput()
         if !k.mods.isEmpty {
             modifiers.fireChord(k.mods, scan: k.scan)
@@ -666,12 +682,14 @@ struct KeyBar: View {
     /// One key wrapped with any armed modifiers; locked and hold-chord modifiers stay down.
     private func tapKey(_ scan: Int) {
         guard model.canSendSessionInput else { return }
+        draftHandle.resetDirectShadow?()
         beforeRemoteInput()
         modifiers.fireKey(scan)
     }
 
     private func sendAsKeys(_ text: String) {
         guard model.canSendSessionInput, !text.isEmpty else { return }
+        draftHandle.resetDirectShadow?()
         beforeRemoteInput()
         modifiers.fireModifierChordText(text)
     }
@@ -685,6 +703,7 @@ struct KeyBar: View {
     /// keyboard stays up for the next line.
     private func submitFromKeyboard() {
         if let editor = model.directEditor {
+            draftHandle.resetDirectShadow?()
             beforeRemoteInput()
             model.bridge.imeReducerEvent(sessionToken: editor.token, kind: RC_IME_ENTER, generation: editor.generation)
         } else if draft.isEmpty {
