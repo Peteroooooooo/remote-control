@@ -19,6 +19,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.rc.android.input.isExternalPointerEvent
 import com.rc.android.input.KbmOverlaySnapshot
 import com.rc.android.input.KbmProfile
 import com.rc.android.input.VirtualKbmCoreCodec
@@ -74,7 +75,7 @@ private class LocalKbmPreview(token: Long, private val cue: (Int) -> Unit) {
     }
 
     fun touch(event: MotionEvent) {
-        if (!opened) return
+        if (!opened || isExternalPointerEvent(event)) return
         val contacts = ArrayList<Map<String, Any>>(event.pointerCount)
         val action = event.actionMasked
         for (i in 0 until event.pointerCount) {

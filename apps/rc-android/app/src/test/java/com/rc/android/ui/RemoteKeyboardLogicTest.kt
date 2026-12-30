@@ -8,6 +8,7 @@ import com.rc.android.model.HINT_NO_DISPLAY
 import com.rc.android.model.HINT_RDP
 import com.rc.android.model.RcUiState
 import com.rc.android.model.SessionPhase
+import com.rc.android.androidKeyToWindowsScan
 import com.rc.android.shouldHandleMouseBackKey
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -17,6 +18,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RemoteKeyboardLogicTest {
+
+    @Test
+    fun rightMetaUsesItsOwnExtendedWindowsScanCode() {
+        assertEquals(0xE05C, androidKeyToWindowsScan(KeyEvent.KEYCODE_META_RIGHT))
+        assertEquals(0xE05B, androidKeyToWindowsScan(KeyEvent.KEYCODE_META_LEFT))
+    }
 
     @Test
     fun discardingCompositionRetiresConnectionBeforeItsDelayedWorkCanReachNewField() {

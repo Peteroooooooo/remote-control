@@ -161,6 +161,10 @@ class GameMouseCapture(private val vm: RcViewModel) {
         // Only SOURCE_MOUSE_RELATIVE guarantees that X/Y are deltas. For an OEM
         // event marked as an ordinary mouse use its relative axes, never its screen position.
         val relative = e.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
+        if (!relative && e.isFromSource(InputDevice.SOURCE_TOUCHPAD)) {
+            releaseByUser() // Absolute touchpad contacts are not relative motion. Suppress this host hint.
+            return true
+        }
         if (!relative && !e.isFromSource(InputDevice.SOURCE_MOUSE)) return false
         when (e.actionMasked) {
             MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE -> {
@@ -182,11 +186,7 @@ class GameMouseCapture(private val vm: RcViewModel) {
             }
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP,
             MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
-                val mask = e.buttonState
-                fun has(bit: Int) = mask and bit != 0
-                val buttons = ExternalMouseButtons.fromFlags(has(MotionEvent.BUTTON_PRIMARY),
-                    has(MotionEvent.BUTTON_SECONDARY), has(MotionEvent.BUTTON_TERTIARY),
-                    has(MotionEvent.BUTTON_BACK), has(MotionEvent.BUTTON_FORWARD))
+                val buttons = e.hostButtons()
                 if (e.actionMasked == MotionEvent.ACTION_DOWN || e.actionMasked == MotionEvent.ACTION_BUTTON_PRESS)
                     vm.externalMouseState.onPress(buttons, e.eventTime, vm::sendMouseButton)
                 else vm.externalMouseState.onRelease(buttons.isNotEmpty(), buttons, e.eventTime, vm::sendMouseButton)

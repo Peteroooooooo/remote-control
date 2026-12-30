@@ -2238,14 +2238,6 @@ class RcViewModel : ViewModel(), NativeCallback {
         RcNative.nativeFeedMouse(sessionGen.get(), kind, 0, 0, button, 0, 0, 0L)
     }
 
-    fun recordMouseSecondaryOrBackMotion(nowMs: Long) {
-        externalMouseState.recordSecondaryOrBackMotion(nowMs)
-    }
-
-    fun recordMouseForwardMotion(nowMs: Long) {
-        externalMouseState.recordForwardMotion(nowMs)
-    }
-
     fun handleMouseBackKey(isDown: Boolean, isRepeat: Boolean, nowMs: Long): Boolean =
         externalMouseState.handleMouseBackKey(isDown, isRepeat, nowMs, ::sendMouseButton)
 

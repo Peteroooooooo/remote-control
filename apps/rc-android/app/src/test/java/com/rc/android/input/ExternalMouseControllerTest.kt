@@ -1,5 +1,7 @@
 package com.rc.android.input
 
+import android.view.InputDevice
+import android.view.MotionEvent
 import com.rc.android.model.HostCursor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
@@ -7,6 +9,52 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ExternalMouseControllerTest {
+
+    @Test
+    fun externalPointerSourcesKeepTouchscreensAndPensOnTheirOwnPath() {
+        val mouse = InputDevice.SOURCE_MOUSE
+        val pad = mouse or InputDevice.SOURCE_TOUCHPAD
+        val screen = InputDevice.SOURCE_TOUCHSCREEN
+        for (source in listOf(mouse, pad, screen, InputDevice.SOURCE_TOUCHPAD)) {
+            for (tool in listOf(MotionEvent.TOOL_TYPE_MOUSE, MotionEvent.TOOL_TYPE_FINGER,
+                MotionEvent.TOOL_TYPE_STYLUS, MotionEvent.TOOL_TYPE_ERASER, MotionEvent.TOOL_TYPE_UNKNOWN)) {
+                val expected = (source == mouse || source == pad) &&
+                    (tool == MotionEvent.TOOL_TYPE_MOUSE || tool == MotionEvent.TOOL_TYPE_FINGER)
+                assertEquals("source=$source tool=$tool", expected, isExternalPointerSource(source, tool))
+            }
+        }
+    }
+
+    @Test
+    fun buttonlessFingerContactNeverCreatesLeftButPhysicalClickStillWorks() {
+        val state = ExternalMouseState()
+        val events = mutableListOf<Pair<Int, Boolean>>()
+        val send: (Int, Boolean) -> Unit = { b, d -> events += b to d }
+        state.onPress(emptySet(), 1L, send, allowEmptyPrimaryFallback = false)
+        state.onRelease(false, emptySet(), 2L, send)
+        assertTrue(events.isEmpty())
+        state.onPress(setOf(ExternalMouseButtons.HOST_LEFT), 3L, send, allowEmptyPrimaryFallback = false)
+        state.onRelease(false, emptySet(), 4L, send)
+        assertEquals(listOf(0 to true, 0 to false), events)
+    }
+
+    @Test
+    fun touchpadScrollUsesSeparateFactorsSignedRemaindersAndGestureReset() {
+        val scroll = TouchpadScrollAccumulator()
+        val events = mutableListOf<Pair<Int, Boolean>>()
+        val send: (Int, Boolean) -> Unit = { d, h -> events += d to h }
+        fun add(x: Float, y: Float) = scroll.add(x, y, 120f, 240f, send)
+        add(.75f, 1.5f)
+        assertTrue(events.isEmpty())
+        add(.75f, 1.5f)
+        assertEquals(listOf(1), events.filter { it.second }.map { it.first })
+        assertEquals(listOf(-1), events.filterNot { it.second }.map { it.first })
+        add(-2f, -4f)
+        scroll.reset()
+        add(-.75f, -1.5f)
+        assertEquals(listOf(1, -1), events.filter { it.second }.map { it.first })
+        assertEquals(listOf(-1, 1), events.filterNot { it.second }.map { it.first })
+    }
 
     @Test
     fun relativeBatchesKeepSubpixelMotionSplitAtWireLimitAndResetOnRelease() {

@@ -1,5 +1,43 @@
 package com.rc.android.input
 
+import android.os.Build
+import android.view.InputDevice
+import android.view.MotionEvent
+
+internal fun isExternalPointerSource(source: Int, toolType: Int): Boolean =
+    source and InputDevice.SOURCE_MOUSE == InputDevice.SOURCE_MOUSE &&
+        (toolType == MotionEvent.TOOL_TYPE_MOUSE || toolType == MotionEvent.TOOL_TYPE_FINGER)
+
+internal fun isExternalPointerEvent(ev: MotionEvent): Boolean =
+    isExternalPointerSource(ev.source, ev.getToolType(0))
+
+internal fun MotionEvent.isTouchpadPinch(): Boolean =
+    Build.VERSION.SDK_INT >= 34 && classification == MotionEvent.CLASSIFICATION_PINCH
+
+internal fun MotionEvent.hostButtons(): Set<Int> {
+    fun has(bit: Int) = buttonState and bit != 0
+    return ExternalMouseButtons.fromFlags(has(MotionEvent.BUTTON_PRIMARY), has(MotionEvent.BUTTON_SECONDARY),
+        has(MotionEvent.BUTTON_TERTIARY), has(MotionEvent.BUTTON_BACK), has(MotionEvent.BUTTON_FORWARD))
+}
+
+internal class TouchpadScrollAccumulator {
+    private var x = 0f
+    private var y = 0f
+
+    fun add(dxPx: Float, dyPx: Float, hFactor: Float, vFactor: Float, sendWheel: (Int, Boolean) -> Unit) {
+        x += 120f * dxPx / (if (hFactor > 0f) hFactor else 1f)
+        y -= 120f * dyPx / (if (vFactor > 0f) vFactor else 1f)
+        val h = x.toInt()
+        val v = y.toInt()
+        x -= h
+        y -= v
+        if (h != 0) sendWheel(h, true)
+        if (v != 0) sendWheel(v, false)
+    }
+
+    fun reset() { x = 0f; y = 0f }
+}
+
 /**
  * Pure state machine for external Bluetooth / USB mouse input on Android.
  *
@@ -91,6 +129,7 @@ class ExternalMouseState(
         buttons: Set<Int>,
         nowMs: Long,
         sendMouseButton: (Int, Boolean) -> Unit,
+        allowEmptyPrimaryFallback: Boolean = true,
     ) {
         if (ExternalMouseButtons.HOST_RIGHT in buttons || ExternalMouseButtons.HOST_X1 in buttons) {
             lastSecondaryOrBackMotionMs = nowMs
@@ -98,7 +137,7 @@ class ExternalMouseState(
         if (ExternalMouseButtons.HOST_X2 in buttons) {
             lastForwardMotionMs = nowMs
         }
-        val effective = if (buttons.isEmpty()) ExternalMouseButtons.forMask(1 shl ExternalMouseButtons.HOST_LEFT) else buttons
+        val effective = if (allowEmptyPrimaryFallback && buttons.isEmpty()) ExternalMouseButtons.forMask(1 shl ExternalMouseButtons.HOST_LEFT) else buttons
         syncButtons(effective, sendMouseButton)
     }
 

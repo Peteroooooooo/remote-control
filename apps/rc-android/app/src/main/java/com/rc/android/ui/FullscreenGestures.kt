@@ -1,20 +1,14 @@
 package com.rc.android.ui
 
-import android.os.SystemClock
-import androidx.compose.ui.Modifier
+import android.os.Build
+import android.view.MotionEvent
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.PointerEventType
-import androidx.compose.ui.input.pointer.PointerType
-import androidx.compose.ui.input.pointer.isBackPressed
-import androidx.compose.ui.input.pointer.isForwardPressed
-import androidx.compose.ui.input.pointer.isPrimaryPressed
-import androidx.compose.ui.input.pointer.isSecondaryPressed
-import androidx.compose.ui.input.pointer.isTertiaryPressed
-import androidx.compose.ui.input.pointer.pointerInput
-import com.rc.android.input.ExternalMouseButtons
+import androidx.compose.ui.layout.LayoutCoordinates
 import com.rc.android.input.ExternalMouseState
-import com.rc.android.input.GameMouseCapture
+import com.rc.android.input.TouchpadScrollAccumulator
+import com.rc.android.input.hostButtons
+import com.rc.android.input.isExternalPointerEvent
+import com.rc.android.input.isTouchpadPinch
 import com.rc.android.model.MonitorInfo
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -101,85 +95,123 @@ internal class ExternalMouseActions(
     val onMouseMove: (Float, Float) -> Unit,
     val onMouseButton: (Int, Boolean) -> Unit,
     val onReleaseModifiers: () -> Unit,
+    val onWheel: (Int, Boolean) -> Unit,
 )
 
-internal fun Modifier.externalMousePointerInput(
-    externalMouseState: ExternalMouseState,
-    gameMouse: GameMouseCapture?,
-    bridge: ExternalMouseActions,
-    enabled: () -> Boolean,
-): Modifier = this.pointerInput(externalMouseState) {
-    awaitPointerEventScope {
-        while (true) {
-            val event = awaitPointerEvent(PointerEventPass.Initial)
-            val mouseChange = event.changes.firstOrNull { it.type == PointerType.Mouse } ?: continue
-            // Ordinary events still belong to this handler until the OS grants capture.
-            if (!enabled() || gameMouse?.granted == true) continue
-            val now = SystemClock.uptimeMillis()
-            val buttons = ExternalMouseButtons.fromFlags(
-                primary = event.buttons.isPrimaryPressed,
-                secondary = event.buttons.isSecondaryPressed,
-                tertiary = event.buttons.isTertiaryPressed,
-                back = event.buttons.isBackPressed,
-                forward = event.buttons.isForwardPressed,
-            )
+internal class ExternalPointerHandler(
+    private val state: ExternalMouseState,
+    private val hFactor: Float,
+    private val vFactor: Float,
+) {
+    private val scroll = TouchpadScrollAccumulator()
+    private var swiping = false
+    private var canvasPointerActive = false
+    val ownsCanvasGesture get() = swiping || canvasPointerActive
 
-            fun moveMouseTo(pos: Offset, updateLastTap: Boolean = false) {
-                bridge.liveMapToStream(pos, true)?.let { (nx, ny) ->
-                    bridge.setCursorNorm(nx, ny)
-                    if (updateLastTap) bridge.setLastTapNorm(nx, ny)
-                    bridge.onMouseMove(nx, ny)
+    fun reset() {
+        swiping = false
+        canvasPointerActive = false
+        scroll.reset()
+    }
+
+    private fun ExternalMouseActions.moveTo(pos: Offset, updateLastTap: Boolean = false) {
+        liveMapToStream(pos, true)?.let { (x, y) ->
+            setCursorNorm(x, y)
+            if (updateLastTap) setLastTapNorm(x, y)
+            onMouseMove(x, y)
+        }
+    }
+
+    fun onCanvasTouchEvent(ev: MotionEvent, mouseToRemote: Boolean,
+        actions: ExternalMouseActions): Boolean {
+        if (!mouseToRemote) return false
+        val action = ev.actionMasked
+        if (action == MotionEvent.ACTION_DOWN) {
+            reset()
+            swiping = Build.VERSION.SDK_INT >= 34 && ev.classification == MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE
+            actions.onExternalMouseActiveChange(true)
+            actions.onCancelScrollFling()
+        }
+        // Latch ownership on DOWN: UP/CANCEL need not retain the gesture classification.
+        if (swiping) {
+            when (action) {
+                MotionEvent.ACTION_MOVE -> {
+                    val x = MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE
+                    val y = MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE
+                    for (i in 0 until ev.historySize) {
+                        scroll.add(ev.getHistoricalAxisValue(x, i), ev.getHistoricalAxisValue(y, i),
+                            hFactor, vFactor, actions.onWheel)
+                    }
+                    scroll.add(ev.getAxisValue(x), ev.getAxisValue(y), hFactor, vFactor, actions.onWheel)
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> reset()
+            }
+            return true
+        }
+        if (action != MotionEvent.ACTION_DOWN && !canvasPointerActive) return false
+        val pos = Offset(ev.x, ev.y)
+        when (action) {
+            MotionEvent.ACTION_DOWN -> {
+                canvasPointerActive = true
+                actions.onCapsuleDimmed()
+                actions.onUserAdjustedViewport()
+                actions.moveTo(pos, updateLastTap = true)
+                state.onPress(ev.hostButtons(), ev.eventTime, actions.onMouseButton,
+                    allowEmptyPrimaryFallback = ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                actions.moveTo(pos)
+                state.onMove(true, ev.hostButtons(), ev.eventTime, actions.onMouseButton)
+                actions.edgeAutoPan(pos)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (action == MotionEvent.ACTION_UP) actions.moveTo(pos)
+                state.onRelease(false, emptySet(), ev.eventTime, actions.onMouseButton)
+                canvasPointerActive = false
+                actions.onReleaseModifiers()
+            }
+            else -> return false
+        }
+        return true
+    }
+
+    fun onGenericMotionEvent(ev: MotionEvent, mouseToRemote: Boolean, gameMouseGranted: Boolean,
+        videoCoords: LayoutCoordinates?, actions: ExternalMouseActions): Boolean {
+        if (gameMouseGranted || !isExternalPointerEvent(ev)) return false
+        // Still suppress synthesized Back/Forward keys over local HUD controls.
+        if (!mouseToRemote && ev.actionMasked != MotionEvent.ACTION_BUTTON_PRESS &&
+            ev.actionMasked != MotionEvent.ACTION_BUTTON_RELEASE) return false
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                videoCoords?.takeIf { it.isAttached }?.let {
+                    actions.onExternalMouseActiveChange(true)
+                    actions.moveTo(it.windowToLocal(Offset(ev.x, ev.y)))
                 }
             }
-
-            when (event.type) {
-                PointerEventType.Enter, PointerEventType.Move -> {
-                    bridge.onExternalMouseActiveChange(true)
-                    moveMouseTo(mouseChange.position)
-                    externalMouseState.onMove(
-                        pressed = mouseChange.pressed,
-                        buttons = buttons,
-                        nowMs = now,
-                        sendMouseButton = bridge.onMouseButton,
-                    )
-                    if (mouseChange.pressed) {
-                        event.changes.forEach { it.consume() }
-                        bridge.edgeAutoPan(mouseChange.position)
-                    }
+            MotionEvent.ACTION_HOVER_EXIT -> actions.onExternalMouseActiveChange(false)
+            MotionEvent.ACTION_SCROLL -> {
+                val v = (ev.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120f).toInt()
+                val h = (ev.getAxisValue(MotionEvent.AXIS_HSCROLL) * 120f).toInt()
+                if (v != 0) actions.onWheel(v, false)
+                if (h != 0) actions.onWheel(h, true)
+                return true
+            }
+            MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
+                when (ev.actionButton) {
+                    MotionEvent.BUTTON_SECONDARY, MotionEvent.BUTTON_BACK -> state.recordSecondaryOrBackMotion(ev.eventTime)
+                    MotionEvent.BUTTON_FORWARD -> state.recordForwardMotion(ev.eventTime)
                 }
-                PointerEventType.Exit -> {
-                    bridge.onExternalMouseActiveChange(false)
+                if (mouseToRemote && canvasPointerActive) {
+                    val buttons = ev.hostButtons()
+                    if (ev.actionMasked == MotionEvent.ACTION_BUTTON_PRESS)
+                        state.onPress(buttons, ev.eventTime, actions.onMouseButton,
+                            allowEmptyPrimaryFallback = ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE)
+                    else state.onRelease(buttons.isNotEmpty(), buttons, ev.eventTime, actions.onMouseButton)
                 }
-                PointerEventType.Press -> {
-                    bridge.onCancelScrollFling()
-                    bridge.onExternalMouseActiveChange(true)
-                    event.changes.forEach { it.consume() }
-                    bridge.onCapsuleDimmed()
-                    bridge.onUserAdjustedViewport()
-                    moveMouseTo(mouseChange.position, updateLastTap = true)
-                    externalMouseState.onPress(
-                        buttons = buttons,
-                        nowMs = now,
-                        sendMouseButton = bridge.onMouseButton,
-                    )
-                }
-                PointerEventType.Release -> {
-                    event.changes.forEach { it.consume() }
-                    moveMouseTo(mouseChange.position)
-                    val stillPressed = event.changes.any { it.type == PointerType.Mouse && it.pressed }
-                    externalMouseState.onRelease(
-                        stillPressed = stillPressed,
-                        buttons = buttons,
-                        nowMs = now,
-                        sendMouseButton = bridge.onMouseButton,
-                    )
-                    if (!stillPressed) {
-                        bridge.onReleaseModifiers()
-                    }
-                }
-                else -> {}
+                return ev.actionButton != MotionEvent.BUTTON_PRIMARY
             }
         }
+        return false // Let Compose refresh its hover icon.
     }
 }
 

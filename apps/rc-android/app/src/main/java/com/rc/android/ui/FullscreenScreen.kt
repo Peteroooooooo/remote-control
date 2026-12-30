@@ -15,6 +15,7 @@ import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.view.PixelCopy
 import android.view.Surface
 import android.view.SurfaceView
@@ -45,7 +46,6 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
@@ -174,6 +174,8 @@ import com.rc.android.input.VirtualKbmGyroController
 import com.rc.android.input.VirtualKbmHapticsPlayer
 import com.rc.android.input.VirtualKbmTemplates
 import com.rc.android.input.gameMouseCursor
+import com.rc.android.input.isExternalPointerEvent
+import com.rc.android.input.isTouchpadPinch
 import com.rc.android.model.AppLayer
 import com.rc.android.model.CursorGlyph
 import com.rc.android.model.FeedbackPrefs
@@ -250,8 +252,7 @@ private fun FullscreenPointerHoverBox(
     hostToScreen: Float,
     mouseToRemote: Boolean,
     mouseCursor: GameMouseCursor,
-    modifier: Modifier = Modifier,
-    content: @Composable BoxScope.() -> Unit,
+    modifier: Modifier,
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -326,7 +327,6 @@ private fun FullscreenPointerHoverBox(
             activePointerIcon,
             overrideDescendants = mouseToRemote,
         ),
-        content = content,
     )
 }
 
@@ -381,6 +381,7 @@ fun FullscreenScreen(
     imeTargets: SharedFlow<ImeTargetEvent>? = null,
     onRegisterImeInvalidation: ((() -> Unit)?) -> Unit = {},
     onRegisterHardwareKeyGate: ((() -> Boolean)?) -> Unit = {},
+    onRegisterExternalGenericMotion: (((MotionEvent) -> Boolean)?) -> Unit = {},
     externalMouseState: ExternalMouseState = remember { ExternalMouseState() },
     gameMouse: GameMouseCapture? = null,
     onWheel: (Int, Boolean) -> Unit,
@@ -1426,6 +1427,7 @@ fun FullscreenScreen(
             onCapsuleDimmed = { capsuleDimmed = true },
             onUserAdjustedViewport = { userAdjustedViewport = true },
             onReleaseModifiers = ::releaseArmedModifiers,
+            onWheel = { delta, horizontal -> currentOnWheel(delta, horizontal) },
         )
     }
 
@@ -1452,13 +1454,25 @@ fun FullscreenScreen(
 
     val mouseToRemote = keyboard?.available == true && inputUi && !inputBarOpen && gameMouse?.armed != true
     val currentMouseToRemote by rememberUpdatedState(mouseToRemote)
+    val pointerConfig = ViewConfiguration.get(context)
+    val pointerHandler = remember(externalMouseState, pointerConfig) {
+        ExternalPointerHandler(externalMouseState, pointerConfig.scaledHorizontalScrollFactor, pointerConfig.scaledVerticalScrollFactor)
+    }
+    DisposableEffect(onRegisterExternalGenericMotion, pointerHandler, mouseActions, keyboard, gameMouse) {
+        onRegisterExternalGenericMotion { ev ->
+            keyboard?.available == true && pointerHandler.onGenericMotionEvent(ev, currentMouseToRemote,
+                gameMouse?.granted == true, videoCoords, mouseActions)
+        }
+        onDispose { onRegisterExternalGenericMotion(null) }
+    }
     DisposableEffect(onRegisterHardwareKeyGate) {
         onRegisterHardwareKeyGate { keyboard?.available == true && morphImeMode != MorphImeMode.Draft }
         onDispose { onRegisterHardwareKeyGate(null) }
     }
-    LaunchedEffect(mouseToRemote) {
-        if (!mouseToRemote && gameMouse?.armed != true) {
-            externalMouseState.releaseAll(currentOnMouseButton)
+    LaunchedEffect(mouseToRemote, pointerHandler) {
+        if (!mouseToRemote) {
+            pointerHandler.reset()
+            if (gameMouse?.armed != true) externalMouseState.releaseAll(currentOnMouseButton)
         }
     }
 
@@ -1487,6 +1501,7 @@ fun FullscreenScreen(
     }
     val profile = activeKbmProfile.takeIf { kbmOpen }
     var pinchEnded by remember { mutableStateOf(false) }
+    val touchpadPinching = remember { booleanArrayOf(false) }
     val applyFrame by rememberUpdatedState<(FloatArray, JSONObject, KbmOverlaySnapshot, Int) -> Unit> { values, raw, snap, cue ->
         val d = density.density
         val cursor = raw.getJSONObject("cursor")
@@ -1732,18 +1747,7 @@ fun FullscreenScreen(
     }
 
     var rootSizePx by remember { mutableStateOf(IntSize.Zero) }
-    FullscreenPointerHoverBox(
-        vm = vm,
-        hostToScreen = hostToScreen,
-        mouseToRemote = mouseToRemote,
-        mouseCursor = mouseCursor,
-        modifier = Modifier
-            .fillMaxSize()
-            .externalMousePointerInput(externalMouseState, gameMouse, mouseActions) {
-                currentMouseToRemote && keyboard?.available == true
-            }
-            .onSizeChanged { rootSizePx = it },
-    ) {
+    Box(Modifier.fillMaxSize().onSizeChanged { rootSizePx = it }) {
         // Fullscreen Edge-to-Edge Canvas (unified across portrait, landscape, and tablet)
         Box(
             modifier = Modifier
@@ -1771,13 +1775,24 @@ fun FullscreenScreen(
             )
             Box(Modifier.fillMaxSize()) {
                 // The cursor pill and toolbar are siblings above this canvas, never a second input receiver.
-                Box(Modifier.fillMaxSize().pointerInteropFilter { ev ->
+                FullscreenPointerHoverBox(vm, hostToScreen, mouseToRemote, mouseCursor, Modifier.fillMaxSize().pointerInteropFilter { ev ->
                     val action = ev.actionMasked
                     if (menuExpanded && action == MotionEvent.ACTION_DOWN) {
                         onMenuExpandedChange(false)
-                        true
-                    } else if (!interactive || liveSurface == null) false
-                    else if (nativeInteractive && ev.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
+                        return@pointerInteropFilter true
+                    }
+                    if ((action == MotionEvent.ACTION_CANCEL && pointerHandler.ownsCanvasGesture) || isExternalPointerEvent(ev)) {
+                        if (action == MotionEvent.ACTION_DOWN) touchpadPinching[0] = ev.isTouchpadPinch()
+                        val pinching = touchpadPinching[0] || ev.isTouchpadPinch()
+                        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) touchpadPinching[0] = false
+                        if (!pinching) return@pointerInteropFilter pointerHandler.onCanvasTouchEvent(ev, mouseToRemote, mouseActions)
+                        // A classified pinch keeps the original gesture route below.
+                    }
+                    if (action == MotionEvent.ACTION_DOWN && ev.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) &&
+                        ev.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) externalMouseActive = false
+                    if (!interactive || liveSurface == null) false
+                    else if (nativeInteractive && ev.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) &&
+                        ev.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
                                 val downNorm = if (action == MotionEvent.ACTION_DOWN) {
                                     liveMapToStream(Offset(ev.x, ev.y), false)
                                 } else {
