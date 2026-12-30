@@ -37,13 +37,13 @@
 
 ## 核心特性
 
-- **高刷画质与 HiFi 音频**：Windows / macOS / Linux 三端互控，最高 4K 144 fps、4:4:4 色彩，支持 HiFi 无损（PCM24）音频。
+- **高刷画质与 HiFi 音频**：Win / macOS / Linux 互控，4K 144 fps、4:4:4 与 HiFi 无损（PCM24）。
 - **多标签与多屏体验**：多标签管理多台设备、单屏拆出为独立副窗，支持虚拟屏、隐私遮屏与远程解锁。
-- **手机 / 平板导播台**：Android / iOS / HarmonyOS 控三端电脑，支持触控板、直触、外接键鼠、虚拟键鼠与画中画（[Android](docs/guides/android.md) · [iOS](docs/guides/ios.md)）。
+- **手机 / 平板导播台**：[Android](docs/guides/android.md) / [iOS](docs/guides/ios.md) / 鸿蒙控三端电脑，支持触控板、直触、外接/虚拟键鼠与画中画。
 - **手柄与游戏支持**：支持 Xbox 360 手柄与震动回传，涵盖实体手柄直通及安卓 / 鸿蒙屏幕虚拟手柄。
 - **双向文件与剪贴板**：全 6 端端到端直传文件，支持断点续传、离线队列、按设备剪贴板同步与锁屏自动中断。
-- **AI Agent 与命令行**：一键装 Skill 接入 Claude Code / Codex，支持 Agent 远程终端、传文件，以及直接看屏操控桌面软件。
-- **弱网抗抖与灵活穿透**：直连优先，配合 EasyTier 异地组网与自建 `rc-relay` 中转，QUIC + BBRv3 + 动态 FEC 稳住弱网画面。
+- **AI Agent 与命令行**：一键装 Skill 接 Claude Code / Codex，远程终端、传文件，直接看屏操控桌面软件。
+- **弱网抗抖与灵活穿透**：直连优先，支持 EasyTier 组网与自建 `rc-relay`，QUIC + BBRv3 + 动态 FEC 抗弱网。
 
 ---
 
