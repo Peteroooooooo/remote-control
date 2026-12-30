@@ -13,7 +13,7 @@
 //! feedback via force-feedback effects.
 
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -22,6 +22,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use tokio::sync::mpsc;
 use vigem_client::{Client, TargetId, XButtons, XGamepad, Xbox360Wired};
 
+use crate::i18n::tr;
 use crate::log;
 use crate::proto::{GDRIVER_NOT_INSTALLED, GamepadState, MAX_GAMEPAD_SLOTS, Msg};
 
@@ -43,7 +44,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Guards against concurrent ViGEmBus driver install/uninstall operations.
 static DRIVER_INSTALLING: AtomicBool = AtomicBool::new(false);
 
-/// Last error reported by `install_driver()` or `uninstall_driver()`.
+/// Last installation error shown on the driver card.
 static LAST_DRIVER_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Returns `true` if a ViGEmBus installation or uninstallation is currently running.
@@ -51,7 +52,7 @@ pub fn is_driver_installing() -> bool {
     DRIVER_INSTALLING.load(Ordering::Acquire)
 }
 
-/// Returns the last driver install/uninstall error, if any.
+/// Returns the last driver installation error, if any.
 pub fn last_driver_error() -> Option<String> {
     LAST_DRIVER_ERROR.lock().ok().and_then(|g| g.clone())
 }
@@ -79,8 +80,7 @@ impl Drop for InstallGuard {
 ///
 /// Idempotent: returns `Ok(())` immediately if ViGEmBus is already installed.
 /// When running elevated (e.g. as a Windows service or Administrator), runs the
-/// installer silently with `/qn /norestart`. Otherwise invokes `ShellExecuteW`
-/// with the `runas` verb to prompt UAC and waits for the driver to appear.
+/// installer silently with `/qn /norestart`. Otherwise requests UAC approval.
 pub async fn install_driver() -> Result<()> {
     if driver_installed() {
         set_last_driver_error(None);
@@ -144,65 +144,48 @@ async fn install_driver_inner() -> Result<()> {
         }
     };
 
-    let exe_path: PathBuf = std::env::temp_dir().join(format!(
+    let exe_path = std::env::temp_dir().join(format!(
         "ViGEmBus_1.22.0_x64_x86_arm64_{}.exe",
         std::process::id()
     ));
-    tokio::task::spawn_blocking({
-        let exe_path = exe_path.clone();
-        move || std::fs::write(&exe_path, &bytes).context("write ViGEmBus installer to temp dir")
-    })
-    .await
-    .context("write installer task panicked")??;
-
-    let elevated = crate::vdisplay_driver::is_elevated();
-    let run_res = tokio::task::spawn_blocking({
-        let exe_path = exe_path.clone();
-        move || -> Result<()> {
-            if elevated {
-                log!("gamepad: running ViGEmBus installer silently (/qn /norestart)");
-                let status = std::process::Command::new(&exe_path)
-                    .args(["/qn", "/norestart"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .status()
-                    .context("launch ViGEmBus installer")?;
-                let code = status.code().unwrap_or(-1);
-                // 0 = success, 3010 = success (reboot recommended)
-                if code != 0 && code != 3010 {
-                    bail!("ViGEmBus installer exited with code {code}");
-                }
-            } else {
-                log!("gamepad: launching ViGEmBus installer via ShellExecuteW (runas)");
-                launch_elevated_cmd(&exe_path.to_string_lossy(), "/qn /norestart")?;
-            }
-
-            let wait_secs = if elevated { 10 } else { 30 };
-            let deadline = Instant::now() + Duration::from_secs(wait_secs);
-            while Instant::now() < deadline {
-                if driver_installed() {
-                    log!("gamepad: ViGEmBus driver installed and ready");
-                    return Ok(());
-                }
-                std::thread::sleep(Duration::from_millis(250));
-            }
-            bail!("ViGEmBus installer finished but driver is not responding yet")
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        std::fs::write(&exe_path, bytes).context("write ViGEmBus installer to temp dir")?;
+        let elevated = crate::vdisplay_driver::is_elevated();
+        let result = run_driver_cmd(&exe_path, "/qn /norestart", elevated);
+        let _ = std::fs::remove_file(&exe_path);
+        match result? {
+            0 | 3010 => {}
+            1602 => bail!("{}", tr("已取消安装", "Installation was cancelled")),
+            1618 => bail!("{}", installer_busy_message()),
+            code => bail!("ViGEmBus installer exited with code {code}"),
         }
+        let wait_secs = if elevated { 10 } else { 30 };
+        let deadline = Instant::now() + Duration::from_secs(wait_secs);
+        while Instant::now() < deadline {
+            if driver_installed() {
+                log!("gamepad: ViGEmBus driver installed and ready");
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        bail!("ViGEmBus installer finished but driver is not responding yet")
     })
     .await
-    .context("ViGEmBus install task panicked")?;
-
-    let _ = std::fs::remove_file(&exe_path);
-    run_res
+    .context("ViGEmBus install task panicked")?
 }
 
-/// Uninstalls the ViGEmBus driver using its registered Windows Uninstall entry.
-///
-/// Idempotent: returns `Ok(())` immediately if ViGEmBus is not installed.
-pub async fn uninstall_driver() -> Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UninstallOutcome {
+    Removed,
+    RebootRequired,
+}
+
+/// Uninstalls ViGEmBus using its registered Windows Uninstall entry.
+pub async fn uninstall_driver() -> Result<UninstallOutcome> {
     if !driver_installed() {
         set_last_driver_error(None);
         log!("gamepad: ViGEmBus driver is not installed");
-        return Ok(());
+        return Ok(UninstallOutcome::Removed);
     }
     if DRIVER_INSTALLING
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -213,8 +196,7 @@ pub async fn uninstall_driver() -> Result<()> {
     let _guard = InstallGuard;
     set_last_driver_error(None);
 
-    let elevated = crate::vdisplay_driver::is_elevated();
-    let res = tokio::task::spawn_blocking(move || -> Result<()> {
+    tokio::task::spawn_blocking(|| {
         let (raw, quiet) = find_vigembus_uninstall_string().ok_or_else(|| {
             anyhow!(
                 "{}",
@@ -226,53 +208,49 @@ pub async fn uninstall_driver() -> Result<()> {
         })?;
         let (exe, args) = parse_uninstall_command(&raw, quiet)
             .ok_or_else(|| anyhow!("unrecognized ViGEmBus uninstall command: {raw}"))?;
-
-        if elevated {
-            log!("gamepad: uninstalling ViGEmBus silently ({exe} {args})");
-            let status = std::process::Command::new(&exe)
-                .raw_arg(&args)
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .context("launch ViGEmBus uninstaller")?;
-            let code = status.code().unwrap_or(-1);
-            if code != 0 && code != 3010 {
-                bail!("ViGEmBus uninstaller exited with code {code}");
+        let code = run_driver_cmd(Path::new(&exe), &args, crate::vdisplay_driver::is_elevated())?;
+        let mut installed = matches!(code, 0 | 3010 | 1605) && driver_installed();
+        if code == 0 {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while installed && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(250));
+                installed = driver_installed();
             }
-        } else {
-            log!("gamepad: launching ViGEmBus uninstaller via ShellExecuteW (runas)");
-            launch_elevated_cmd(&exe, &args)?;
         }
-
-        let wait_secs = if elevated { 15 } else { 30 };
-        let deadline = Instant::now() + Duration::from_secs(wait_secs);
-        while Instant::now() < deadline {
-            if !driver_installed() {
-                log!("gamepad: ViGEmBus driver uninstalled");
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        bail!(
-            "{}",
-            crate::i18n::tr(
-                "ViGEmBus 卸载程序已结束，但驱动仍在运行（可能需要重启电脑）",
-                "ViGEmBus uninstaller finished, but the driver is still active (a reboot may be required)",
-            )
-        )
+        classify_uninstall_exit_code(code, installed)
     })
     .await
-    .context("ViGEmBus uninstall task panicked")?;
+    .context("ViGEmBus uninstall task panicked")?
+}
 
-    if let Err(ref e) = res {
-        set_last_driver_error(Some(format!("{e:#}")));
+fn installer_busy_message() -> &'static str {
+    tr("另一个 Windows 安装程序正在运行，请稍后重试", "Another Windows installer is running; retry later")
+}
+
+fn classify_uninstall_exit_code(code: u32, installed: bool) -> Result<UninstallOutcome> {
+    match code {
+        0 | 3010 | 1605 if !installed => Ok(UninstallOutcome::Removed),
+        3010 => Ok(UninstallOutcome::RebootRequired),
+        0 => bail!("{}", tr(
+            "ViGEmBus 卸载程序已结束，但驱动仍在运行（可能需要重启电脑）",
+            "ViGEmBus uninstaller finished, but the driver is still active (a reboot may be required)",
+        )),
+        1602 => bail!("{}", tr("已取消卸载", "Uninstallation was cancelled")),
+        1618 => bail!("{}", installer_busy_message()),
+        _ => bail!("ViGEmBus uninstaller exited with code {code}"),
     }
-    res
+}
+
+fn is_vigembus_display_name(name: &str) -> bool {
+    let normalized: String = name.chars().filter(|c| !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase()).collect();
+    matches!(normalized.as_str(), "vigembusdriver" | "vigembus" | "nefariusvirtualgamepademulationbusdriver")
 }
 
 fn find_vigembus_uninstall_string() -> Option<(String, bool)> {
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
-        RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_DWORD,
+        REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
     };
     use windows::core::PCWSTR;
 
@@ -312,14 +290,23 @@ fn find_vigembus_uninstall_string() -> Option<(String, bool)> {
         (!s.is_empty()).then_some(s)
     }
 
-    const ROOTS: [&str; 2] = [
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-    ];
-    for root_path in ROOTS {
-        let wroot = wide(root_path);
+    fn read_reg_dword(hkey: HKEY, name: &str) -> Option<u32> {
+        let name = wide(name);
+        let mut value = 0u32;
+        let mut kind = REG_VALUE_TYPE::default();
+        let mut len = size_of::<u32>() as u32;
+        let status = unsafe {
+            RegQueryValueExW(hkey, PCWSTR(name.as_ptr()), None, Some(&mut kind),
+                Some((&raw mut value).cast()), Some(&mut len))
+        };
+        (status.is_ok() && kind == REG_DWORD && len == 4).then_some(value)
+    }
+
+    let root = wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall");
+    let mut best: Option<((bool, bool), String)> = None;
+    for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
         let mut root_key = HKEY::default();
-        if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(wroot.as_ptr()), Some(0), KEY_READ, &mut root_key) }.is_err() {
+        if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(root.as_ptr()), Some(0), KEY_READ | view, &mut root_key) }.is_err() {
             continue;
         }
         let mut idx = 0u32;
@@ -344,35 +331,33 @@ fn find_vigembus_uninstall_string() -> Option<(String, bool)> {
             idx += 1;
             let mut sub_key = HKEY::default();
             let sub_open = unsafe {
-                RegOpenKeyExW(root_key, PCWSTR(name_buf.as_ptr()), Some(0), KEY_READ, &mut sub_key)
+                RegOpenKeyExW(root_key, PCWSTR(name_buf.as_ptr()), Some(0), KEY_READ | view, &mut sub_key)
             };
             if sub_open.is_err() {
                 continue;
             }
-            let matched = read_reg_string(sub_key, "DisplayName")
-                .is_some_and(|dn| dn.to_ascii_lowercase().contains("vigembus"));
-            let found = if matched {
-                read_reg_string(sub_key, "QuietUninstallString")
+            if read_reg_string(sub_key, "DisplayName").is_some_and(|dn| is_vigembus_display_name(&dn))
+                && read_reg_dword(sub_key, "SystemComponent") != Some(1)
+                && let Some((command, is_quiet)) = read_reg_string(sub_key, "QuietUninstallString")
                     .map(|s| (s, true))
                     .or_else(|| read_reg_string(sub_key, "UninstallString").map(|s| (s, false)))
-            } else {
-                None
-            };
+            {
+                let is_msi = read_reg_dword(sub_key, "WindowsInstaller") == Some(1)
+                    || command.to_ascii_lowercase().contains("msiexec");
+                let rank = (is_msi, is_quiet);
+                if best.as_ref().is_none_or(|(k, _)| rank > *k) {
+                    best = Some((rank, command));
+                }
+            }
             unsafe {
                 let _ = RegCloseKey(sub_key);
-            }
-            if found.is_some() {
-                unsafe {
-                    let _ = RegCloseKey(root_key);
-                }
-                return found;
             }
         }
         unsafe {
             let _ = RegCloseKey(root_key);
         }
     }
-    None
+    best.map(|((_, is_quiet), command)| (command, is_quiet))
 }
 
 /// Parses a Windows registry `UninstallString` / `QuietUninstallString` into `(exe, args)`
@@ -412,46 +397,78 @@ fn parse_uninstall_command(raw: &str, quiet: bool) -> Option<(String, String)> {
         || rest_lower.contains("/quiet")
         || rest_lower.contains("/silent")
         || rest_lower.split_whitespace().any(|t| t == "/s");
-    let args = if already_quiet {
-        rest.to_string()
-    } else if rest.is_empty() {
-        "/uninstall /qn /norestart".to_string()
-    } else {
-        format!("{rest} /qn /norestart")
-    };
+    let mut args = rest.to_string();
+    if !already_quiet {
+        if args.is_empty() {
+            args.push_str("/uninstall");
+        }
+        args.push_str(" /quiet");
+    }
+    if !rest_lower.contains("/norestart") {
+        if !args.is_empty() {
+            args.push(' ');
+        }
+        args.push_str("/norestart");
+    }
     Some((exe.to_string(), args))
 }
 
-fn launch_elevated_cmd(exe: &str, params: &str) -> Result<()> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_HIDE};
-    use windows::core::PCWSTR;
-
-    fn wide(s: &OsStr) -> Vec<u16> {
-        s.encode_wide().chain(std::iter::once(0)).collect()
+fn run_driver_cmd(exe: &Path, params: &str, elevated: bool) -> Result<u32> {
+    log!("gamepad: running {} {params} (already elevated: {elevated})", exe.display());
+    if !elevated {
+        return run_elevated_cmd(exe, params);
     }
+    let status = std::process::Command::new(exe)
+        .raw_arg(params)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .context("run ViGEmBus installer/uninstaller")?;
+    Ok(status.code().context("no ViGEmBus process exit code")? as u32)
+}
 
-    let verb = wide(OsStr::new("runas"));
-    let file = wide(OsStr::new(exe));
-    let wparams = wide(OsStr::new(params));
-    let r = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(file.as_ptr()),
-            PCWSTR(wparams.as_ptr()),
-            PCWSTR::null(),
-            SW_HIDE,
-        )
+fn run_elevated_cmd(exe: &Path, params: &str) -> Result<u32> {
+    use windows::{
+        Win32::{
+            Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::{GetExitCodeProcess, WaitForSingleObject},
+            UI::{Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW}, WindowsAndMessaging::SW_HIDE},
+        },
+        core::{HSTRING, PCWSTR, w},
     };
-    if (r.0 as isize) <= 32 {
-        return Err(anyhow!(
-            "ShellExecuteW(runas) failed ({})",
-            r.0 as isize
-        ));
+
+    let (file, params) = (HSTRING::from(exe.as_os_str()), HSTRING::from(params));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    unsafe {
+        ShellExecuteExW(&mut info).map_err(|e| {
+            if e.code().0 as u32 == 0x8007_04C7 {
+                anyhow!("{}", tr("已取消管理员授权", "Administrator prompt was cancelled"))
+            } else {
+                anyhow!(e).context("ShellExecuteExW(runas)")
+            }
+        })?;
+        if info.hProcess.is_invalid() {
+            bail!("ShellExecuteExW(runas) returned no process handle");
+        }
+        let result = match WaitForSingleObject(info.hProcess, 120_000) {
+            WAIT_OBJECT_0 => {
+                let mut code = 0;
+                GetExitCodeProcess(info.hProcess, &mut code)
+                    .context("read ViGEmBus process exit code").map(|()| code)
+            }
+            WAIT_TIMEOUT => Err(anyhow!("ViGEmBus process did not exit within 120 seconds")),
+            _ => Err(windows::core::Error::from_thread()).context("wait for ViGEmBus process"),
+        };
+        let _ = CloseHandle(info.hProcess);
+        result
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -531,19 +548,18 @@ impl GamepadHost {
     pub fn apply(&mut self, state: GamepadState) {
         let active_mask = state.active_mask & 0x0F;
 
-        // If no slots are active, never lazily connect to ViGEmBus; just unplug
-        // any previously active slots.
+        self.reconcile_unplug_only(active_mask);
         if active_mask == 0 {
-            self.reconcile_unplug_only(0);
             return;
         }
 
-        if self.client.is_none() {
-            match Client::connect() {
+        let client = match &self.client {
+            Some(client) => client.clone(),
+            None => match Client::connect() {
                 Ok(c) => {
                     log!("gamepad: connected to ViGEmBus driver");
-                    self.client = Some(Arc::new(c));
                     self.driver_missing_notified = false;
+                    Arc::new(c)
                 }
                 Err(e) => {
                     if !self.driver_missing_notified {
@@ -556,15 +572,7 @@ impl GamepadHost {
                     }
                     return;
                 }
-            }
-        }
-
-        // First unplug any slots cleared in `active_mask`.
-        self.reconcile_unplug_only(active_mask);
-
-        // Plug in any newly active slots.
-        let Some(client) = self.client.clone() else {
-            return;
+            },
         };
         for slot_idx in 0..MAX_GAMEPAD_SLOTS {
             let want = (active_mask & (1u8 << slot_idx)) != 0;
@@ -572,6 +580,7 @@ impl GamepadHost {
                 match Self::plug_slot(&client, slot_idx as u8, self.rumble_tx.clone()) {
                     Ok(vslot) => {
                         log!("gamepad: plugged in virtual Xbox 360 controller slot {slot_idx}");
+                        self.client = Some(client.clone());
                         self.slots[slot_idx] = Some(vslot);
                     }
                     Err(e) => {
@@ -608,6 +617,9 @@ impl GamepadHost {
                 log!("gamepad: unplugging virtual Xbox 360 controller slot {slot_idx}");
                 vslot.unplug_and_join();
             }
+        }
+        if self.slots.iter().all(Option::is_none) {
+            self.client = None;
         }
     }
 
@@ -653,12 +665,7 @@ impl GamepadHost {
 
     /// Zeroes out and unplugs all virtual controllers.
     pub fn release_all(&mut self) {
-        for slot_idx in 0..MAX_GAMEPAD_SLOTS {
-            if let Some(vslot) = self.slots[slot_idx].take() {
-                log!("gamepad: releasing virtual Xbox 360 controller slot {slot_idx}");
-                vslot.unplug_and_join();
-            }
-        }
+        self.reconcile_unplug_only(0);
     }
 }
 
@@ -695,6 +702,30 @@ mod tests {
     }
 
     #[test]
+    fn vigembus_display_name_matches_all_official_versions() {
+        for name in ["ViGEm Bus Driver", "ViGEmBus", "ViGEmBus Driver",
+            "Nefarius Virtual Gamepad Emulation Bus Driver", "  VIGEM BUS DRIVER "] {
+            assert!(is_vigembus_display_name(name), "{name:?}");
+        }
+        for name in ["ViGEmClient", "Nefarius HidHide", "ViGEmBus Updater",
+            "NotViGEmBus", "Nefarius Virtual Gamepad Emulation Bus", ""] {
+            assert!(!is_vigembus_display_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn classify_uninstall_exit_code_maps_msi_codes() {
+        use UninstallOutcome::{RebootRequired, Removed};
+        for code in [0, 3010, 1605] {
+            assert_eq!(classify_uninstall_exit_code(code, false).unwrap(), Removed);
+        }
+        assert_eq!(classify_uninstall_exit_code(3010, true).unwrap(), RebootRequired);
+        for (code, installed) in [(0, true), (1605, true), (1602, true), (1618, true), (42, false)] {
+            assert!(classify_uninstall_exit_code(code, installed).is_err(), "{code}/{installed}");
+        }
+    }
+
+    #[test]
     fn parse_uninstall_command_handles_msi_and_exe_variants() {
         assert_eq!(
             parse_uninstall_command("MsiExec.exe /I{12345678-1234-1234-1234-123456789ABC}", false),
@@ -711,19 +742,23 @@ mod tests {
             parse_uninstall_command(r#""C:\ProgramData\Package Cache\ViGEmBus.exe" /uninstall"#, false),
             Some((
                 r"C:\ProgramData\Package Cache\ViGEmBus.exe".into(),
-                "/uninstall /qn /norestart".into()
+                "/uninstall /quiet /norestart".into()
             ))
         );
         assert_eq!(
             parse_uninstall_command(r#""C:\ProgramData\Package Cache\ViGEmBus.exe" /uninstall /quiet"#, true),
             Some((
                 r"C:\ProgramData\Package Cache\ViGEmBus.exe".into(),
-                "/uninstall /quiet".into()
+                "/uninstall /quiet /norestart".into()
             ))
         );
         assert_eq!(
             parse_uninstall_command(r"C:\Tools\ViGEmBus.exe", false),
-            Some((r"C:\Tools\ViGEmBus.exe".into(), "/uninstall /qn /norestart".into()))
+            Some((r"C:\Tools\ViGEmBus.exe".into(), "/uninstall /quiet /norestart".into()))
+        );
+        assert_eq!(
+            parse_uninstall_command("bundle.exe /uninstall /s /NoRestart", false),
+            Some(("bundle.exe".into(), "/uninstall /s /NoRestart".into()))
         );
         assert_eq!(parse_uninstall_command("   ", false), None);
     }

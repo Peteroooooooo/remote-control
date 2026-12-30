@@ -1011,8 +1011,11 @@ impl Node {
 
     #[cfg(windows)]
     fn gamepad_uninstall(&self) -> Result<String> {
-        self.sh.rt.block_on(crate::gamepad::uninstall_driver())?;
-        Ok(String::new())
+        use crate::gamepad::UninstallOutcome;
+        Ok(match self.sh.rt.block_on(crate::gamepad::uninstall_driver())? {
+            UninstallOutcome::Removed => String::new(),
+            UninstallOutcome::RebootRequired => "reboot_required".into(),
+        })
     }
 
 }
@@ -1722,13 +1725,22 @@ pub(crate) fn request_timeout(req: &str, default: Duration) -> Duration {
         "privacy-recover-local" => 30,
         "easytier-room" | "easytier-save" => 5,
         "admin-trigger-update" => 200,
+        "gamepad-install" => 180,
         "admin-check-update" | "admin-get-config" | "admin-set-config" | "prepare-update" => 30,
         "code" | "batch-code" | "batch-revoke" | "revoke" |
         "paste" | "allow-batch" | "relay-claim" | "relay-use" | "vdisplay-install" | "vdisplay-uninstall" |
-        "vdisplay-add" | "vdisplay-close" => 60,
+        "vdisplay-add" | "vdisplay-close" | "gamepad-uninstall" => 60,
         _ => 0,
     };
     default.max(Duration::from_secs(seconds))
+}
+
+#[cfg(test)]
+#[test]
+fn gamepad_driver_ipc_deadlines_exceed_default() {
+    let default = Duration::from_secs(1);
+    assert_eq!(request_timeout("gamepad-uninstall", default), Duration::from_secs(60));
+    assert_eq!(request_timeout("gamepad-install", default), Duration::from_secs(180));
 }
 
 #[cfg(test)]

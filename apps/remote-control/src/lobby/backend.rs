@@ -2624,18 +2624,19 @@ impl Backend {
             b.sh.snap_gen.fetch_add(1, Ordering::SeqCst);
             let res = if service_running || crate::vdisplay_driver::is_elevated() {
                 let cmd = if install { "gamepad-install" } else { "gamepad-uninstall" };
-                b.sh.request(cmd).map(|_| ())
+                b.sh.request(cmd).map(|body| body == "reboot_required")
+            } else if install {
+                b.sh.rt.block_on(crate::gamepad::install_driver()).map(|()| false)
             } else {
-                b.sh.rt.block_on(async {
-                    if install {
-                        crate::gamepad::install_driver().await
-                    } else {
-                        crate::gamepad::uninstall_driver().await
-                    }
-                })
+                b.sh.rt.block_on(crate::gamepad::uninstall_driver())
+                    .map(|outcome| outcome == crate::gamepad::UninstallOutcome::RebootRequired)
             };
             match res {
-                Ok(()) => {
+                Ok(true) => b.sh.note(Tone::Info, crate::i18n::tr(
+                    "虚拟手柄驱动已卸载，重启电脑后彻底生效",
+                    "Virtual gamepad driver uninstalled; restart your PC to complete removal",
+                )),
+                Ok(false) => {
                     let msg = if install {
                         crate::i18n::tr("虚拟手柄驱动已安装", "Virtual gamepad driver installed")
                     } else {
