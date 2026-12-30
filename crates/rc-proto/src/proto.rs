@@ -674,6 +674,14 @@ pub fn dpi_steps_for(m: &MonitorDesc) -> &'static [u16] {
     &steps[steps.partition_point(|&d| d < m.dpi_min_percent)..steps.partition_point(|&d| d <= m.dpi_max_percent)]
 }
 
+/// The scale a new virtual display on a Mac starts with: 200% draws with every
+/// pixel at half the points, so a tablet-sized 3000x2000 is a readable 1500x1000
+/// desktop. Where that would leave less than 1280x800 points it stays at 100%.
+pub fn mac_default_dpi(width: u16, height: u16) -> u16 {
+    let fits = width.max(height) >= 2560 && width.min(height) >= 1600;
+    if fits && width.is_multiple_of(2) && height.is_multiple_of(2) { 200 } else { 100 }
+}
+
 /// One of the host's displays, as placed on its virtual desktop.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MonitorDesc {
@@ -1912,6 +1920,16 @@ impl Msg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_mac_virtual_display_is_hidpi_only_with_room_for_a_desktop() {
+        for (size, dpi) in [
+            ((3000, 2000), 200), ((2000, 3000), 200), ((3840, 2160), 200), ((2560, 1600), 200),
+            ((2560, 1440), 100), ((2400, 1080), 100), ((1920, 1080), 100), ((3001, 2000), 100),
+        ] {
+            assert_eq!(mac_default_dpi(size.0, size.1), dpi, "{size:?}");
+        }
+    }
 
     #[test]
     fn clipboard_sync_wire_contract() {

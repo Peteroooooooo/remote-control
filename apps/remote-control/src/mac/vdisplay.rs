@@ -731,7 +731,9 @@ impl VirtualDisplayManager {
     pub(crate) fn enter_virtual_main(&self, peer_id: &str, id: &str) -> Result<()> {
         let result = {
             let _op = self.inner.op_lock.lock().unwrap();
-            self.enter_virtual_main_locked(peer_id, id)
+            let result = self.enter_virtual_main_locked(peer_id, id);
+            self.settle_modes();
+            result
         };
         macsys::display_state_changed();
         self.inner.wake.notify_all();
@@ -801,6 +803,7 @@ impl VirtualDisplayManager {
         let result = main.helper.stop();
         self.inner.physical_off.store(false, Ordering::Release);
         drop(active);
+        self.settle_modes();
         macsys::display_state_changed();
         result
             .map(|()| true)
@@ -1144,7 +1147,7 @@ impl VirtualDisplayManager {
     /// Creates a locally owned persistent virtual display (Settings page / CLI).
     pub fn add_persistent(&self, width: u16, height: u16, hz: u16) -> Result<VirtualDisplayInfo> {
         let (w, h, hz) = validate_spec(width, height, hz)?;
-        self.create_persistent(None, w, h, hz, 0)
+        self.create_persistent(None, w, h, hz, crate::proto::mac_default_dpi(w, h))
     }
 
     fn create_persistent(
@@ -1381,7 +1384,7 @@ impl VirtualDisplayManager {
             "{}",
             crate::i18n::tr("macOS 虚拟屏仅支持 100% 或 200% 缩放", "macOS virtual displays only support 100% or 200% scaling")
         );
-        {
+        let settled = {
             let _op = self.inner.op_lock.lock().unwrap();
             let mut st = self.inner.state.lock().unwrap();
             let pos = st
@@ -1399,9 +1402,20 @@ impl VirtualDisplayManager {
             if info.kind == DisplayKind::Persistent {
                 upsert_persistent_config(&mut st.config, &info, &self.inner.config_path);
             }
-        }
+            drop(st);
+            vdisplay_driver::settle_mode(info.target_id, w, h, hz, dpi_percent)
+        };
         self.notify();
-        Ok(())
+        settled
+    }
+
+    /// After the set of displays changed, which makes macOS pick modes anew.
+    fn settle_modes(&self) {
+        for d in self.list_live() {
+            if let Err(e) = vdisplay_driver::settle_mode(d.target_id, d.width, d.height, d.hz, d.dpi_percent) {
+                log!("vdisplay: {e:#}");
+            }
+        }
     }
 
     pub fn close_by_id_if_present(&self, id: &str) -> Result<Option<VirtualDisplayInfo>> {
@@ -2065,5 +2079,27 @@ mod tests {
             !active_after.contains(&display_id),
             "display {display_id} still active after close: {active_after:?}"
         );
+    }
+
+    /// macOS remembers a display's mode by its serial, so each run starts from
+    /// what the one before left: 1x, which must not win over the 2x asked for.
+    /// Without a main run loop a process sees only the modes its first new
+    /// display came with, hence alone, and from 2x (which offers both) to 1x.
+    #[test]
+    #[ignore = "creates a virtual display; run it alone, twice"]
+    fn live_the_scale_asked_for_wins_over_the_remembered_mode() {
+        let tmp = std::env::temp_dir().join(format!("rc-vdisp-scale-{}.txt", std::process::id()));
+        let mgr = VirtualDisplayManager::new("test-host".into(), tmp.clone(), None);
+        let d = mgr.add_remote("scale-peer", "Scale Peer", DisplayKind::Temporary, 3000, 2000, 60, 200).unwrap();
+        let shown = || {
+            let b = macsys::display_bounds(d.target_id);
+            ((b.width(), b.height()), macsys::display_pixels(d.target_id))
+        };
+        let created = shown();
+        let changed = mgr.set_dpi(&d.id, 100).map(|()| shown());
+        mgr.shutdown(false);
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(created, ((1500, 1000), (3000, 2000)));
+        assert_eq!(changed.unwrap(), ((3000, 2000), (3000, 2000)));
     }
 }

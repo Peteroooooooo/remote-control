@@ -49,6 +49,8 @@ pub(crate) fn is_rc_display(id: CGDirectDisplayID) -> bool {
 
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const MODE_TIMEOUT: Duration = Duration::from_secs(2);
+const MODE_STEADY: Duration = Duration::from_millis(300);
 
 // Ensure CoreGraphics is linked so the runtime classes are always loaded.
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -311,6 +313,35 @@ pub(crate) fn mode_params(width: u16, height: u16, dpi_percent: u16) -> (u32, u3
     }
 }
 
+/// Makes the wanted scale the display's mode, and waits until it stays that.
+///
+/// `applySettings:` only offers a mode. macOS recognises our displays by their
+/// serial and puts them back into the mode they had last, again each time the
+/// set of displays changes: one that was once 1x would come up as 1x for ever.
+pub(crate) fn settle_mode(display_id: CGDirectDisplayID, w: u16, h: u16, hz: u16, dpi_percent: u16) -> Result<()> {
+    let (_, pt_w, pt_h) = mode_params(w, h, dpi_percent);
+    let want = macsys::DisplayModeSpec {
+        pt_w: pt_w as usize, pt_h: pt_h as usize, px_w: w as usize, px_h: h as usize, hz: hz as f64,
+    };
+    let deadline = Instant::now() + MODE_TIMEOUT;
+    let (mut since, mut failure) = (None, None);
+    loop {
+        let now = Instant::now();
+        if macsys::has_display_mode(display_id, want) {
+            if now.duration_since(*since.get_or_insert(now)) >= MODE_STEADY { return Ok(()); }
+        } else {
+            since = None;
+            // Not in the list yet right after `applySettings:`.
+            failure = macsys::restore_display_mode(display_id, want).err();
+        }
+        if now >= deadline {
+            let why = failure.map_or_else(|| "it does not stay".to_owned(), |e| format!("{e:#}"));
+            bail!("virtual display {display_id} did not take {pt_w}x{pt_h} ({w}x{h} px): {why}");
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
 /// Computes a sensible physical screen size in millimeters (~96 logical PPI,
 /// yielding ~23" for 1080p 1x or 4K 2x HiDPI).
 pub(crate) fn size_in_millimeters(width: u16, height: u16, hidpi: bool) -> CGSize {
@@ -416,6 +447,8 @@ pub(crate) fn create_virtual_display(
             bail!("virtual display {} was terminated during startup", handle.display_id);
         }
         if is_display_active_and_ready(handle.display_id) {
+            // Another scale is no reason to have no display.
+            if let Err(e) = settle_mode(handle.display_id, width, height, hz, dpi_percent) { log!("vdisplay: {e:#}"); }
             return Ok(handle);
         }
         if Instant::now() >= deadline {

@@ -1947,11 +1947,13 @@ impl Engine {
                 custom_hz: hz,
             });
         }
+        // Only Macs say they can switch their physical displays off.
+        let mac = self.inner.can_physical_off.load(Ordering::SeqCst);
         s.send(Msg::VirtualDisplayCreate {
             width: w,
             height: h,
             hz,
-            dpi_percent: 100,
+            dpi_percent: if mac { rc_proto::proto::mac_default_dpi(w, h) } else { 100 },
             auto: is_auto_kind,
         });
     }
@@ -2196,7 +2198,7 @@ fn virtual_main_requests(on: bool, can: bool, has_virtual: bool, (w, h, hz): (u1
             width: spec.width,
             height: spec.height,
             hz: spec.hz,
-            dpi_percent: 100,
+            dpi_percent: rc_proto::proto::mac_default_dpi(spec.width, spec.height),
             auto: false,
         });
     }
@@ -3131,7 +3133,7 @@ mod keep_tests {
         assert!(matches!(
             virtual_main_requests(true, true, false, size)[..],
             [
-                Msg::VirtualDisplayCreate { width: 3000, height: 2000, hz: 120, dpi_percent: 100, auto: false },
+                Msg::VirtualDisplayCreate { width: 3000, height: 2000, hz: 120, dpi_percent: 200, auto: false },
                 Msg::SetVirtualMain { on: true },
             ]
         ));
