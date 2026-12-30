@@ -87,7 +87,6 @@
 > - **EasyTier 用法**：各端填同房间名和密码（或扫码），连不上可填**自建 EasyTier 中继**（支持安全模式）。
 > - **自建 `rc-relay`**：全端通用、延迟最低（见[第 5 节](#5-部署自建中转无法直连时必需)），多中继自动按延迟择优与故障切换。
 
-- **弱网与跨境优化**：QUIC + BBRv3 拥塞控制，优先保障控制与音频，动态 FEC 抗丢包。
 - **网络诊断**：**「设置 → 网络诊断」**或 `remote-control doctor`，排查 IPv6、防火墙、中转与代理。
 
 ---
@@ -98,22 +97,20 @@
 
 ### 1. 远程桌面（Windows / macOS / Linux）
 
-- **Windows**：下载 `remote-control.exe` 双击即用；控管理员窗口、UAC、`Ctrl+Alt+Del` 或锁屏需装后台服务（[第 3 节](#3-后台服务与常驻)）。
-- **macOS（13+）**：下载 `remote-control-macos-arm64.zip` 或 `remote-control-macos-x86_64.zip`，拖入「应用程序」；CI 支持固定自签名证书以在升级后保留 TCC 权限，权限与键位说明见 [macOS 指南](docs/guides/macos.md)。
-- **Linux（amd64 / arm64）**：提供 `remote-control-desktop_<ver>_<arch>.deb`（Ubuntu 24.04，X11 + Wayland）、`remote-control-desktop_<ver>_<arch>-legacy.deb`（Debian 11/12 & Ubuntu 20.04+，X11）与 `remote-control-headless_<ver>_<arch>.tar.gz`（纯终端与传文件），详见 [Linux 打包与选型](apps/remote-control/src/linux/PACKAGING.md)。
+- **Windows**：下载 `remote-control.exe` 双击即用；控 UAC / 锁屏需装后台服务（见[第 3 节](#3-后台服务与常驻)）。
+- **macOS（13+）**：下载对应架构 `.zip` 拖入「应用程序」，权限与键位见 [macOS 指南](docs/guides/macos.md)。
+- **Linux（amd64 / arm64）**：桌面端装 `.deb`，无头服务器用 `headless` 包，详见 [Linux 选型](apps/remote-control/src/linux/PACKAGING.md)。
 
-局域网自动发现，点「控制」即连；跨网复制连接码（或扫码），主控 `Ctrl+V` / `⌘V` 粘贴。常用设备点「记住」并设为「我的设备」即可免确认直连；大厅支持多标签会话开关与新窗口打开，工具栏提供单屏拖出/停靠、虚拟屏、缩放、拉窗与隐私屏。
+局域网自动发现点「控制」即连；跨网复制连接码或扫码，设为「我的设备」后可免确认直连。
 
 ### 2. 手机 / 平板控制电脑（Android / iOS / HarmonyOS NEXT）
 
-三端均可控 **Windows / macOS / Linux**（连 Mac 自动切换 Mac 键位）并双向传文件与文本：
-
-- **Android（10+，arm64）**：安装 `remote-control.apk`，支持导播台、离线扫码、触控板/直触、软键盘避让缩放、胶囊侧边挖孔避让、外接键鼠/游戏鼠标、虚拟手柄与虚拟键鼠（预设、自定义布局、轮盘、连发、陀螺仪、分享码），详见 [Android 指南](docs/guides/android.md)。
-- **iOS / iPadOS（16+）**：自签安装 `remote-control-ios-unsigned.ipa`，或在 AltStore / SideStore 添加官方源一键拉取重签（`https://github.com/Peteroooooooo/remote-control/releases/latest/download/altstore-source.json` / [CNB 源](https://cnb.cool/peteroooooooo/remote-control/-/releases/download/latest/altstore-source.json)）；支持导播台、Liquid Glass（iOS 26+）、画中画、Apple Pencil、原生多点触控、实体手柄直通与快捷指令，详见 [iOS 指南](docs/guides/ios.md)。
-- **HarmonyOS NEXT（5.0+ / API 12+，target 23，arm64）**：通过 DevEco Studio 或 HDC 自签安装 `remote-control-harmonyos-v<ver>-unsigned.hap`，支持导播台、多点触控、原生玻璃效果、外接键鼠、虚拟手柄、虚拟键鼠与内置 EasyTier。
+- **Android（10+）**：安装 `remote-control.apk`，支持游戏鼠标、虚拟手柄与键鼠，详见 [Android 指南](docs/guides/android.md)。
+- **iOS / iPadOS（16+）**：自签 `.ipa`，或在 AltStore 添加 [GitHub 源](https://github.com/Peteroooooooo/remote-control/releases/latest/download/altstore-source.json) / [CNB 源](https://cnb.cool/peteroooooooo/remote-control/-/releases/download/latest/altstore-source.json)（[iOS 指南](docs/guides/ios.md)）。
+- **HarmonyOS NEXT（5.0+）**：通过 DevEco Studio 或 HDC 自签安装 `.hap`，内置 EasyTier。
 
 > [!TIP]
-> **Android 外接键鼠 & 游戏鼠标**：3D 游戏视角与菜单默认**自动切换**；视角转不动时在控制中心点 **「游戏鼠标」** 或按 `Ctrl+Alt+Shift+G` 接管；短按 `Esc` 传给电脑，**长按 `Esc` 1 秒**强制释放指针。
+> **Android 游戏鼠标**：3D 视角与菜单自动切换；失灵时按 `Ctrl+Alt+Shift+G` 接管，**长按 `Esc` 1 秒**释放指针。
 
 <p align="center">
   <img src="docs/images/android-hub.png" width="760" alt="Android 电脑导播台" />
@@ -129,18 +126,13 @@
 
 ### 3. 后台服务与常驻
 
-- **Windows**：**「设置 → 后台服务 → 安装」**（管理员），支持开机自启、关窗常驻与管理员窗口 / 锁屏 / UAC 控制（锁屏仅限「我的设备」），配置在 `%APPDATA%\remote-control`。
-- **macOS**：开启 **「登录后自动上线」**（或 `remote-control set boot on`）写入 LaunchAgent 菜单栏常驻，关闭大厅窗口时自动隐藏 Dock 图标，数据在 `~/Library/Application Support/remote-control`；已登录锁屏支持远程解锁（需辅助功能、「我的设备」），不支持 FileVault 开机前与注销界面。
-- **Linux**：桌面端支持 XDG Autostart、托盘与 `remote-control host` / `systemd --user`；锁屏解锁内置同 UID 的进程内 PAM 回退，也可运行 `remote-control install-unlock-helper` 安装 root systemd helper；无头服务器使用 `headless` 包。
+- **Windows**：**「设置 → 后台服务 → 安装」**（管理员），支持开机自启、锁屏与 UAC 控制。
+- **macOS**：开启**「登录后自动上线」**（LaunchAgent 常驻菜单栏），支持已登录锁屏远程解锁。
+- **Linux**：桌面端支持自启与托盘，可选 `install-unlock-helper` 支持锁屏解锁；服务器用 `headless` 包。
 
 ### 4. AI Agent 与 CLI
 
-主控端 **「设置 → AI 集成 → 配置 AI Skills → 安装」**，Claude Code / Codex 即可跨电脑干活：
-
-- **直接操控桌面软件（Win / macOS / Linux 桌面被控）**：远程看屏、读控件树并直接**点击、打字、滚轮、切窗口**（Windows 服务支持锁屏/无屏；macOS 需已解锁桌面，`shot` 需 macOS 14+，无 `--bg`；Linux 基于 AT-SPI2 + Wayland/X11，无 `--bg` 与 `--vdisplay`）。
-- **远程命令行与传文件（全桌面与 Linux 无头版）**：开远程终端、跑命令、双向传文件/文件夹。
-
-安全机制：「我的设备」免确认，其他设备首次弹窗确认后 10 分钟空闲免重复（锁屏或断开失效）；默认普通权限并记日志，`--admin` 仅限 Windows 服务 +「我的设备」（可 `remote-control set ai-admin off` 禁用）。
+主控端 **「设置 → AI 集成 → 配置 AI Skills → 安装」**，即可让 Claude Code / Codex 控桌面或跑命令：
 
 ```powershell
 # 1. 直接操控桌面界面（Win / macOS / Linux 桌面被控）
@@ -172,15 +164,13 @@ remote-control cp .\src laptop:Desktop --exclude target # 传文件或文件夹�
 | `ui <子命令> <设备>`                                            | 远程操控界面（`tree` / `invoke` / `set-value` / `click` / `type` / `key` / `scroll` / `focus`；`--bg` 仅 Win，`--vdisplay` 非 Linux） |
 | `vdisplay [--key] <子命令>`                                     | 管理本机虚拟屏（Win / macOS：`status` / `add` / `list` / `close`；驱动 `install` / `uninstall` 仅 Win）                                       |
 | `deploy --config <文件>`                                        | 按 `deploy.toml` 初始化配置并安装服务（仅 Win，支持 `--key` / `--no-service`）                                                                      |
-| `set [--key] <设置> <值> …`                                    | 修改本机设置（Win / macOS），见[第 6 节](#6-命令行配置与批量部署批量部署仅-windows-被控端)                                                                 |
+| `set [--key] <设置> <值> …`                                    | 修改本机设置（Win / macOS），见[第 6 节](#6-命令行配置与批量部署)                                                                                          |
 | `install-service` / `uninstall-service` / `restart-service` | 安装 / 卸载 / 重启后台服务（仅 Win，管理员；`install-service` 支持 `--allow`）                                                                        |
 | `service-status`                                                | 查看后台服务状态（仅 Win）                                                                                                                                |
 | `install-unlock-helper` / `uninstall-unlock-helper`           | 安装 / 卸载锁屏解锁助手（仅 Linux 桌面端，`pkexec` / root）                                                                                             |
 | `doctor`                                                        | 网络诊断（仅桌面端，Linux 无头版不含）                                                                                                                    |
 | `update`                                                        | 检查并安装更新（`--check` / `-y`，Win 与可写 macOS `.app` 自动替换）                                                                                |
 | `id [--key]` / `host`                                         | 显示设备 ID / 无窗口后台在线                                                                                                                              |
-
-> 注：Windows 需写 `remote-control.exe` 完整路径；Linux 不含 `code`、`vdisplay`、`set`、`deploy` 与 Windows 服务子命令（`devices` 无参数、`update` 仅提示走包管理）；Linux 无头版另不含 `lobby`、`view`、`doctor` 与 `install/uninstall-unlock-helper`，但仍可作为主控调用 `windows` / `shot` / `ui` 操控远程桌面。
 
 </details>
 
@@ -200,18 +190,19 @@ volumes:
   rc-relay:
 ```
 
-1. 放行 `7843/TCP`、`7843/UDP`（中转与 UDP 快速通道）和 `7842/UDP`（NAT 打洞）。
-2. 从 `docker logs rc-relay` 或 `docker exec -it rc-relay ui`（支持 `--demo` 预览与 `n` / `c` / `r` / `d` / `u` 快捷键）复制中转码 `rcr1…`，填进各端 **「设置 → 自建中转」**。
-3. 家宽 / 树莓派部署见 [家宽自建中转说明](docs/guides/home-relay.md)，自定义域名与证书见 [apps/rc-relay/README.md](apps/rc-relay/README.md)。
+1. 放行 `7843/TCP`、`7843/UDP`（中转与快速通道）和 `7842/UDP`（NAT 打洞）。
+2. 从 `docker logs rc-relay` 或 `docker exec -it rc-relay ui` 复制 `rcr1…` 填进**「设置 → 自建中转」**。
+3. 家宽 / 树莓派见 [家宽自建中转说明](docs/guides/home-relay.md)，自定义域名见 [apps/rc-relay/README.md](apps/rc-relay/README.md)。
 
    <img src="docs/images/relay-tui.png" alt="自建中转 TUI" />
 
-### 6. 命令行配置与批量部署（批量部署仅 Windows 被控端）
+### 6. 命令行配置与批量部署
 
-面向多台 Windows 被控电脑的**零确认批量装机、远程改配置/换中转与一键批量升级**，完整指南见 [批量部署与远程运维](docs/guides/remote-deploy.md)（基础 `set` 及 `set boot` 同样适用于 macOS）。
+支持 **Win / macOS / Linux** 批量装机、远程改配置、换中转与升级，完整命令见 [批量部署指南](docs/guides/remote-deploy.md)。
 
-- **图形界面**：主控运行 `remote-control set fleet on` 开启「远程运维与批量部署」，导出 `deploy.toml`（或复制 PowerShell 命令）发给目标电脑执行即可自动装服务并加入列表，双端免确认。
-- **命令行部署**：
+- **图形界面**：**「设置 → 高级 · 批量部署与运维」**内选目标系统（Win / macOS / Linux 桌面或无头）并勾选权限。
+- **一键装机**：复制生成的 PowerShell / 终端命令到目标机执行即入组（Win 另支持导出 `deploy.toml`）。
+- **命令行**（Windows 示例，全平台详细命令见上方指南）：
 
 ```powershell
 # 主控端：生成批量码 rcb1…（默认 24 小时 / 50 台，范围 1–720 h / 1–5000 台，随时 --revoke 作废）
@@ -222,7 +213,7 @@ remote-control set relay rcr1… public off host-only on allow <主控批量码>
 remote-control install-service
 ```
 
-> 批量加入为**单向授权**（被控不能反控主控）；制作系统母盘时请勿打包 `%APPDATA%\remote-control\device.key`。
+> 批量加入为**单向授权**；制作系统母盘时请勿打包 `%APPDATA%\remote-control\device.key`。
 
 <details>
 <summary>查看 <code>set</code> 参数速查与 <code>.bat</code> 模板</summary>
