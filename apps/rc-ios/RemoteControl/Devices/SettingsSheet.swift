@@ -714,12 +714,13 @@ struct UpdateCheckRow: View {
         }
     }
 
+    private var zh: Bool { !model.isEnglish }
+
     @ViewBuilder
     private var actionButton: some View {
         switch model.updatePhase {
         case .idle, .upToDate:
-            Button(model.tr("检查", "Check")) { model.checkForUpdates() }
-                .buttonStyle(.bordered)
+            checkSplitButton(title: model.tr("检查", "Check"))
         case .checking:
             ProgressView()
                 .accessibilityHidden(true)
@@ -733,18 +734,72 @@ struct UpdateCheckRow: View {
                     .buttonStyle(.borderedProminent)
             }
         case .failed:
-            Button(MobileUiStrings.commonRetry(isChinese: !model.isEnglish)) { model.checkForUpdates() }
+            checkSplitButton(title: MobileUiStrings.commonRetry(isChinese: zh))
+        }
+    }
+
+    private func checkSplitButton(title: String) -> some View {
+        HStack(spacing: 4) {
+            Button(title) { model.checkForUpdates() }
                 .buttonStyle(.bordered)
+            Menu {
+                channelMenuItem(
+                    channel: .prerelease,
+                    title: MobileUiStrings.settingsUpdChannelPrerelease(isChinese: zh),
+                    desc: MobileUiStrings.settingsUpdChannelPrereleaseDesc(isChinese: zh)
+                )
+                channelMenuItem(
+                    channel: .stable,
+                    title: MobileUiStrings.settingsUpdChannelStable(isChinese: zh),
+                    desc: MobileUiStrings.settingsUpdChannelStableDesc(isChinese: zh)
+                )
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.caption.weight(.semibold))
+                    .frame(minHeight: 16)
+            }
+            .buttonStyle(.bordered)
+            .accessibilityLabel(model.tr("选择更新频道", "Select update channel"))
+        }
+    }
+
+    private func channelMenuItem(channel: UpdateChannel, title: String, desc: String) -> some View {
+        Button {
+            model.checkForUpdates(channel: channel)
+        } label: {
+            Text(title)
+            Text(desc)
+            if model.updateChannel == channel {
+                Image(systemName: "checkmark")
+            }
         }
     }
 
     private var statusText: String {
         switch model.updatePhase {
-        case .idle: return model.tr("手动检查 GitHub 最新版本", "Check GitHub for the latest release")
-        case .checking: return MobileUiStrings.settingsUpdChecking(isChinese: !model.isEnglish)
-        case .upToDate: return MobileUiStrings.settingsUpdUpToDate(isChinese: !model.isEnglish)
-        case .available(let release): return model.tr("发现新版本 v\(release.version)", "Update available: v\(release.version)")
-        case .failed(let message): return message
+        case .idle:
+            return model.tr("手动检查 GitHub 最新版本", "Check GitHub for the latest release")
+        case .checking:
+            return MobileUiStrings.settingsUpdChecking(isChinese: zh)
+        case .upToDate(let channel):
+            let currentIsPre = AppUpdateParser.isPrereleaseVersion(AppModel.appVersion)
+            switch channel {
+            case .stable:
+                return currentIsPre
+                    ? MobileUiStrings.settingsUpdUpToDateOnPrerelease(isChinese: zh)
+                    : MobileUiStrings.settingsUpdUpToDateStable(isChinese: zh)
+            case .prerelease:
+                return currentIsPre
+                    ? MobileUiStrings.settingsUpdUpToDatePrerelease(isChinese: zh)
+                    : MobileUiStrings.settingsUpdUpToDate(isChinese: zh)
+            }
+        case .available(let release):
+            let prefix = release.isPrerelease
+                ? MobileUiStrings.settingsUpdFoundPrereleasePrefix(isChinese: zh)
+                : MobileUiStrings.settingsUpdFoundStablePrefix(isChinese: zh)
+            return prefix + release.version
+        case .failed(let message):
+            return message
         }
     }
 

@@ -1,16 +1,22 @@
 import Foundation
 
+enum UpdateChannel: Equatable, Sendable {
+    case prerelease
+    case stable
+}
+
 struct AppReleaseInfo: Equatable, Sendable {
     var tag: String
     var version: String
     var notes: String
     var htmlURL: URL
+    var isPrerelease: Bool = false
 }
 
 enum AppUpdatePhase: Equatable, Sendable {
     case idle
     case checking
-    case upToDate
+    case upToDate(UpdateChannel)
     case available(AppReleaseInfo)
     case failed(String)
 }
@@ -28,12 +34,13 @@ enum AppUpdateParser {
     private struct Release: Decodable {
         let tagName: String
         let draft: Bool
+        let prerelease: Bool?
         let body: String?
         let htmlURL: String?
         let assets: [Asset]?
 
         enum CodingKeys: String, CodingKey {
-            case tagName = "tag_name", draft, body, htmlURL = "html_url", assets
+            case tagName = "tag_name", draft, prerelease, body, htmlURL = "html_url", assets
         }
     }
 
@@ -98,7 +105,18 @@ enum AppUpdateParser {
         return url
     }
 
-    static func latestIOSRelease(from releasesJSON: Data, currentVersion: String) -> Result<AppReleaseInfo?, AppUpdateParseError> {
+    static func isPrereleaseVersion(_ raw: String) -> Bool {
+        var base = raw[...]
+        if base.hasPrefix("ios-v") { base = base.dropFirst(5) }
+        else if base.hasPrefix("v") { base = base.dropFirst() }
+        return base.prefix { $0 != "+" }.contains("-")
+    }
+
+    static func latestIOSRelease(
+        from releasesJSON: Data,
+        currentVersion: String,
+        channel: UpdateChannel = .prerelease
+    ) -> Result<AppReleaseInfo?, AppUpdateParseError> {
         guard let releases = try? JSONDecoder().decode([Release].self, from: releasesJSON) else {
             return .failure(.invalidJSON)
         }
@@ -115,11 +133,14 @@ enum AppUpdateParser {
                 continue
             }
             guard components(release.tagName) != nil else { continue }
+            let isPre = (release.prerelease == true) || isPrereleaseVersion(version)
+            if channel == .stable && isPre { continue }
             guard compareVersions(version, currentVersion) > 0,
                   let rawURL = release.htmlURL, let url = URL(string: rawURL),
                   url.scheme?.lowercased() == "https", url.host?.lowercased() == "github.com" else { continue }
             let candidate = AppReleaseInfo(tag: release.tagName, version: version,
-                                           notes: release.body ?? "", htmlURL: url)
+                                           notes: release.body ?? "", htmlURL: url,
+                                           isPrerelease: isPre)
             latest = preferredRelease(latest, candidate)
         }
         return .success(latest)

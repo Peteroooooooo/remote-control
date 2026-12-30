@@ -61,6 +61,7 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
@@ -86,6 +87,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
@@ -105,6 +107,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -127,7 +130,9 @@ import com.rc.android.nativebridge.RcNative
 import com.rc.android.nativebridge.RoomInputError
 import com.rc.android.state.UnlockVaultMeta
 import androidx.compose.foundation.text.selection.SelectionContainer
+import com.rc.android.update.UpdateChannel
 import com.rc.android.update.UpdatePhase
+import com.rc.android.update.isPrereleaseVersion
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -188,7 +193,8 @@ fun SettingsScreen(
     onCopyNetworkReport: () -> Unit,
     version: String,
     update: UpdatePhase,
-    onCheckUpdate: () -> Unit,
+    updateChannel: UpdateChannel,
+    onCheckUpdate: (UpdateChannel) -> Unit,
     onUpdateNow: () -> Unit,
     onCancelUpdate: () -> Unit,
     onRetryUpdate: () -> Unit,
@@ -398,6 +404,7 @@ fun SettingsScreen(
                         AboutRow(
                             version = version,
                             phase = update,
+                            channel = updateChannel,
                             onCheck = onCheckUpdate,
                             onUpdateNow = onUpdateNow,
                             onCancel = onCancelUpdate,
@@ -2345,7 +2352,8 @@ private fun PluginInputRow(
 private fun AboutRow(
     version: String,
     phase: UpdatePhase,
-    onCheck: () -> Unit,
+    channel: UpdateChannel,
+    onCheck: (UpdateChannel) -> Unit,
     onUpdateNow: () -> Unit,
     onCancel: () -> Unit,
     onRetry: () -> Unit,
@@ -2357,10 +2365,29 @@ private fun AboutRow(
     val subtitle = when (phase) {
         UpdatePhase.Idle -> "v$version"
         UpdatePhase.Checking -> MobileUiStrings.settingsUpdChecking(zh)
-        UpdatePhase.UpToDate -> MobileUiStrings.settingsUpdUpToDate(zh)
+        is UpdatePhase.UpToDate -> {
+            val curPre = isPrereleaseVersion(version)
+            when (phase.channel) {
+                UpdateChannel.STABLE -> if (curPre) {
+                    MobileUiStrings.settingsUpdUpToDateOnPrerelease(zh)
+                } else {
+                    MobileUiStrings.settingsUpdUpToDateStable(zh)
+                }
+                UpdateChannel.PRERELEASE -> if (curPre) {
+                    MobileUiStrings.settingsUpdUpToDatePrerelease(zh)
+                } else {
+                    MobileUiStrings.settingsUpdUpToDate(zh)
+                }
+            }
+        }
         is UpdatePhase.Available -> {
+            val prefix = if (phase.m.isPrerelease) {
+                MobileUiStrings.settingsUpdFoundPrereleasePrefix(zh)
+            } else {
+                MobileUiStrings.settingsUpdFoundStablePrefix(zh)
+            }
             val note = phase.m.notes.lineSequence().firstOrNull()?.trim().orEmpty()
-            if (note.isEmpty()) "${MobileUiStrings.settingsUpdFoundPrefix(zh)}${phase.m.version}" else "${MobileUiStrings.settingsUpdFoundPrefix(zh)}${phase.m.version} · $note"
+            if (note.isEmpty()) "$prefix${phase.m.version}" else "$prefix${phase.m.version} · $note"
         }
         is UpdatePhase.Downloading -> {
             val mb = { b: Long -> "%.1f".format(b / 1e6) }
@@ -2390,18 +2417,22 @@ private fun AboutRow(
         onClick = onOpenReleaseNotes,
     ) {
         when (phase) {
-            UpdatePhase.Idle -> LiquidRowPillButton(
+            UpdatePhase.Idle -> UpdateCheckSplitButton(
                 text = MobileUiStrings.settingsUpdCheckBtn(zh),
-                onClick = onCheck,
+                channel = channel,
+                onPrimaryClick = { onCheck(channel) },
+                onSelectChannel = onCheck,
             )
             UpdatePhase.Checking -> LiquidRowPillButton(
                 text = MobileUiStrings.settingsUpdCheckingBtn(zh),
                 enabled = false,
                 onClick = {},
             )
-            UpdatePhase.UpToDate -> LiquidRowPillButton(
+            is UpdatePhase.UpToDate -> UpdateCheckSplitButton(
                 text = MobileUiStrings.settingsUpdRecheckBtn(zh),
-                onClick = onCheck,
+                channel = channel,
+                onPrimaryClick = { onCheck(channel) },
+                onSelectChannel = onCheck,
             )
             is UpdatePhase.Available -> LiquidRowPillButton(
                 text = MobileUiStrings.settingsUpdNowBtn(zh),
@@ -2425,9 +2456,146 @@ private fun AboutRow(
                 style = PillButtonStyle.Primary,
                 onClick = onInstall,
             )
-            is UpdatePhase.Failed -> LiquidRowPillButton(
+            is UpdatePhase.Failed -> UpdateCheckSplitButton(
                 text = MobileUiStrings.commonRetry(zh),
-                onClick = onRetry,
+                channel = channel,
+                onPrimaryClick = onRetry,
+                onSelectChannel = onCheck,
+            )
+        }
+    }
+}
+
+@Composable
+private fun UpdateCheckSplitButton(
+    text: String,
+    channel: UpdateChannel,
+    onPrimaryClick: () -> Unit,
+    onSelectChannel: (UpdateChannel) -> Unit,
+) {
+    val c = RcThemeColors.current
+    val zh = LocalUiChinese.current
+    var expanded by remember { mutableStateOf(false) }
+
+    Box {
+        LiquidRowSplitPillButton(
+            text = text,
+            onClick = onPrimaryClick,
+            onDropdownClick = { expanded = true },
+        )
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            offset = DpOffset(x = 0.dp, y = 4.dp),
+            containerColor = Color.Transparent,
+            shadowElevation = 0.dp,
+            tonalElevation = 0.dp,
+        ) {
+            val popShape = RoundedCornerShape(18.dp)
+            val popFill = if (c.isDark) {
+                Brush.verticalGradient(listOf(Color(0xF5252730), Color(0xF01B1C23)))
+            } else {
+                Brush.verticalGradient(listOf(Color(0xFCFFFFFF), Color(0xF7F7F8FC)))
+            }
+            val popRim = Brush.linearGradient(
+                0.0f to c.rimHi,
+                0.35f to c.rimMid,
+                0.65f to Color.Transparent,
+                1.0f to c.rimLo,
+            )
+            Box(
+                modifier = Modifier
+                    .widthIn(min = 228.dp, max = 268.dp)
+                    .shadow(
+                        elevation = 16.dp,
+                        shape = popShape,
+                        ambientColor = if (c.isDark) Color(0x99000000) else Color(0x2E19243E),
+                        spotColor = if (c.isDark) Color(0x99000000) else Color(0x2E19243E),
+                    )
+                    .clip(popShape)
+                    .background(popFill)
+                    .border(width = 0.9.dp, brush = popRim, shape = popShape),
+            ) {
+                Column(modifier = Modifier.padding(6.dp)) {
+                    UpdateChannelMenuItem(
+                        title = MobileUiStrings.settingsUpdChannelPrerelease(zh),
+                        description = MobileUiStrings.settingsUpdChannelPrereleaseDesc(zh),
+                        selected = channel == UpdateChannel.PRERELEASE,
+                        onClick = {
+                            expanded = false
+                            onSelectChannel(UpdateChannel.PRERELEASE)
+                        },
+                    )
+                    UpdateChannelMenuItem(
+                        title = MobileUiStrings.settingsUpdChannelStable(zh),
+                        description = MobileUiStrings.settingsUpdChannelStableDesc(zh),
+                        selected = channel == UpdateChannel.STABLE,
+                        onClick = {
+                            expanded = false
+                            onSelectChannel(UpdateChannel.STABLE)
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UpdateChannelMenuItem(
+    title: String,
+    description: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val c = RcThemeColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .liquidPress(pressedScale = 0.97f, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .padding(top = 2.dp)
+                .size(16.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = null,
+                    tint = c.accent,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = title,
+                color = c.label,
+                style = settingsTextStyle(
+                    fontSize = 13.5.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = description,
+                color = c.label2,
+                style = settingsTextStyle(
+                    fontSize = 11.5.sp,
+                    lineHeight = 15.sp,
+                ),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }

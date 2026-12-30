@@ -827,7 +827,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Peteroooooooo/rc-easytier-plugin
-          ref: 01dc668a9db6d6520dbc3afa4d5610a831b8a781
+          ref: 6a91ec2df6d4dc650f54d8b732b6865e68f00459 # rc-plugin-v0.1.7
           path: .easytier-src
           persist-credentials: false
 
@@ -896,12 +896,23 @@ jobs:
           dest = pathlib.Path("apps/rc-harmonyos/entry/libs/arm64-v8a/librc_easytier.so")
           dest.parent.mkdir(parents=True, exist_ok=True)
 
+          MIN_VERSION = (0, 1, 6)
+          def parse_ver(raw):
+              parts = str(raw or "").strip().removeprefix("rc-plugin-v").removeprefix("v").split(".")
+              if len(parts) != 3 or not all(p.isdigit() for p in parts):
+                  return None
+              return tuple(int(p) for p in parts)
+
           manifest = None
           last_err = None
           for url in manifest_urls:
               try:
                   with urllib.request.urlopen(url, timeout=30) as resp:
-                      manifest = json.loads(resp.read().decode("utf-8"))
+                      candidate_manifest = json.loads(resp.read().decode("utf-8"))
+                  ver = parse_ver(candidate_manifest.get("version"))
+                  if ver is None or ver < MIN_VERSION:
+                      raise ValueError(f"manifest version {candidate_manifest.get('version')!r} < 0.1.6")
+                  manifest = candidate_manifest
                   break
               except Exception as exc:
                   last_err = exc
@@ -1246,8 +1257,8 @@ jobs:
           INHERIT_PC: ${{ needs.plan.outputs.build_windows == 'true' && '0' || '1' }}
           INHERIT_ANDROID: ${{ needs.plan.outputs.build_android == 'true' && '0' || '1' }}
           INHERIT_IOS: ${{ needs.plan.outputs.build_ios == 'true' && '0' || '1' }}
-          OUT_MANIFEST: release-dist/latest.json
-          OUT_MACOS_MANIFEST: release-dist/latest-macos.json
+          OUT_MANIFEST: ${{ needs.plan.outputs.prerelease == 'true' && 'release-dist/prerelease.json' || 'release-dist/latest.json' }}
+          OUT_MACOS_MANIFEST: ${{ needs.plan.outputs.prerelease == 'true' && 'release-dist/prerelease-macos.json' || 'release-dist/latest-macos.json' }}
           OUT_IOS_SOURCE: release-dist/altstore-source.json
           GITHUB_REPO: ${{ github.repository }}
           CNB_REPO: peteroooooooo/remote-control
@@ -1313,7 +1324,9 @@ jobs:
       - name: Sync update manifests branch
         if: >-
           hashFiles('release-dist/latest.json') != '' ||
-          hashFiles('release-dist/latest-macos.json') != ''
+          hashFiles('release-dist/latest-macos.json') != '' ||
+          hashFiles('release-dist/prerelease.json') != '' ||
+          hashFiles('release-dist/prerelease-macos.json') != ''
         env:
           TAG: ${{ needs.plan.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
@@ -1328,7 +1341,7 @@ jobs:
           if git -C "$tmp" fetch --depth=1 "$remote" release-manifests 2>/dev/null; then
             git -C "$tmp" checkout -B release-manifests FETCH_HEAD
           fi
-          for f in latest.json latest-macos.json; do
+          for f in latest.json latest-macos.json prerelease.json prerelease-macos.json; do
             if [[ -f "release-dist/$f" ]]; then
               cp "release-dist/$f" "$tmp/$f"
             fi
@@ -1343,8 +1356,8 @@ jobs:
         env:
           TAG: ${{ needs.plan.outputs.tag }}
           ASSETS_DIR: release-dist
-          OUT_MACOS_MANIFEST: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true' || needs.plan.outputs.build_ios == 'true') && 'release-dist/latest-macos.json' || '' }}
-          OUT_MANIFEST: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true' || needs.plan.outputs.build_ios == 'true') && 'release-dist/latest.json' || '' }}
+          OUT_MACOS_MANIFEST: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true' || needs.plan.outputs.build_ios == 'true') && (needs.plan.outputs.prerelease == 'true' && 'release-dist/prerelease-macos.json' || 'release-dist/latest-macos.json') || '' }}
+          OUT_MANIFEST: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true' || needs.plan.outputs.build_ios == 'true') && (needs.plan.outputs.prerelease == 'true' && 'release-dist/prerelease.json' || 'release-dist/latest.json') || '' }}
           OUT_IOS_SOURCE: ${{ (needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_macos == 'true' || needs.plan.outputs.build_ios == 'true') && 'release-dist/altstore-source.json' || '' }}
           CNB_REPO: peteroooooooo/remote-control
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
@@ -1354,12 +1367,12 @@ jobs:
         if: >-
           needs.plan.outputs.build_macos == 'true' ||
           ((needs.plan.outputs.build_windows == 'true' || needs.plan.outputs.build_android == 'true' || needs.plan.outputs.build_ios == 'true') &&
-          hashFiles('release-dist/latest-macos.json') != '')
+          (hashFiles('release-dist/latest-macos.json') != '' || hashFiles('release-dist/prerelease-macos.json') != ''))
         env:
           REQUIRE_EXACT_TAG_VERSION: ${{ needs.plan.outputs.build_macos == 'true' && '1' || '0' }}
           TAG: ${{ needs.plan.outputs.tag }}
           GITHUB_REPO: ${{ github.repository }}
-          OUT_MACOS_MANIFEST: release-dist/latest-macos.json
+          OUT_MACOS_MANIFEST: ${{ needs.plan.outputs.prerelease == 'true' && 'release-dist/prerelease-macos.json' || 'release-dist/latest-macos.json' }}
           CNB_REPO: peteroooooooo/remote-control
           CHECK_CNB: ${{ secrets.CNB_TOKEN != '' && '1' || '0' }}
         run: node .github/scripts/publish-release.mjs --verify-remote-macos

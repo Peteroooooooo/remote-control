@@ -1886,6 +1886,125 @@ pub(super) fn menu_sep(ui: &mut egui::Ui) {
         pal().sep,
     );
 }
+
+fn channel_menu_item(ui: &mut egui::Ui, title: &str, subtitle: &str, tick: bool) -> egui::Response {
+    chrome_menu_motion(ui);
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
+    r.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, tick, title));
+    let hot = ui.rect_contains_pointer(rect);
+    let t = chrome_tween(ui.ctx(), r.id.with("hot"), hot as u8 as f32, 0.12, chrome_ease);
+    let p = ui.painter();
+    let c = pal();
+    if t > 0.0 {
+        p.rect_filled(rect, MENU_ITEM_RADIUS, menu_hover_fill().gamma_multiply(t));
+    }
+    let text_w = (rect.width() - 42.0).max(80.0);
+    let title_g = one_line(ui, title, if tick { bold(13.0) } else { font(13.0) }, c.text, text_w);
+    let sub_col = c.text3.lerp_to_gamma(c.text2, t);
+    let sub_g = one_line(ui, subtitle, font(11.5), sub_col, text_w);
+    let x = rect.left() + 12.0;
+    let total_h = title_g.size().y + 2.0 + sub_g.size().y;
+    let y = rect.center().y - total_h / 2.0;
+    let title_h = title_g.size().y;
+    p.galley(pos2(x, y), title_g, c.text);
+    p.galley(pos2(x, y + title_h + 2.0), sub_g, sub_col);
+    if tick {
+        let check_col = if c.tinted { c.accent_text } else { c.text };
+        glyph(p, pos2(rect.right() - 16.0, rect.center().y), ic::CHECK, 13.0, check_col);
+    }
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Split-capsule update button: left half triggers check on the current channel;
+/// right chevron opens a compact dropdown to pick Prerelease vs Stable Only.
+pub(super) fn update_split_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    channel: crate::update::UpdateChannel,
+) -> (bool, Option<crate::update::UpdateChannel>) {
+    const H: f32 = 32.0;
+    const RAD: f32 = 16.0;
+    const SEP_W: f32 = 1.0;
+    const CHEV_W: f32 = 28.0;
+
+    let c = pal();
+    let light = theme::light();
+    let label_g = ui.painter().layout_no_wrap(label.to_string(), font(13.0), c.text);
+    let main_w = (label_g.size().x + 24.0).ceil();
+    let total_w = main_w + SEP_W + CHEV_W;
+    let (split_rect, base) = ui.allocate_exact_size(vec2(total_w, H), Sense::hover());
+    let main_rect = Rect::from_min_size(split_rect.min, vec2(main_w, H));
+    let chev_rect = Rect::from_min_size(pos2(split_rect.right() - CHEV_W, split_rect.top()), vec2(CHEV_W, H));
+
+    let main_id = base.id.with("main");
+    let chev_id = base.id.with("menu");
+    let popup_id = base.id.with("popup");
+    let r_main = ui.interact(main_rect, main_id, Sense::click());
+    r_main.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+    let r_chev = ui.interact(chev_rect, chev_id, Sense::click());
+    r_chev.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tr("选择更新通道", "Choose update channel")));
+
+    let ctx = ui.ctx().clone();
+    let menu_open = egui::Popup::is_id_open(&ctx, popup_id);
+    let main_ht = w_anim(&ctx, main_id.with("hot"), (r_main.hovered() || r_main.has_focus()) as u8 as f32, 0.2, W_EASE);
+    let chev_ht = w_anim(&ctx, chev_id.with("hot"), (r_chev.hovered() || r_chev.has_focus()) as u8 as f32, 0.2, W_EASE);
+
+    let p = ui.painter();
+    p.rect_filled(split_rect, RAD, c.fill);
+    if main_ht > 0.0 {
+        let left_cr = CornerRadius { nw: 16, sw: 16, ne: 0, se: 0 };
+        p.rect_filled(main_rect, left_cr, c.fill_hover.gamma_multiply(main_ht));
+    }
+    let right_cr = CornerRadius { nw: 0, sw: 0, ne: 16, se: 16 };
+    if menu_open {
+        p.rect_filled(chev_rect, right_cr, w_accent_tint());
+    } else if chev_ht > 0.0 {
+        p.rect_filled(chev_rect, right_cr, c.fill_hover.gamma_multiply(chev_ht));
+    }
+
+    p.rect_stroke(split_rect, RAD, Stroke::new(1.0, c.stroke), StrokeKind::Inside);
+    let rim = if light { rgba(0xffffff, 0.80) } else { c.btn_rim };
+    p.add(w_edge_light(split_rect, RAD, rim, true, 1.0));
+    let sep_x = main_rect.right() + 0.5;
+    p.vline(sep_x, (split_rect.top() + 7.0)..=(split_rect.bottom() - 7.0), Stroke::new(1.0, c.sep));
+
+    p.galley(main_rect.center() - label_g.size() / 2.0, label_g, c.text);
+    let chev_fg = if menu_open { w_accent_text() } else { c.text2.lerp_to_gamma(c.text, chev_ht) };
+    glyph(p, chev_rect.center() + vec2(0.0, 0.5), ic::CHEVRON_DOWN, 11.0, chev_fg);
+
+    let r_main = r_main.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let r_chev = r_chev.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let mut picked = None;
+    egui::Popup::menu(&r_chev)
+        .id(popup_id)
+        .align(RectAlign::BOTTOM_END)
+        .gap(4.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_width(276.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for (ch, title, subtitle) in [
+                (
+                    crate::update::UpdateChannel::Prerelease,
+                    tr("包含预览版（默认）", "Pre-release (Default)"),
+                    tr("提前体验新功能，可能不够稳定", "Try new features early; may be less stable"),
+                ),
+                (
+                    crate::update::UpdateChannel::Stable,
+                    tr("仅检查正式版", "Stable Only"),
+                    tr("经过完整测试，推荐稳定使用", "Tested releases for daily use"),
+                ),
+            ] {
+                if channel_menu_item(ui, title, subtitle, channel == ch).clicked() {
+                    picked = Some(ch);
+                    ui.close();
+                }
+            }
+        });
+
+    (r_main.clicked(), picked)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

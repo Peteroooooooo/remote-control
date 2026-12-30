@@ -57,6 +57,7 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -70,6 +71,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -852,6 +854,97 @@ fun LiquidRowPillButton(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+    }
+}
+
+/**
+ * Split capsule pill button matching [LiquidRowPillButton] (`32.dp` visual height, left action +
+ * hairline vertical divider + right chevron dropdown trigger).
+ */
+@Composable
+fun LiquidRowSplitPillButton(
+    text: String,
+    onClick: () -> Unit,
+    onDropdownClick: () -> Unit,
+    dropdownContentDescription: String? = null,
+    primary: Boolean = false,
+    enabled: Boolean = true,
+    darkOverlay: Boolean = false,
+    style: PillButtonStyle = if (primary) PillButtonStyle.Primary else PillButtonStyle.Secondary,
+    modifier: Modifier = Modifier,
+) {
+    val palette = if (darkOverlay) DarkRcPalette else RcThemeColors.current
+    val contentColor = when (style) {
+        PillButtonStyle.Primary -> palette.onPrimary
+        PillButtonStyle.Secondary -> palette.label
+        PillButtonStyle.Danger -> palette.redText
+    }
+    val dividerColor = if (style == PillButtonStyle.Secondary) palette.separator else contentColor.copy(alpha = 0.25f)
+    val backgroundModifier = when (style) {
+        PillButtonStyle.Primary -> Modifier.background(
+            Brush.verticalGradient(listOf(palette.primaryTop, palette.primaryBottom)),
+        )
+        PillButtonStyle.Secondary -> Modifier.background(palette.bgField)
+        PillButtonStyle.Danger -> Modifier.background(palette.redTint)
+    }
+
+    Box(
+        modifier = modifier.compactTouchTarget(visualHeight = 32.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .height(32.dp)
+                .alpha(if (enabled) 1f else 0.45f)
+                .clip(CircleShape)
+                .then(backgroundModifier),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .liquidPress(enabled = enabled, pressedScale = 0.94f, onClick = onClick)
+                    .padding(start = 14.dp, end = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = text,
+                    color = contentColor,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    style = TextStyle(platformStyle = PlatformTextStyle(includeFontPadding = false)),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .width(0.5.dp)
+                    .height(14.dp)
+                    .background(dividerColor),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .then(
+                        if (dropdownContentDescription != null) {
+                            Modifier.semantics { contentDescription = dropdownContentDescription }
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .liquidPress(enabled = enabled, pressedScale = 0.90f, onClick = onDropdownClick)
+                    .padding(start = 6.dp, end = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = null,
+                    tint = contentColor.copy(alpha = 0.8f),
+                    modifier = Modifier.size(16.dp),
+                )
+            }
         }
     }
 }

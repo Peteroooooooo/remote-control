@@ -52,12 +52,22 @@ val appVersionCode = appVersionName.substringBefore('+').let { v ->
 
 // Where the app looks for the shared release manifest `latest.json` (comma-separated, tried in
 // order; the PC updater reads the same files). RC_UPDATE_URL overrides it for local tests.
-val updateManifestUrls = System.getenv("RC_UPDATE_URL")?.trim()?.takeIf { it.isNotEmpty() }
+val updateManifestUrlOverride = System.getenv("RC_UPDATE_URL")?.trim()?.takeIf { it.isNotEmpty() }
+val updateManifestUrls = updateManifestUrlOverride
     ?: listOf(
         "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/latest/latest.json",
         "https://raw.githubusercontent.com/Peteroooooooo/remote-control/release-manifests/latest.json",
         "https://github.com/Peteroooooooo/remote-control/releases/latest/download/latest.json",
     ).joinToString(",")
+val updatePrereleaseManifestUrls = System.getenv("RC_UPDATE_PRERELEASE_URL")?.trim()?.takeIf { it.isNotEmpty() }
+    ?: if (updateManifestUrlOverride != null) {
+        ""
+    } else {
+        listOf(
+            "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/latest/prerelease.json",
+            "https://raw.githubusercontent.com/Peteroooooooo/remote-control/release-manifests/prerelease.json",
+        ).joinToString(",")
+    }
 
 android {
     namespace = "com.rc.android"
@@ -75,6 +85,7 @@ android {
         versionCode = appVersionCode
         versionName = appVersionName
         buildConfigField("String", "UPDATE_MANIFEST_URLS", "\"$updateManifestUrls\"")
+        buildConfigField("String", "UPDATE_PRERELEASE_MANIFEST_URLS", "\"$updatePrereleaseManifestUrls\"")
 
         ndk {
             abiFilters += listOf("arm64-v8a")

@@ -181,13 +181,17 @@ async function buildMac() {
   } else {
     const override = process.env.PREV_MACOS_MANIFEST_URL?.trim();
     mac = await previousMac(override ? [override] : [
+      ...(isPrerelease ? [
+        'https://raw.githubusercontent.com/' + githubRepo + '/release-manifests/prerelease-macos.json',
+        ...(cnbRepo ? ['https://cnb.cool/' + cnbRepo + '/-/releases/download/latest/prerelease-macos.json'] : []),
+      ] : []),
       'https://raw.githubusercontent.com/' + githubRepo + '/release-manifests/latest-macos.json',
       ...(cnbRepo ? ['https://cnb.cool/' + cnbRepo + '/-/releases/download/latest/latest-macos.json'] : []),
       'https://github.com/' + githubRepo + '/releases/latest/download/latest-macos.json',
     ]);
     if (mac === undefined) {
       fs.rmSync(macOut, { force: true });
-      console.warn('Previous latest-macos.json not found (404); skipping macOS manifest.');
+      console.warn('Previous ' + path.basename(macOut) + ' not found (404); skipping macOS manifest.');
       return;
     }
     verifyMac(mac, verificationKey());
@@ -294,7 +298,7 @@ function verifyFiles() {
   const pc = manifestOut && fs.existsSync(manifestOut);
   const mac = macOut && fs.existsSync(macOut);
   const ios = iosSourceOut && fs.existsSync(iosSourceOut);
-  if (required.length && !mac) throw new Error('Missing required latest-macos.json');
+  if (required.length && !mac) throw new Error('Missing required ' + path.basename(macOut || 'latest-macos.json'));
   if (!pc && !mac && !ios) throw new Error('No update manifests to verify');
   if (pc || mac) {
     const pub = verificationKey();
@@ -308,6 +312,14 @@ function verifyFiles() {
 async function fetchPreviousManifest() {
   const candidates = [];
   if (prevManifestUrl) candidates.push(prevManifestUrl);
+  if (isPrerelease) {
+    if (githubRepo) {
+      candidates.push(`https://raw.githubusercontent.com/${githubRepo}/release-manifests/prerelease.json`);
+    }
+    if (cnbRepo) {
+      candidates.push(`https://cnb.cool/${cnbRepo}/-/releases/download/latest/prerelease.json`);
+    }
+  }
   if (githubRepo) {
     candidates.push(`https://raw.githubusercontent.com/${githubRepo}/release-manifests/latest.json`);
   }
@@ -504,12 +516,22 @@ async function syncCnb() {
   requireEnv('TAG', tag);
 
   const branch = await defaultBranch();
-  const manifests = [['latest.json', manifestOut], ['latest-macos.json', macOut], ['altstore-source.json', iosSourceOut]]
-    .filter(([, file]) => file && fs.existsSync(file));
+  const manifestFiles = new Set([
+    'latest.json',
+    'latest-macos.json',
+    'prerelease.json',
+    'prerelease-macos.json',
+    'altstore-source.json',
+  ]);
+  const manifests = [
+    [manifestOut ? path.basename(manifestOut) : '', manifestOut, true],
+    [macOut ? path.basename(macOut) : '', macOut, true],
+    ['altstore-source.json', iosSourceOut, !isPrerelease],
+  ].filter(([name, file]) => name && file && fs.existsSync(file));
   const assets = new Map();
   if (assetsDir && fs.existsSync(assetsDir)) {
     for (const entry of fs.readdirSync(assetsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!entry.isFile() || ['latest.json', 'latest-macos.json', 'altstore-source.json'].includes(entry.name)) continue;
+      if (!entry.isFile() || manifestFiles.has(entry.name)) continue;
       assets.set(entry.name, path.join(assetsDir, entry.name));
     }
   }
@@ -522,10 +544,13 @@ async function syncCnb() {
   for (const [assetName, filePath] of assets) {
     await uploadAsset(rel.id, filePath, assetName);
   }
-  if (manifests.length) {
+  for (const [name, file] of manifests) {
+    await uploadAsset(rel.id, file, name);
+  }
+  const latestManifests = manifests.filter(([, , toLatest]) => toLatest);
+  if (latestManifests.length) {
     const latestRel = await ensureRelease('latest', 'latest', branch, false);
-    for (const [name, file] of manifests) {
-      await uploadAsset(rel.id, file, name);
+    for (const [name, file] of latestManifests) {
       await uploadAsset(latestRel.id, file, name);
     }
   }
@@ -544,14 +569,18 @@ async function verifyRemote() {
   const exactTag = process.env.REQUIRE_EXACT_TAG_VERSION !== '0';
   if ((exactTag && expected.version !== version) || !ARCHES.every(a => expected.platforms?.[a]))
     throw new Error('Local macOS manifest does not match release plan');
-  const base = 'https://github.com/' + requireEnv('GITHUB_REPO', githubRepo) + '/releases/';
-  const tagPath = 'download/' + encodeURIComponent(tag) + '/latest-macos.json';
-  const urls = isPrerelease ? [base + tagPath] : [base + 'latest/download/latest-macos.json'];
+  const repo = requireEnv('GITHUB_REPO', githubRepo);
+  const macName = path.basename(macOut || 'latest-macos.json');
+  const base = 'https://github.com/' + repo + '/releases/';
+  const tagPath = 'download/' + encodeURIComponent(tag) + '/' + macName;
+  const urls = isPrerelease
+    ? [base + tagPath, 'https://raw.githubusercontent.com/' + repo + '/release-manifests/' + macName]
+    : [base + 'latest/download/' + macName];
   if (!isPrerelease && exactTag) urls.unshift(base + tagPath);
   if (process.env.CHECK_CNB === '1') {
     const cnbBase = 'https://cnb.cool/' + requireEnv('CNB_REPO', cnbRepo) + '/-/releases/download/';
-    urls.push(cnbBase + 'latest/latest-macos.json');
-    if (isPrerelease) urls.push(cnbBase + encodeURIComponent(tag) + '/latest-macos.json');
+    urls.push(cnbBase + 'latest/' + macName);
+    if (isPrerelease) urls.push(cnbBase + encodeURIComponent(tag) + '/' + macName);
   }
   await Promise.all(urls.map(async url => {
     for (let attempt = 1; ; attempt++) {

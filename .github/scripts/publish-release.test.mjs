@@ -266,26 +266,106 @@ test('inherited historical manifest checks only the latest pointers, optionally 
   }
 });
 
-test('prerelease CNB sync updates latest pointer while keeping release non-latest, and verify checks both CNB URLs', t => {
-  const { run, dir, zipEnv, write, mac } = fixture(t);
+test('prerelease writes prerelease*.json without touching latest*.json, skips altstore on CNB latest, and verifies prerelease endpoints', t => {
+  const { run, dir, file, zipEnv, write, pc, mac } = fixture(t);
   const preTag = 'macos-v2.3.5-rc.1';
-  ok(run(['--manifest'], {TAG:preTag, ...zipEnv, EXE_PATH:write('remote-control.exe','test'), UPDATE_SIGNING_KEY:seed}));
-  const r = run(['--sync-cnb'], {TAG:preTag, ASSETS_DIR:dir, CNB_TOKEN:'test-placeholder'}, mockCnb);
+  const prePc = 'prerelease.json', preMac = 'prerelease-macos.json', iosSrc = 'altstore-source.json';
+  const ipaFile = write('remote-control-ios-unsigned.ipa', Buffer.from('fake-ipa'));
+  const preEnv = {
+    TAG: preTag,
+    OUT_MANIFEST: file(prePc),
+    OUT_MACOS_MANIFEST: file(preMac),
+    OUT_IOS_SOURCE: file(iosSrc),
+  };
+  ok(run(['--manifest'], {
+    ...preEnv,
+    ...zipEnv,
+    EXE_PATH: write('remote-control.exe', 'test'),
+    IPA_PATH: ipaFile,
+    RELEASE_DATE: '2026-12-30T00:00:00Z',
+    UPDATE_SIGNING_KEY: seed,
+  }));
+  assert.ok(fs.existsSync(file(prePc)) && fs.existsSync(file(preMac)) && fs.existsSync(file(iosSrc)));
+  assert.ok(!fs.existsSync(file(pc)) && !fs.existsSync(file(mac)));
+  ok(run(['--verify-manifests'], { ...preEnv, UPDATE_PUBLIC_KEY: pub, REQUIRE_MACOS_ARCHES: arches.join(',') }));
+
+  const r = run(['--sync-cnb'], { ...preEnv, ASSETS_DIR: dir, CNB_TOKEN: 'test-placeholder' }, mockCnb);
   ok(r);
   const lines = r.log.split(/\r?\n/);
   assert.deepEqual(lines.filter(s => s.startsWith('release ')), ['release ' + preTag + ' false', 'release latest false']);
   const assets = lines.filter(s => s.startsWith('asset ')).sort();
-  assert.ok(assets.includes('asset latest latest.json') && assets.includes('asset latest latest-macos.json'));
-  const m = JSON.parse(fs.readFileSync(dir + '/' + mac, 'utf8'));
-  write(mac, JSON.stringify(m));
-  const ghTag = 'https://github.com/example/test/releases/download/' + preTag + '/latest-macos.json';
-  const cnbLatest = 'https://cnb.cool/example/test/-/releases/download/latest/latest-macos.json';
-  const cnbTag = 'https://cnb.cool/example/test/-/releases/download/' + preTag + '/latest-macos.json';
-  const vr = run(['--verify-remote-macos'], {TAG:preTag, CHECK_CNB:'1'}, {
-    [ghTag]:[200,m], [cnbLatest]:[200,m], [cnbTag]:[200,m],
+  assert.ok(assets.includes('asset ' + preTag + ' prerelease.json'));
+  assert.ok(assets.includes('asset ' + preTag + ' prerelease-macos.json'));
+  assert.ok(assets.includes('asset ' + preTag + ' altstore-source.json'));
+  assert.ok(assets.includes('asset latest prerelease.json'));
+  assert.ok(assets.includes('asset latest prerelease-macos.json'));
+  assert.ok(!assets.includes('asset latest altstore-source.json'));
+  assert.ok(!assets.some(s => s.includes('latest.json') || s.includes('latest-macos.json')));
+
+  const m = JSON.parse(fs.readFileSync(file(preMac), 'utf8'));
+  write(preMac, JSON.stringify(m));
+  const ghTag = 'https://github.com/example/test/releases/download/' + preTag + '/prerelease-macos.json';
+  const ghManifests = 'https://raw.githubusercontent.com/example/test/release-manifests/prerelease-macos.json';
+  const cnbLatest = 'https://cnb.cool/example/test/-/releases/download/latest/prerelease-macos.json';
+  const cnbTag = 'https://cnb.cool/example/test/-/releases/download/' + preTag + '/prerelease-macos.json';
+  const vr = run(['--verify-remote-macos'], { ...preEnv, CHECK_CNB: '1' }, {
+    [ghTag]: [200, m], [ghManifests]: [200, m], [cnbLatest]: [200, m], [cnbTag]: [200, m],
   });
   ok(vr);
-  assert.deepEqual(vr.log.trim().split(/\r?\n/).sort(), [ghTag, cnbLatest, cnbTag].map(u => 'Verified ' + u).sort());
+  assert.deepEqual(
+    vr.log.trim().split(/\r?\n/).sort(),
+    [ghTag, ghManifests, cnbLatest, cnbTag].map(u => 'Verified ' + u).sort(),
+  );
+});
+
+test('prerelease inheritance prefers prerelease*.json and falls back to latest*.json on 404', t => {
+  const { run, read, file, write, pc, mac } = fixture(t);
+  const prePc = 'prerelease.json', preMac = 'prerelease-macos.json';
+  ok(run(['--manifest'], {
+    TAG: 'v1.2.3',
+    EXE_PATH: write('remote-control.exe', 'stable exe'),
+    APK_PATH: write('remote-control.apk', 'stable apk'),
+    UPDATE_SIGNING_KEY: seed,
+  }));
+  const stablePc = read(pc);
+  fs.rmSync(file(pc));
+  const stableMac = makeMacManifest('1.2.3', 'stable', artifacts, privateKey);
+  const preMacPrev = makeMacManifest('1.2.4-rc.1', 'pre', artifacts, privateKey);
+  const prePcPrev = { ...stablePc, version: '1.2.4-rc.1' };
+
+  const ghPrePc = 'https://raw.githubusercontent.com/example/test/release-manifests/prerelease.json';
+  const cnbPrePc = 'https://cnb.cool/example/test/-/releases/download/latest/prerelease.json';
+  const ghLatestPc = 'https://raw.githubusercontent.com/example/test/release-manifests/latest.json';
+  const ghPreMac = 'https://raw.githubusercontent.com/example/test/release-manifests/prerelease-macos.json';
+  const cnbPreMac = 'https://cnb.cool/example/test/-/releases/download/latest/prerelease-macos.json';
+  const ghLatestMac = 'https://raw.githubusercontent.com/example/test/release-manifests/latest-macos.json';
+
+  const baseEnv = {
+    TAG: 'android-v1.2.4-rc.2',
+    APK_PATH: write('remote-control.apk', 'pre apk'),
+    INHERIT_PC: '1',
+    INHERIT_MACOS: '1',
+    OUT_MANIFEST: file(prePc),
+    OUT_MACOS_MANIFEST: file(preMac),
+    UPDATE_PUBLIC_KEY: pub,
+  };
+
+  // Prefers prerelease*.json when present.
+  ok(run(['--manifest'], baseEnv, { [ghPrePc]: [200, prePcPrev], [ghPreMac]: [200, preMacPrev] }));
+  assert.equal(read(prePc).version, '1.2.4-rc.1');
+  assert.equal(read(prePc).android.version, '1.2.4-rc.2');
+  assert.deepEqual(read(preMac), preMacPrev);
+  assert.ok(!fs.existsSync(file(pc)) && !fs.existsSync(file(mac)));
+
+  // Falls back to latest*.json when prerelease*.json sources return 404.
+  ok(run(['--manifest'], baseEnv, {
+    [ghPrePc]: [404, {}], [cnbPrePc]: [404, {}], [ghLatestPc]: [200, stablePc],
+    [ghPreMac]: [404, {}], [cnbPreMac]: [404, {}], [ghLatestMac]: [200, stableMac],
+  }));
+  assert.equal(read(prePc).version, '1.2.3');
+  assert.equal(read(prePc).android.version, '1.2.4-rc.2');
+  assert.deepEqual(read(preMac), stableMac);
+  assert.ok(!fs.existsSync(file(pc)) && !fs.existsSync(file(mac)));
 });
 
 test('AltStore/SideStore source generation, validation, inheritance, and CNB sync', t => {

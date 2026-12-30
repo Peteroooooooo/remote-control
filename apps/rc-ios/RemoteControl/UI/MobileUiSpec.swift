@@ -444,6 +444,15 @@ enum MobileUiStrings {
         case "settings.updNowBtn": return settingsUpdNowBtn(isChinese: isChinese)
         case "settings.updUpdatingBtn": return settingsUpdUpdatingBtn(isChinese: isChinese)
         case "settings.updInstallBtn": return settingsUpdInstallBtn(isChinese: isChinese)
+        case "settings.updUpToDateStable": return settingsUpdUpToDateStable(isChinese: isChinese)
+        case "settings.updUpToDatePrerelease": return settingsUpdUpToDatePrerelease(isChinese: isChinese)
+        case "settings.updUpToDateOnPrerelease": return settingsUpdUpToDateOnPrerelease(isChinese: isChinese)
+        case "settings.updFoundStablePrefix": return settingsUpdFoundStablePrefix(isChinese: isChinese)
+        case "settings.updFoundPrereleasePrefix": return settingsUpdFoundPrereleasePrefix(isChinese: isChinese)
+        case "settings.updChannelPrerelease": return settingsUpdChannelPrerelease(isChinese: isChinese)
+        case "settings.updChannelPrereleaseDesc": return settingsUpdChannelPrereleaseDesc(isChinese: isChinese)
+        case "settings.updChannelStable": return settingsUpdChannelStable(isChinese: isChinese)
+        case "settings.updChannelStableDesc": return settingsUpdChannelStableDesc(isChinese: isChinese)
         case "devices.addComputerDesc": return devicesAddComputerDesc(isChinese: isChinese)
         case "devices.pullToRefresh": return devicesPullToRefresh(isChinese: isChinese)
         case "devices.releaseToRefresh": return devicesReleaseToRefresh(isChinese: isChinese)
@@ -958,6 +967,15 @@ enum MobileUiStrings {
     static func settingsUpdNowBtn(isChinese: Bool) -> String { isChinese ? "立即更新" : "Update Now" }
     static func settingsUpdUpdatingBtn(isChinese: Bool) -> String { isChinese ? "更新中…" : "Updating…" }
     static func settingsUpdInstallBtn(isChinese: Bool) -> String { isChinese ? "安装" : "Install" }
+    static func settingsUpdUpToDateStable(isChinese: Bool) -> String { isChinese ? "已是最新正式版" : "Up to date (stable)" }
+    static func settingsUpdUpToDatePrerelease(isChinese: Bool) -> String { isChinese ? "已是最新预览版" : "Up to date (pre-release)" }
+    static func settingsUpdUpToDateOnPrerelease(isChinese: Bool) -> String { isChinese ? "当前为预览版，暂无更新的正式版" : "On pre-release; no newer stable" }
+    static func settingsUpdFoundStablePrefix(isChinese: Bool) -> String { isChinese ? "发现新正式版 v" : "Stable available v" }
+    static func settingsUpdFoundPrereleasePrefix(isChinese: Bool) -> String { isChinese ? "发现新预览版 v" : "Pre-release available v" }
+    static func settingsUpdChannelPrerelease(isChinese: Bool) -> String { isChinese ? "包含预览版（默认）" : "Pre-release (Default)" }
+    static func settingsUpdChannelPrereleaseDesc(isChinese: Bool) -> String { isChinese ? "提前体验新功能，可能不够稳定" : "Try new features early; may be less stable" }
+    static func settingsUpdChannelStable(isChinese: Bool) -> String { isChinese ? "仅检查正式版" : "Stable Only" }
+    static func settingsUpdChannelStableDesc(isChinese: Bool) -> String { isChinese ? "经过完整测试，推荐稳定使用" : "Tested releases for daily use" }
     static func devicesAddComputerDesc(isChinese: Bool) -> String { isChinese ? "添加电脑（长按直接扫码）" : "Add computer (long-press to scan QR)" }
     static func devicesPullToRefresh(isChinese: Bool) -> String { isChinese ? "下拉刷新" : "Pull to refresh" }
     static func devicesReleaseToRefresh(isChinese: Bool) -> String { isChinese ? "松手刷新" : "Release to refresh" }

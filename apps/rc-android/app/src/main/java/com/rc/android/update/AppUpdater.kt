@@ -22,7 +22,15 @@ import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-/** One published APK, read from `latest-android.json`. */
+enum class UpdateChannel {
+    PRERELEASE,
+    STABLE,
+}
+
+fun isPrereleaseVersion(version: String): Boolean =
+    version.trim().removePrefix("v").substringBefore('+').contains('-')
+
+/** One published APK, read from `latest.json` or `prerelease.json`. */
 data class UpdateManifest(
     val version: String,
     val code: Long,
@@ -30,12 +38,14 @@ data class UpdateManifest(
     val size: Long,
     val notes: String,
     val urls: List<String>,
-)
+) {
+    val isPrerelease: Boolean get() = isPrereleaseVersion(version)
+}
 
 sealed interface UpdatePhase {
     data object Idle : UpdatePhase
     data object Checking : UpdatePhase
-    data object UpToDate : UpdatePhase
+    data class UpToDate(val channel: UpdateChannel) : UpdatePhase
     data class Available(val m: UpdateManifest) : UpdatePhase
     data class Downloading(val m: UpdateManifest, val done: Long, val total: Long, val cancelling: Boolean = false) : UpdatePhase
     data class Ready(val m: UpdateManifest, val file: File) : UpdatePhase
@@ -57,23 +67,30 @@ class AppUpdater(context: Context) {
     private val _phase = MutableStateFlow<UpdatePhase>(UpdatePhase.Idle)
     val phase: StateFlow<UpdatePhase> = _phase.asStateFlow()
 
+    private val _channel = MutableStateFlow(UpdateChannel.PRERELEASE)
+    val channel: StateFlow<UpdateChannel> = _channel.asStateFlow()
+
     private val installed = installedPackageInfo(ctx)
     val currentVersion: String = installed?.versionName ?: BuildConfig.VERSION_NAME
     val currentCode: Long = installed?.longVersionCode ?: BuildConfig.VERSION_CODE.toLong()
 
     /** Only ever runs when the user taps 检查更新; the app never checks on its own. */
-    fun check() {
+    fun check(channel: UpdateChannel = _channel.value) {
         val busy = _phase.value
         if (busy is UpdatePhase.Checking || busy is UpdatePhase.Downloading) return
+        _channel.value = channel
         _phase.value = UpdatePhase.Checking
         io.execute {
             cleanupOld()
             _phase.value = try {
-                val m = fetchManifest()
-                when {
-                    m == null -> UpdatePhase.Failed("无法获取版本信息，请检查网络", null)
-                    m.code > currentCode -> UpdatePhase.Available(m)
-                    else -> UpdatePhase.UpToDate
+                when (val result = fetchManifest(channel)) {
+                    MirrorQueryResult.NoResponse -> UpdatePhase.Failed("无法获取版本信息，请检查网络", null)
+                    MirrorQueryResult.NoEligible -> UpdatePhase.UpToDate(channel)
+                    is MirrorQueryResult.Found -> if (result.manifest.code > currentCode) {
+                        UpdatePhase.Available(result.manifest)
+                    } else {
+                        UpdatePhase.UpToDate(channel)
+                    }
                 }
             } catch (e: IllegalStateException) {
                 UpdatePhase.Failed(e.message ?: "无法获取版本信息", null)
@@ -128,7 +145,7 @@ class AppUpdater(context: Context) {
             _phase.value = UpdatePhase.Available(m)
             update()
         } else {
-            check()
+            check(_channel.value)
         }
     }
 
@@ -170,8 +187,12 @@ class AppUpdater(context: Context) {
         if (awaitingPermission && ctx.packageManager.canRequestPackageInstalls()) install()
     }
 
-    private fun fetchManifest(): UpdateManifest? {
-        val mirrors = BuildConfig.UPDATE_MANIFEST_URLS.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    private fun fetchManifest(channel: UpdateChannel): MirrorQueryResult {
+        val rawUrls = when (channel) {
+            UpdateChannel.STABLE -> BuildConfig.UPDATE_MANIFEST_URLS
+            UpdateChannel.PRERELEASE -> "${BuildConfig.UPDATE_MANIFEST_URLS},${BuildConfig.UPDATE_PRERELEASE_MANIFEST_URLS}"
+        }
+        val mirrors = rawUrls.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         val connections = mirrors.mapNotNull { url ->
             try {
                 open(url, 8_000)
@@ -181,7 +202,7 @@ class AppUpdater(context: Context) {
             }
         }
         return try {
-            queryUpdateMirrors(currentCode, connections.map { conn -> Callable { readManifest(conn) } })
+            queryUpdateMirrors(currentCode, connections.map { conn -> Callable { readManifest(conn) } }, channel)
         } finally {
             connections.forEach { it.disconnect() }
         }
@@ -351,17 +372,30 @@ class AppUpdater(context: Context) {
     }
 }
 
+internal sealed interface MirrorQueryResult {
+    data object NoResponse : MirrorQueryResult
+    data object NoEligible : MirrorQueryResult
+    data class Found(val manifest: UpdateManifest) : MirrorQueryResult
+}
+
 /** Wait for all mirrors up to one deadline; a usable update only waits briefly for a newer peer. */
-internal fun queryUpdateMirrors(installedCode: Long, mirrors: List<Callable<UpdateManifest?>>): UpdateManifest? {
+internal fun queryUpdateMirrors(
+    installedCode: Long,
+    mirrors: List<Callable<UpdateManifest?>>,
+    channel: UpdateChannel = UpdateChannel.PRERELEASE,
+): MirrorQueryResult {
     val pool = Executors.newFixedThreadPool(mirrors.size.coerceAtLeast(1))
     val completed = ExecutorCompletionService<UpdateManifest?>(pool)
     var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
     val replies = mutableListOf<UpdateManifest>()
+    var sawAnyManifest = false
     try {
         mirrors.forEach { completed.submit(it) }
         for (i in mirrors.indices) {
             val result = completed.poll(deadline - System.nanoTime(), TimeUnit.NANOSECONDS) ?: break
             val m = result.get() ?: continue
+            sawAnyManifest = true
+            if (channel == UpdateChannel.STABLE && m.isPrerelease) continue
             replies += m
             if (m.code > installedCode) {
                 deadline = minOf(deadline, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500))
@@ -370,7 +404,8 @@ internal fun queryUpdateMirrors(installedCode: Long, mirrors: List<Callable<Upda
     } finally {
         pool.shutdownNow()
     }
-    val latest = replies.maxByOrNull { it.code } ?: return null
+    val latest = replies.maxByOrNull { it.code }
+        ?: return if (sawAnyManifest) MirrorQueryResult.NoEligible else MirrorQueryResult.NoResponse
     check(replies.none { it.code == latest.code && it.sha256 != latest.sha256 }) { "更新源的同一版本校验值不一致，请稍后重试" }
-    return latest
+    return MirrorQueryResult.Found(latest)
 }

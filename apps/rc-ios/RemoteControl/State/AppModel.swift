@@ -155,6 +155,7 @@ final class AppModel: ObservableObject {
     @Published var feedbackPrefs = FeedbackPrefs()
     @Published var networkCheck: NetworkCheckPhase = .idle
     @Published var updatePhase: AppUpdatePhase = .idle
+    @Published var updateChannel: UpdateChannel = .prerelease
     /// One-shot post-update changelog card shown on the devices screen after an upgrade.
     @Published var postUpdateReleaseNotes: ReleaseNotesPayload?
     private var checkedLaunchReleaseNotes = false
@@ -1082,12 +1083,14 @@ final class AppModel: ObservableObject {
     }
 
     @MainActor
-    func checkForUpdates() {
+    func checkForUpdates(channel: UpdateChannel? = nil) {
+        if let channel { updateChannel = channel }
         guard updatePhase != .checking else { return }
+        let activeChannel = updateChannel
         updatePhase = .checking
         let version = Self.appVersion
         Task { [weak self] in
-            let phase = await UpdateChecker.check(currentVersion: version)
+            let phase = await UpdateChecker.check(currentVersion: version, channel: activeChannel)
             guard let self else { return }
             if case .available(let release) = phase {
                 ReleaseNotesStore.cacheNotes(defaults: self.defaults, version: release.version, notes: release.notes)

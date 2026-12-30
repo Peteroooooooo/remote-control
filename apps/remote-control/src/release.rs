@@ -10,9 +10,21 @@ pub const MANIFEST: &str = "latest-macos.json";
 #[cfg(target_os = "linux")]
 pub const MANIFEST: &str = "latest-linux.json";
 
+#[cfg(windows)]
+pub const PRERELEASE_MANIFEST: &str = "prerelease.json";
+#[cfg(target_os = "macos")]
+pub const PRERELEASE_MANIFEST: &str = "prerelease-macos.json";
+#[cfg(target_os = "linux")]
+pub const PRERELEASE_MANIFEST: &str = "prerelease-linux.json";
+
 #[cfg(any(test, feature = "desktop"))]
 pub fn manifest_urls() -> Vec<String> {
     manifest_urls_for(MANIFEST)
+}
+
+#[cfg(any(test, feature = "desktop"))]
+pub fn prerelease_manifest_urls() -> Vec<String> {
+    manifest_urls_for(PRERELEASE_MANIFEST)
 }
 
 #[cfg(any(test, feature = "desktop"))]
@@ -23,7 +35,9 @@ pub fn manifest_urls_for(manifest: &str) -> Vec<String> {
         urls.push(format!("https://cnb.cool/{CNB_REPO}/-/releases/download/latest/{manifest}"));
     }
     urls.push(format!("https://raw.githubusercontent.com/Peteroooooooo/remote-control/release-manifests/{manifest}"));
-    urls.push(format!("{GITHUB_URL}/releases/latest/download/{manifest}"));
+    if !manifest.starts_with("prerelease") {
+        urls.push(format!("{GITHUB_URL}/releases/latest/download/{manifest}"));
+    }
     urls
 }
 

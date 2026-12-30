@@ -337,6 +337,7 @@ class MainActivity : ComponentActivity() {
             val liveStats = vm.liveStats.collectAsState()
             val updater = remember { vm.updater(this@MainActivity) }
             val updatePhase by updater.phase.collectAsState()
+            val updateChannel by updater.channel.collectAsState()
             var settingsOpen by remember { mutableStateOf(false) }
             var qrScannerOpen by remember { mutableStateOf(false) }
             var relayScanReceiver by remember { mutableStateOf<((String) -> Unit)?>(null) }
@@ -792,7 +793,8 @@ class MainActivity : ComponentActivity() {
                                         onCopyNetworkReport = { vm.copyNetworkReport(this@MainActivity) },
                                         version = updater.currentVersion,
                                         update = updatePhase,
-                                        onCheckUpdate = { updater.check() },
+                                        updateChannel = updateChannel,
+                                        onCheckUpdate = { updater.check(it) },
                                         onUpdateNow = { updater.update() },
                                         onCancelUpdate = { updater.cancel() },
                                         onRetryUpdate = { updater.retry() },

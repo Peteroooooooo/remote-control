@@ -1216,6 +1216,148 @@ export struct LiquidRowPillButton {
   }
 }
 
+@ComponentV2
+export struct LiquidRowSplitPillButton {
+  @Param text: string = '';
+  @Param primary: boolean = false;
+  @Param isEnabled: boolean = true;
+  @Param darkOverlay: boolean = false;
+  @Param pillStyle: PillButtonStyle | undefined = undefined;
+  @Event onAction: () => void = () => {};
+  @Event onMenuAction: () => void = () => {};
+  @Event onHaptic: () => void = () => {};
+
+  @Local private pressed: boolean = false;
+  private env: WindowEnvStore = windowEnv;
+
+  @Computed
+  get palette(): RcPalette {
+    return this.darkOverlay ? DarkRcPalette : getRcPalette(this.env.isDark);
+  }
+
+  @Computed
+  get resolvedStyle(): PillButtonStyle {
+    if (this.pillStyle !== undefined) {
+      return this.pillStyle;
+    }
+    return this.primary ? PillButtonStyle.Primary : PillButtonStyle.Secondary;
+  }
+
+  @Computed
+  get contentColor(): string {
+    switch (this.resolvedStyle) {
+      case PillButtonStyle.Primary:
+        return this.palette.onPrimary;
+      case PillButtonStyle.Danger:
+        return this.palette.redText;
+      default:
+        return this.palette.label;
+    }
+  }
+
+  @Computed
+  get dividerColor(): string {
+    return this.resolvedStyle === PillButtonStyle.Primary
+      ? '#4DFFFFFF'
+      : this.palette.separator;
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Center }) {
+      Row() {
+        Stack({ alignContent: Alignment.Center }) {
+          Text(this.text)
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.contentColor)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .height(32)
+        .padding({ left: 13, right: 10 })
+        .onTouch((event: TouchEvent) => {
+          if (!this.isEnabled) {
+            return;
+          }
+          if (event.type === TouchType.Down) {
+            this.pressed = true;
+          } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+            this.pressed = false;
+          }
+        })
+        .onClick(() => {
+          if (!this.isEnabled) {
+            return;
+          }
+          this.onHaptic();
+          this.onAction();
+        })
+
+        Column()
+          .width(0.75)
+          .height(16)
+          .backgroundColor(this.dividerColor)
+
+        Stack({ alignContent: Alignment.Center }) {
+          SymbolGlyph(RcSymbols.CHEVRON_RIGHT)
+            .fontSize(12)
+            .fontColor([this.contentColor])
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+            .rotate({ angle: 90 })
+        }
+        .height(32)
+        .padding({ left: 7, right: 9 })
+        .onTouch((event: TouchEvent) => {
+          if (!this.isEnabled) {
+            return;
+          }
+          if (event.type === TouchType.Down) {
+            this.pressed = true;
+          } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+            this.pressed = false;
+          }
+        })
+        .onClick(() => {
+          if (!this.isEnabled) {
+            return;
+          }
+          this.onHaptic();
+          this.onMenuAction();
+        })
+      }
+      .height(32)
+      .alignItems(VerticalAlign.Center)
+      .borderRadius(RcRadii.pill)
+      .clip(true)
+      .opacity(this.isEnabled ? 1.0 : 0.45)
+      .linearGradient(
+        this.resolvedStyle === PillButtonStyle.Primary
+          ? {
+            angle: 180,
+            colors: [
+              [this.palette.primaryTop, 0.0],
+              [this.palette.primaryBottom, 1.0],
+            ],
+          }
+          : {
+            angle: 180,
+            colors: [
+              [this.resolvedStyle === PillButtonStyle.Danger ? this.palette.redTint : this.palette.bgField, 0.0],
+              [this.resolvedStyle === PillButtonStyle.Danger ? this.palette.redTint : this.palette.bgField, 1.0],
+            ],
+          },
+      )
+    }
+    .height(44)
+    .margin({ top: -6, bottom: -6 })
+    .scale({
+      x: this.pressed && this.isEnabled ? SCALE_PRESS_PILL : 1.0,
+      y: this.pressed && this.isEnabled ? SCALE_PRESS_PILL : 1.0,
+    })
+    .animation(MotionParams.liquidPress(this.pressed))
+  }
+}
+
 // ---------------------------------------------------------------------------
 // LiquidIconTile & DeviceFormIcon — 1:1 parity with Android `DesignSystem.kt:774-1013`
 // ---------------------------------------------------------------------------

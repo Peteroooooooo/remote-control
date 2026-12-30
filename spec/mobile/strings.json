@@ -402,6 +402,42 @@
     "zh": "安装",
     "en": "Install"
   },
+  "settings.updUpToDateStable": {
+    "zh": "已是最新正式版",
+    "en": "Up to date (stable)"
+  },
+  "settings.updUpToDatePrerelease": {
+    "zh": "已是最新预览版",
+    "en": "Up to date (pre-release)"
+  },
+  "settings.updUpToDateOnPrerelease": {
+    "zh": "当前为预览版，暂无更新的正式版",
+    "en": "On pre-release; no newer stable"
+  },
+  "settings.updFoundStablePrefix": {
+    "zh": "发现新正式版 v",
+    "en": "Stable available v"
+  },
+  "settings.updFoundPrereleasePrefix": {
+    "zh": "发现新预览版 v",
+    "en": "Pre-release available v"
+  },
+  "settings.updChannelPrerelease": {
+    "zh": "包含预览版（默认）",
+    "en": "Pre-release (Default)"
+  },
+  "settings.updChannelPrereleaseDesc": {
+    "zh": "提前体验新功能，可能不够稳定",
+    "en": "Try new features early; may be less stable"
+  },
+  "settings.updChannelStable": {
+    "zh": "仅检查正式版",
+    "en": "Stable Only"
+  },
+  "settings.updChannelStableDesc": {
+    "zh": "经过完整测试，推荐稳定使用",
+    "en": "Tested releases for daily use"
+  },
   "devices.addComputerDesc": {
     "zh": "添加电脑（长按直接扫码）",
     "en": "Add computer (long-press to scan QR)"

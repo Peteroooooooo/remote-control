@@ -136,7 +136,7 @@ enum UpdatePhase {
     #[default]
     Idle,
     Checking,
-    UpToDate,
+    UpToDate(crate::update::UpdateChannel),
     Available(crate::update::Manifest),
     ManualAvailable { version: String, notes: String, release_url: String },
     DownloadedPackage { version: String, path: std::path::PathBuf },
@@ -181,7 +181,7 @@ impl SelfUpdate {
         }
     }
 
-    fn start_check(&self, ctx: &egui::Context) {
+    fn start_check(&self, ctx: &egui::Context, channel: crate::update::UpdateChannel) {
         if super::backend::PREVIEW {
             self.fail(tr("预览版不检查更新", "The preview does not check for updates").into());
             ctx.request_repaint();
@@ -199,8 +199,8 @@ impl SelfUpdate {
         let worker_ctx = ctx.clone();
         let result = std::thread::Builder::new().name("update-check".into()).spawn(move || {
             let next = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(rt) => match rt.block_on(crate::update::check()) {
-                    Ok(crate::update::CheckResult::UpToDate { .. }) => UpdatePhase::UpToDate,
+                Ok(rt) => match rt.block_on(crate::update::check_with_channel(channel)) {
+                    Ok(crate::update::CheckResult::UpToDate { .. }) => UpdatePhase::UpToDate(channel),
                     Ok(crate::update::CheckResult::Available(m)) => UpdatePhase::Available(m),
                     Ok(crate::update::CheckResult::ManualUpdate { version, notes, release_url }) =>
                         UpdatePhase::ManualAvailable { version, notes, release_url },
@@ -357,6 +357,7 @@ pub struct App {
     pub(super) ai_skill_expanded: bool,
     pub(super) skill_export_picker: Option<card_files::SavePickResult>,
     self_update: SelfUpdate,
+    pub(super) update_channel: crate::update::UpdateChannel,
     net_check: NetCheck,
     /// 只被控 in this frame's snapshot: no way of controlling other devices.
     pub(super) host_only: bool,
@@ -448,6 +449,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 ai_skill_expanded: false,
                 skill_export_picker: None,
                 self_update: SelfUpdate::default(),
+                update_channel: crate::update::UpdateChannel::default(),
                 net_check: NetCheck::default(),
                 host_only: false,
                 fleet_mode: false,

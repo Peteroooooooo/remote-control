@@ -119,9 +119,67 @@ final class ParityLogicTests: XCTestCase {
                        .failure(.invalidCurrentVersion))
     }
 
-    private func release(_ tag: String, draft: Bool = false, url: String? = nil, assets: [String]? = nil) -> [String: Any] {
+    func testIsPrereleaseVersionDetectsHyphenBeforeBuildMetadata() {
+        XCTAssertFalse(AppUpdateParser.isPrereleaseVersion("1.5.0"))
+        XCTAssertFalse(AppUpdateParser.isPrereleaseVersion("v1.5.0"))
+        XCTAssertFalse(AppUpdateParser.isPrereleaseVersion("ios-v1.5.0"))
+        XCTAssertFalse(AppUpdateParser.isPrereleaseVersion("v1.5.0+build-1"))
+        XCTAssertTrue(AppUpdateParser.isPrereleaseVersion("1.5.0-rc.1"))
+        XCTAssertTrue(AppUpdateParser.isPrereleaseVersion("v1.5.0-beta.2+build"))
+        XCTAssertTrue(AppUpdateParser.isPrereleaseVersion("ios-v1.5.0-alpha.1"))
+    }
+
+    func testStableChannelFiltersPrereleasesByFlagAndSemver() throws {
+        let data = try JSONSerialization.data(withJSONObject: [
+            release("v1.6.0-rc.1", prerelease: false, assets: ["remote-control-ios-unsigned.ipa"]),
+            release("v1.6.0", prerelease: true, assets: ["remote-control-ios-unsigned.ipa"]),
+            release("v1.5.5", prerelease: false, assets: ["remote-control-ios-unsigned.ipa"]),
+        ])
+        let stable = try XCTUnwrap(
+            AppUpdateParser.latestIOSRelease(from: data, currentVersion: "1.5.0", channel: .stable).get()
+        )
+        XCTAssertEqual(stable.tag, "v1.5.5")
+        XCTAssertFalse(stable.isPrerelease)
+        XCTAssertNil(try AppUpdateParser.latestIOSRelease(from: data, currentVersion: "1.5.5", channel: .stable).get())
+        XCTAssertNil(try AppUpdateParser.latestIOSRelease(from: data, currentVersion: "1.6.0-rc.1", channel: .stable).get())
+
+        let prerelease = try XCTUnwrap(
+            AppUpdateParser.latestIOSRelease(from: data, currentVersion: "1.5.0", channel: .prerelease).get()
+        )
+        XCTAssertEqual(prerelease.tag, "v1.6.0")
+        XCTAssertTrue(prerelease.isPrerelease)
+    }
+
+    func testPrereleaseChannelAcceptsPrereleaseAndPrefersFinalOverPrerelease() throws {
+        let rc = release("v1.6.0-rc.1", prerelease: true, assets: ["remote-control-ios-unsigned.ipa"])
+        let prev = release("v1.5.5", prerelease: false, assets: ["remote-control-ios-unsigned.ipa"])
+        let final = release("v1.6.0", prerelease: false, assets: ["remote-control-ios-unsigned.ipa"])
+
+        let rcOnly = try JSONSerialization.data(withJSONObject: [prev, rc])
+        let selectedRc = try XCTUnwrap(
+            AppUpdateParser.latestIOSRelease(from: rcOnly, currentVersion: "1.5.0", channel: .prerelease).get()
+        )
+        XCTAssertEqual(selectedRc.tag, "v1.6.0-rc.1")
+        XCTAssertTrue(selectedRc.isPrerelease)
+
+        let withFinal = try JSONSerialization.data(withJSONObject: [rc, final, prev])
+        let selectedFinal = try XCTUnwrap(
+            AppUpdateParser.latestIOSRelease(from: withFinal, currentVersion: "1.5.0", channel: .prerelease).get()
+        )
+        XCTAssertEqual(selectedFinal.tag, "v1.6.0")
+        XCTAssertFalse(selectedFinal.isPrerelease)
+
+        let upgradeFromRc = try XCTUnwrap(
+            AppUpdateParser.latestIOSRelease(from: withFinal, currentVersion: "1.6.0-rc.1", channel: .prerelease).get()
+        )
+        XCTAssertEqual(upgradeFromRc.tag, "v1.6.0")
+        XCTAssertFalse(upgradeFromRc.isPrerelease)
+    }
+
+    private func release(_ tag: String, draft: Bool = false, prerelease: Bool? = nil, url: String? = nil, assets: [String]? = nil) -> [String: Any] {
         var obj: [String: Any] = ["tag_name": tag, "draft": draft, "body": "Notes",
                                   "html_url": url ?? "https://github.com/example/releases/tag/\(tag)"]
+        if let prerelease { obj["prerelease"] = prerelease }
         if let assets { obj["assets"] = assets.map { ["name": $0] } }
         return obj
     }

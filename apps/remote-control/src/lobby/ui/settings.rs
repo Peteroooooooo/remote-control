@@ -1138,28 +1138,45 @@ impl App {
         let desc = match &phase {
             UpdatePhase::Idle => tr("仅支持手动检查更新，不在后台自动弹窗", "Check for updates manually; never prompts in background").to_string(),
             UpdatePhase::Checking => tr("正在检查更新…", "Checking for updates…").to_string(),
-            UpdatePhase::UpToDate => tr("已是最新版本", "You are on the latest version").to_string(),
-            UpdatePhase::Available(m) => {
-                let next = m.version.trim().trim_start_matches('v');
-                let note = m.notes.lines().next().map(str::trim).unwrap_or("");
-                if is_en() {
-                    if note.is_empty() {
-                        format!("New version v{next} available")
-                    } else {
-                        format!("New version v{next} available · {note}")
+            UpdatePhase::UpToDate(channel) => {
+                let current_pre = crate::update::is_prerelease(crate::update::APP_VERSION);
+                match (channel, current_pre) {
+                    (crate::update::UpdateChannel::Stable, true) => {
+                        tr("当前为预览版，暂无更新的正式版", "On pre-release; no newer stable").to_string()
                     }
-                } else if note.is_empty() {
-                    format!("发现新版本 v{next}")
-                } else {
-                    format!("发现新版本 v{next} · {note}")
+                    (crate::update::UpdateChannel::Stable, false) => {
+                        tr("已是最新正式版", "Up to date (stable)").to_string()
+                    }
+                    (crate::update::UpdateChannel::Prerelease, true) => {
+                        tr("已是最新预览版", "Up to date (pre-release)").to_string()
+                    }
+                    (crate::update::UpdateChannel::Prerelease, false) => {
+                        tr("已是最新版本", "Up to date").to_string()
+                    }
                 }
             }
-            UpdatePhase::ManualAvailable { version, notes, .. } => {
-                let v = version.trim_start_matches('v');
-                let mut msg = if is_en() {
-                    format!("Version v{v} is available. This release has no macOS update manifest; download it manually from Releases.")
+            UpdatePhase::Available(m) => {
+                let next = m.version.trim().trim_start_matches('v');
+                let pre = crate::update::is_prerelease(next);
+                let note = m.notes.lines().next().map(str::trim).unwrap_or("");
+                let head = if is_en() {
+                    if pre { format!("Pre-release available v{next}") } else { format!("Stable available v{next}") }
+                } else if pre {
+                    format!("发现新预览版 v{next}")
                 } else {
-                    format!("发现新版本 v{v}，当前发布尚未提供 macOS 更新清单，请前往发布页手动下载。")
+                    format!("发现新正式版 v{next}")
+                };
+                if note.is_empty() { head } else { format!("{head} · {note}") }
+            }
+            UpdatePhase::ManualAvailable { version, notes, .. } => {
+                let v = version.trim().trim_start_matches('v');
+                let pre = crate::update::is_prerelease(v);
+                let mut msg = if is_en() {
+                    let head = if pre { format!("Pre-release available v{v}") } else { format!("Stable available v{v}") };
+                    format!("{head}. This release has no macOS update manifest; download it manually from Releases.")
+                } else {
+                    let head = if pre { format!("发现新预览版 v{v}") } else { format!("发现新正式版 v{v}") };
+                    format!("{head}，当前发布尚未提供 macOS 更新清单，请前往发布页手动下载。")
                 };
                 if let Some(note) = notes.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
                     msg.push(' '); msg.push_str(note);
@@ -1209,25 +1226,29 @@ impl App {
         if open_repo && let Err(e) = crate::doctor::open_shell_target(crate::update::GITHUB_URL) {
             self.toast(Tone::Warn, format!("{e:#}"));
         }
+        let mut trigger_check: Option<crate::update::UpdateChannel> = None;
+        let cur_channel = self.update_channel;
         group(ui, |ui| {
-            Item::new(Lead::Icon(ic::INFO), &title).desc(&desc).right_width(300.0).first(true).show(ui, |ui| match &phase {
+            let mut split_check = |ui: &mut egui::Ui, label: &str| {
+                let (clicked, picked) = update_split_button(ui, label, cur_channel);
+                if let Some(ch) = picked {
+                    trigger_check = Some(ch);
+                } else if clicked {
+                    trigger_check = Some(cur_channel);
+                }
+            };
+            Item::new(Lead::Icon(ic::INFO), &title).desc(&desc).right_width(320.0).first(true).show(ui, |ui| match &phase {
                 UpdatePhase::Idle => {
-                    if Btn::new(tr("检查更新", "Check for Updates")).show(ui).clicked() {
-                        self.self_update.start_check(ui.ctx());
-                    }
+                    split_check(ui, tr("检查更新", "Check for Updates"));
                 }
                 UpdatePhase::Checking => {
                     Btn::new(tr("检查中…", "Checking…")).enabled(false).show(ui);
                 }
-                UpdatePhase::UpToDate => {
-                    if Btn::new(tr("重新检查", "Check Again")).show(ui).clicked() {
-                        self.self_update.start_check(ui.ctx());
-                    }
+                UpdatePhase::UpToDate(_) => {
+                    split_check(ui, tr("重新检查", "Check Again"));
                 }
                 UpdatePhase::Available(m) => {
-                    if Btn::new(tr("重新检查", "Recheck")).show(ui).clicked() {
-                        self.self_update.start_check(ui.ctx());
-                    }
+                    split_check(ui, tr("重新检查", "Recheck"));
                     if !crate::update::can_apply_in_place_cached() {
                         if Btn::new(tr("下载安装包", "Download Package")).look(Look::Primary).show(ui).clicked() {
                             self.self_update.start_download(ui.ctx(), m.clone());
@@ -1257,13 +1278,13 @@ impl App {
                     }
                 }
                 UpdatePhase::ManualAvailable { release_url, .. } => {
-                    if Btn::new(tr("重新检查", "Recheck")).show(ui).clicked() { self.self_update.start_check(ui.ctx()); }
+                    split_check(ui, tr("重新检查", "Recheck"));
                     if Btn::new(tr("打开发布页", "Open Releases")).look(Look::Primary).show(ui).clicked()
                         && let Err(e) = crate::doctor::open_shell_target(release_url)
                     { self.toast(Tone::Warn, format!("{e:#}")); }
                 }
                 UpdatePhase::DownloadedPackage { path, .. } => {
-                    if Btn::new(tr("重新检查", "Recheck")).show(ui).clicked() { self.self_update.start_check(ui.ctx()); }
+                    split_check(ui, tr("重新检查", "Recheck"));
                     if cfg!(target_os = "macos")
                         && Btn::new(tr("在访达中显示", "Show in Finder")).look(Look::Primary).show(ui).clicked()
                     {
@@ -1286,12 +1307,14 @@ impl App {
                         let url = format!("{}/releases/latest", crate::update::GITHUB_URL);
                         if let Err(e) = crate::doctor::open_shell_target(&url) { self.toast(Tone::Warn, format!("{e:#}")); }
                     }
-                    if Btn::new(tr("重试", "Retry")).show(ui).clicked() {
-                        self.self_update.start_check(ui.ctx());
-                    }
+                    split_check(ui, tr("重试", "Retry"));
                 }
             });
         });
+        if let Some(ch) = trigger_check {
+            self.update_channel = ch;
+            self.self_update.start_check(ui.ctx(), ch);
+        }
         ui.spacing_mut().item_spacing = spacing;
         }
     }

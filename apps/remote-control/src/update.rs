@@ -86,6 +86,13 @@ impl ManifestKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UpdateChannel {
+    #[default]
+    Prerelease,
+    Stable,
+}
+
 #[derive(Clone, Debug)]
 pub enum CheckResult {
     UpToDate { current: String },
@@ -261,6 +268,11 @@ pub fn is_newer(remote: &str, current: &str) -> bool {
     matches!((parse_semver(remote), parse_semver(current)), (Some(r), Some(c)) if r > c)
 }
 
+pub fn is_prerelease(version: &str) -> bool {
+    let s = version.trim().trim_start_matches('v');
+    s.split('+').next().is_some_and(|before_build| before_build.contains('-'))
+}
+
 pub fn verify_manifest(manifest: &Manifest) -> Result<()> {
     verify_manifest_with_key(manifest, UPDATE_PUBLIC_KEY_HEX)
 }
@@ -327,19 +339,45 @@ async fn fetch_manifest(client: &reqwest::Client, url: &str, kind: ManifestKind)
     Ok(manifest)
 }
 
+fn select_newest_manifest_for_channel(manifests: Vec<Manifest>, channel: UpdateChannel) -> Option<Manifest> {
+    manifests
+        .into_iter()
+        .filter(|m| channel == UpdateChannel::Prerelease || !is_prerelease(&m.version))
+        .max_by(|a, b| parse_semver(&a.version).cmp(&parse_semver(&b.version)))
+}
+
+#[cfg(test)]
 fn select_newest_manifest(manifests: Vec<Manifest>) -> Option<Manifest> {
-    manifests.into_iter().max_by(|a, b| parse_semver(&a.version).cmp(&parse_semver(&b.version)))
+    select_newest_manifest_for_channel(manifests, UpdateChannel::Prerelease)
 }
 
 pub async fn check() -> Result<CheckResult> {
+    check_with_channel(UpdateChannel::Prerelease).await
+}
+
+pub async fn check_with_channel(channel: UpdateChannel) -> Result<CheckResult> {
+    let mut urls = manifest_urls();
+    if channel == UpdateChannel::Prerelease {
+        urls.extend(crate::release::prerelease_manifest_urls());
+    }
     if cfg!(target_os = "macos") {
+        let mut fallback_urls = crate::release::manifest_urls_for("latest.json");
+        if channel == UpdateChannel::Prerelease {
+            fallback_urls.extend(crate::release::manifest_urls_for("prerelease.json"));
+        }
         return mac_check(
-            latest_manifest(manifest_urls(), ManifestKind::Macos(mac_arch(std::env::consts::ARCH)?)).await,
-            latest_manifest(crate::release::manifest_urls_for("latest.json"), ManifestKind::Legacy),
+            latest_manifest(urls, ManifestKind::Macos(mac_arch(std::env::consts::ARCH)?), channel).await,
+            latest_manifest(fallback_urls, ManifestKind::Legacy, channel),
             APP_VERSION,
         ).await;
     }
-    let manifest = latest_manifest(manifest_urls(), ManifestKind::Legacy).await?;
+    let manifest = match latest_manifest(urls, ManifestKind::Legacy, channel).await {
+        Ok(m) => m,
+        Err(e) if e.is::<NoStableManifest>() => {
+            return Ok(CheckResult::UpToDate { current: APP_VERSION.to_string() });
+        }
+        Err(e) => return Err(e),
+    };
     if is_newer(&manifest.version, APP_VERSION) {
         Ok(CheckResult::Available(manifest))
     } else {
@@ -356,6 +394,15 @@ impl std::fmt::Display for AllNotFound {
 }
 impl std::error::Error for AllNotFound {}
 
+#[derive(Debug)]
+struct NoStableManifest;
+impl std::fmt::Display for NoStableManifest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("only prerelease manifests were returned")
+    }
+}
+impl std::error::Error for NoStableManifest {}
+
 fn mac_release_url() -> String { format!("{GITHUB_URL}/releases/latest") }
 
 async fn mac_check(
@@ -367,11 +414,13 @@ async fn mac_check(
     match primary {
         Ok(m) if is_newer(&m.version, current) => Ok(CheckResult::Available(m)),
         Ok(_) => Ok(current_result()),
+        Err(e) if e.is::<NoStableManifest>() => Ok(current_result()),
         Err(e) if e.is::<AllNotFound>() => match fallback.await {
             Ok(m) if is_newer(&m.version, current) => Ok(CheckResult::ManualUpdate {
                 version: m.version, notes: m.notes, release_url: mac_release_url(),
             }),
             Ok(_) => Ok(current_result()),
+            Err(e) if e.is::<NoStableManifest>() => Ok(current_result()),
             Err(_) => bail!("{}: {}", crate::i18n::tr(
                 "当前发布尚未提供 macOS 更新清单，也无法确认最新版本。请前往发布页手动查看",
                 "This release has no macOS update manifest and the latest version could not be verified. Check Releases manually",
@@ -382,7 +431,7 @@ async fn mac_check(
 }
 
 pub async fn ensure_controller_current() -> Result<()> {
-    let (urls, kind) = if cfg!(target_os = "macos") {
+    let (mut urls, kind) = if cfg!(target_os = "macos") {
         (
             crate::release::manifest_urls_for("latest-macos.json"),
             ManifestKind::Macos(mac_arch(std::env::consts::ARCH)?),
@@ -390,7 +439,8 @@ pub async fn ensure_controller_current() -> Result<()> {
     } else {
         (crate::release::manifest_urls_for("latest.json"), ManifestKind::Legacy)
     };
-    let latest = latest_manifest(urls, kind)
+    urls.extend(crate::release::prerelease_manifest_urls());
+    let latest = latest_manifest(urls, kind, UpdateChannel::Prerelease)
         .await
         .context(crate::i18n::tr(
             "无法核对线上签名版本，未发起远程升级",
@@ -411,9 +461,10 @@ pub fn check_controller_version(controller: &str, latest: &str) -> Result<()> {
     Ok(())
 }
 
-async fn latest_manifest(urls: Vec<String>, kind: ManifestKind) -> Result<Manifest> {
+async fn latest_manifest(urls: Vec<String>, kind: ManifestKind, channel: UpdateChannel) -> Result<Manifest> {
     let source_count = urls.len();
     let mut not_found = 0;
+    let mut skipped_prerelease = 0;
     let direct = http_client(CHECK_TIMEOUT, true)?;
     let proxied = http_client(CHECK_TIMEOUT, false)?;
     let mut set = tokio::task::JoinSet::new();
@@ -448,10 +499,15 @@ async fn latest_manifest(urls: Vec<String>, kind: ManifestKind) -> Result<Manife
         };
         let Some(joined) = next else { break };
         match joined {
-            Ok((_url, Ok(manifest))) => {
-                valid.push(manifest);
-                if grace_deadline.is_none() {
-                    grace_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(3));
+            Ok((url, Ok(manifest))) => {
+                if channel == UpdateChannel::Stable && is_prerelease(&manifest.version) {
+                    skipped_prerelease += 1;
+                    errors.push(format!("{url}: skipped prerelease {}", manifest.version));
+                } else {
+                    valid.push(manifest);
+                    if grace_deadline.is_none() {
+                        grace_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                    }
                 }
             }
             Ok((url, Err(e))) => {
@@ -466,7 +522,11 @@ async fn latest_manifest(urls: Vec<String>, kind: ManifestKind) -> Result<Manife
     if matches!(kind, ManifestKind::Macos(_)) && source_count > 0 && not_found == source_count {
         return Err(AllNotFound.into());
     }
-    select_newest_manifest(valid).ok_or_else(|| anyhow!("all update sources failed: {}", errors.join("; ")))
+    if valid.is_empty() && skipped_prerelease > 0 && skipped_prerelease + not_found == source_count {
+        return Err(NoStableManifest.into());
+    }
+    select_newest_manifest_for_channel(valid, channel)
+        .ok_or_else(|| anyhow!("all update sources failed: {}", errors.join("; ")))
 }
 
 struct UpdateLock {
@@ -2617,6 +2677,61 @@ mod tests {
         };
         let picked = select_newest_manifest(vec![mk("1.2.10"), mk("1.2.12"), mk("1.2.11")]).unwrap();
         assert_eq!(picked.version, "1.2.12");
+    }
+
+    #[test]
+    fn is_prerelease_detects_hyphen_before_build_metadata() {
+        assert!(!is_prerelease("1.3.7"));
+        assert!(!is_prerelease("v1.3.7"));
+        assert!(!is_prerelease("1.3.7+build-1"));
+        assert!(!is_prerelease("v1.3.7+2026-12-30"));
+        assert!(is_prerelease("1.3.7-rc.1"));
+        assert!(is_prerelease("v1.3.7-beta.2"));
+        assert!(is_prerelease("v1.3.7-rc.1+build.4"));
+        assert!(is_prerelease(" 1.4.0-alpha.1 "));
+    }
+
+    #[test]
+    fn channel_selection_filters_stable_and_races_prerelease() {
+        let mk = |v: &str| Manifest {
+            target_arch: None,
+            version: v.into(),
+            sha256: "0".repeat(64),
+            notes: String::new(),
+            urls: vec!["https://example.com/rc.exe".into()],
+            sig: "0".repeat(128),
+        };
+        // Stable ignores prerelease manifests even when higher SemVer.
+        let stable = select_newest_manifest_for_channel(
+            vec![mk("1.4.0-rc.1"), mk("1.3.9"), mk("1.3.8")],
+            UpdateChannel::Stable,
+        )
+        .unwrap();
+        assert_eq!(stable.version, "1.3.9");
+        assert!(select_newest_manifest_for_channel(vec![mk("1.4.0-rc.1")], UpdateChannel::Stable).is_none());
+
+        // Prerelease picks highest SemVer across both stable and prerelease.
+        let pre_wins = select_newest_manifest_for_channel(
+            vec![mk("1.3.9"), mk("1.4.0-rc.1"), mk("1.4.0-rc.2")],
+            UpdateChannel::Prerelease,
+        )
+        .unwrap();
+        assert_eq!(pre_wins.version, "1.4.0-rc.2");
+        let stable_wins = select_newest_manifest_for_channel(
+            vec![mk("1.4.0-rc.2"), mk("1.4.0")],
+            UpdateChannel::Prerelease,
+        )
+        .unwrap();
+        assert_eq!(stable_wins.version, "1.4.0");
+    }
+
+    #[test]
+    fn prerelease_manifest_urls_omit_github_releases_latest() {
+        let urls = crate::release::prerelease_manifest_urls();
+        assert_eq!(urls.len(), 2);
+        assert!(urls.iter().any(|u| u.starts_with("https://cnb.cool/")));
+        assert!(urls.iter().any(|u| u.contains("/release-manifests/prerelease")));
+        assert!(urls.iter().all(|u| !u.contains("/releases/latest/download/")));
     }
 
     #[test]

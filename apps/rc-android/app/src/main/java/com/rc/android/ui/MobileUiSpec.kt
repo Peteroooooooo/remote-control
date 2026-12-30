@@ -441,6 +441,15 @@ object MobileUiStrings {
         "settings.updNowBtn" -> settingsUpdNowBtn(zh)
         "settings.updUpdatingBtn" -> settingsUpdUpdatingBtn(zh)
         "settings.updInstallBtn" -> settingsUpdInstallBtn(zh)
+        "settings.updUpToDateStable" -> settingsUpdUpToDateStable(zh)
+        "settings.updUpToDatePrerelease" -> settingsUpdUpToDatePrerelease(zh)
+        "settings.updUpToDateOnPrerelease" -> settingsUpdUpToDateOnPrerelease(zh)
+        "settings.updFoundStablePrefix" -> settingsUpdFoundStablePrefix(zh)
+        "settings.updFoundPrereleasePrefix" -> settingsUpdFoundPrereleasePrefix(zh)
+        "settings.updChannelPrerelease" -> settingsUpdChannelPrerelease(zh)
+        "settings.updChannelPrereleaseDesc" -> settingsUpdChannelPrereleaseDesc(zh)
+        "settings.updChannelStable" -> settingsUpdChannelStable(zh)
+        "settings.updChannelStableDesc" -> settingsUpdChannelStableDesc(zh)
         "devices.addComputerDesc" -> devicesAddComputerDesc(zh)
         "devices.pullToRefresh" -> devicesPullToRefresh(zh)
         "devices.releaseToRefresh" -> devicesReleaseToRefresh(zh)
@@ -955,6 +964,15 @@ object MobileUiStrings {
     fun settingsUpdNowBtn(zh: Boolean): String = if (zh) "立即更新" else "Update Now"
     fun settingsUpdUpdatingBtn(zh: Boolean): String = if (zh) "更新中…" else "Updating…"
     fun settingsUpdInstallBtn(zh: Boolean): String = if (zh) "安装" else "Install"
+    fun settingsUpdUpToDateStable(zh: Boolean): String = if (zh) "已是最新正式版" else "Up to date (stable)"
+    fun settingsUpdUpToDatePrerelease(zh: Boolean): String = if (zh) "已是最新预览版" else "Up to date (pre-release)"
+    fun settingsUpdUpToDateOnPrerelease(zh: Boolean): String = if (zh) "当前为预览版，暂无更新的正式版" else "On pre-release; no newer stable"
+    fun settingsUpdFoundStablePrefix(zh: Boolean): String = if (zh) "发现新正式版 v" else "Stable available v"
+    fun settingsUpdFoundPrereleasePrefix(zh: Boolean): String = if (zh) "发现新预览版 v" else "Pre-release available v"
+    fun settingsUpdChannelPrerelease(zh: Boolean): String = if (zh) "包含预览版（默认）" else "Pre-release (Default)"
+    fun settingsUpdChannelPrereleaseDesc(zh: Boolean): String = if (zh) "提前体验新功能，可能不够稳定" else "Try new features early; may be less stable"
+    fun settingsUpdChannelStable(zh: Boolean): String = if (zh) "仅检查正式版" else "Stable Only"
+    fun settingsUpdChannelStableDesc(zh: Boolean): String = if (zh) "经过完整测试，推荐稳定使用" else "Tested releases for daily use"
     fun devicesAddComputerDesc(zh: Boolean): String = if (zh) "添加电脑（长按直接扫码）" else "Add computer (long-press to scan QR)"
     fun devicesPullToRefresh(zh: Boolean): String = if (zh) "下拉刷新" else "Pull to refresh"
     fun devicesReleaseToRefresh(zh: Boolean): String = if (zh) "松手刷新" else "Release to refresh"

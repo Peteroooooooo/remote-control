@@ -21,12 +21,21 @@ import {
 import { EasyTierPublicPeer, peerLine } from '../state/EasyTierPrefs';
 import { windowEnv, WindowEnvStore } from '../state/WindowEnvStore';
 import { ReleaseNotesPayload, ReleaseNotesPrefs, ReleaseNotesStore } from '../update/ReleaseNotesStore';
+import {
+  parseUpdateManifest,
+  resolveUpToDateVariant,
+  selectBestUpdateCandidate,
+  UpdateCandidate,
+  UpdateChannel,
+  UpToDateVariant,
+} from '../update/UpdateLogic';
 import { AutoUnlockCredentialSheet, AutoUnlockExpandedContent } from './AutoUnlockSettingsCard';
 import {
   AmbientWallpaperBackground,
   HairlineDivider,
   LiquidGlassGroup,
   LiquidRowPillButton,
+  LiquidRowSplitPillButton,
   LiquidSheetButton,
   NavBackButton,
   PillButtonStyle,
@@ -37,9 +46,16 @@ import {
 } from './DesignSystem';
 import { createGlassBackdrop, GlassBackdrop, scaleGlassBlurRadius } from './GlassBackdrop';
 import { MotionParams, SCALE_PRESS_PILL } from './Motion';
+import { GlassRimDrawModifier } from './OhosGlassEffect';
 import { QrScannerScreen } from './QrScannerScreen';
 import { ReleaseNotesOverlay } from './ReleaseNotesOverlay';
-import { getRcPalette, RcPalette, RcRadii } from './Theme';
+import {
+  DARK_GLASS_RIM_STOPS,
+  getRcPalette,
+  LIGHT_GLASS_RIM_STOPS,
+  RcPalette,
+  RcRadii,
+} from './Theme';
 
 const EASYTIER_PLUGIN_REPO_URL: string = 'https://github.com/Peteroooooooo/rc-easytier-plugin';
 const RELEASES_FALLBACK_URL: string = 'https://github.com/Peteroooooooo/remote-control/releases';
@@ -47,6 +63,10 @@ const UPDATE_MANIFEST_URLS: string[] = [
   'https://cnb.cool/peteroooooooo/remote-control/-/releases/download/latest/latest.json',
   'https://raw.githubusercontent.com/Peteroooooooo/remote-control/release-manifests/latest.json',
   'https://github.com/Peteroooooooo/remote-control/releases/latest/download/latest.json',
+];
+const UPDATE_PRERELEASE_MANIFEST_URLS: string[] = [
+  'https://cnb.cool/peteroooooooo/remote-control/-/releases/download/latest/prerelease.json',
+  'https://raw.githubusercontent.com/Peteroooooooo/remote-control/release-manifests/prerelease.json',
 ];
 const MAX_DEVICE_NAME_LEN: number = 32;
 
@@ -84,65 +104,6 @@ function netCheckLevelColor(level: NetworkCheckLevel, p: RcPalette): string {
       return p.redText;
   }
 }
-
-
-
-function compareSemver(a: string, b: string): number {
-  const stripA: string = a.trim().replace(/^v/i, '').split('+')[0];
-  const stripB: string = b.trim().replace(/^v/i, '').split('+')[0];
-  const dashA: number = stripA.indexOf('-');
-  const dashB: number = stripB.indexOf('-');
-  const coreA: string[] = (dashA >= 0 ? stripA.slice(0, dashA) : stripA).split('.');
-  const coreB: string[] = (dashB >= 0 ? stripB.slice(0, dashB) : stripB).split('.');
-  const len: number = Math.max(coreA.length, coreB.length);
-  for (let i = 0; i < len; i++) {
-    const na: number = i < coreA.length ? Number(coreA[i]) : 0;
-    const nb: number = i < coreB.length ? Number(coreB[i]) : 0;
-    const va: number = Number.isFinite(na) ? na : 0;
-    const vb: number = Number.isFinite(nb) ? nb : 0;
-    if (va !== vb) {
-      return va > vb ? 1 : -1;
-    }
-  }
-  const preA: string = dashA >= 0 ? stripA.slice(dashA + 1) : '';
-  const preB: string = dashB >= 0 ? stripB.slice(dashB + 1) : '';
-  if (preA.length === 0 && preB.length === 0) {
-    return 0;
-  }
-  if (preA.length === 0) {
-    return 1;
-  }
-  if (preB.length === 0) {
-    return -1;
-  }
-  const idsA: string[] = preA.split('.');
-  const idsB: string[] = preB.split('.');
-  const preLen: number = Math.max(idsA.length, idsB.length);
-  for (let i = 0; i < preLen; i++) {
-    if (i >= idsA.length) {
-      return -1;
-    }
-    if (i >= idsB.length) {
-      return 1;
-    }
-    const numA: boolean = /^\d+$/.test(idsA[i]);
-    const numB: boolean = /^\d+$/.test(idsB[i]);
-    if (numA && numB) {
-      const va: number = Number(idsA[i]);
-      const vb: number = Number(idsB[i]);
-      if (va !== vb) {
-        return va > vb ? 1 : -1;
-      }
-    } else if (numA !== numB) {
-      return numA ? -1 : 1;
-    } else if (idsA[i] !== idsB[i]) {
-      return idsA[i] > idsB[i] ? 1 : -1;
-    }
-  }
-  return 0;
-}
-
-
 
 @ComponentV2
 struct CompactSegmentedControl {
@@ -288,10 +249,13 @@ export struct SettingsScreen {
 
   // Update check state
   @Local private updatePhase: 'idle' | 'checking' | 'upToDate' | 'available' | 'failed' = 'idle';
+  @Local private updateChannel: UpdateChannel = 'prerelease';
   @Local private latestVersion: string = '';
+  @Local private latestIsPrerelease: boolean = false;
   @Local private latestNotes: string = '';
   @Local private latestDownloadUrl: string = '';
   @Local private updateError: string = '';
+  @Local private updateMenuOpen: boolean = false;
 
   // IME keyboard avoidance state
   @Local private rootHeightVp: number = 0;
@@ -303,6 +267,11 @@ export struct SettingsScreen {
   private env: WindowEnvStore = windowEnv;
   private scroller: Scroller = new Scroller();
   private sheetBackdrop: GlassBackdrop = createGlassBackdrop(true, 26, 1.0);
+  private readonly updateMenuRimModifier: GlassRimDrawModifier = new GlassRimDrawModifier(
+    18,
+    0.9,
+    DARK_GLASS_RIM_STOPS,
+  );
   private releaseNotesPrefs: ReleaseNotesPrefs = new ReleaseNotesPrefs();
   private copiedIdTimer: number = -1;
   private copiedNetTimer: number = -1;
@@ -352,6 +321,10 @@ export struct SettingsScreen {
   }
 
   private handleBack(): boolean {
+    if (this.updateMenuOpen) {
+      this.updateMenuOpen = false;
+      return true;
+    }
     if (this.easyTierQr) { this.easyTierQr = ''; return true; }
 
     if (this.editingAutoUnlockDevice !== null) {
@@ -490,57 +463,20 @@ export struct SettingsScreen {
     this.openExternalUrl(EASYTIER_PLUGIN_REPO_URL);
   }
 
-  private async triggerUpdateCheck(): Promise<void> {
-    if (this.updatePhase === 'checking') {
-      return;
-    }
-    this.updatePhase = 'checking';
-    this.updateError = '';
-    this.latestVersion = '';
-    this.latestNotes = '';
-    this.latestDownloadUrl = '';
-
-    for (let i = 0; i < UPDATE_MANIFEST_URLS.length; i++) {
+  private async fetchUpdateManifest(urls: string[]): Promise<UpdateCandidate | null> {
+    for (let i = 0; i < urls.length; i++) {
       const req = http.createHttp();
       try {
-        const resp = await req.request(UPDATE_MANIFEST_URLS[i], {
+        const resp = await req.request(urls[i], {
           method: http.RequestMethod.GET,
           connectTimeout: 8000,
           readTimeout: 8000,
           expectDataType: http.HttpDataType.STRING,
         });
         if (resp.responseCode >= 200 && resp.responseCode < 300 && typeof resp.result === 'string') {
-          const parsed: Object = JSON.parse(resp.result) as Object;
-          if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            const root = parsed as Record<string, Object>;
-            const sectionRaw = root['harmonyos'] ?? root['ohos'] ?? root['android'] ?? root;
-            const section = (sectionRaw !== null && typeof sectionRaw === 'object' && !Array.isArray(sectionRaw))
-              ? sectionRaw as Record<string, Object>
-              : root;
-            const rawVer = typeof section['version'] === 'string'
-              ? section['version'] as string
-              : (typeof root['version'] === 'string' ? root['version'] as string : '');
-            const cleanVer = rawVer.trim().replace(/^v/i, '');
-            const remoteCode = typeof section['code'] === 'number' ? section['code'] as number : 0;
-            const rawNotes = typeof section['notes'] === 'string'
-              ? section['notes'] as string
-              : (typeof root['notes'] === 'string' ? root['notes'] as string : '');
-            const rawUrl = typeof section['url'] === 'string'
-              ? section['url'] as string
-              : (typeof section['download_url'] === 'string'
-                ? section['download_url'] as string
-                : (typeof root['url'] === 'string' ? root['url'] as string : ''));
-            const hasNewer = (remoteCode > 0 && remoteCode > this.appVersionCode) ||
-              (cleanVer.length > 0 && compareSemver(cleanVer, this.appVersion) > 0);
-            if (hasNewer && cleanVer.length > 0) {
-              this.latestVersion = cleanVer;
-              this.latestNotes = rawNotes;
-              this.latestDownloadUrl = rawUrl;
-              this.updatePhase = 'available';
-            } else {
-              this.updatePhase = 'upToDate';
-            }
-            return;
+          const candidate: UpdateCandidate | null = parseUpdateManifest(resp.result);
+          if (candidate !== null) {
+            return candidate;
           }
         }
       } catch {
@@ -549,9 +485,60 @@ export struct SettingsScreen {
         req.destroy();
       }
     }
+    return null;
+  }
 
-    this.updateError = !this.env.isChinese ? 'Unable to reach update server' : '无法获取版本信息，请检查网络';
-    this.updatePhase = 'failed';
+  private async triggerUpdateCheck(channel?: UpdateChannel): Promise<void> {
+    if (this.updatePhase === 'checking') {
+      return;
+    }
+    const targetChannel: UpdateChannel = channel ?? this.updateChannel;
+    this.updateChannel = targetChannel;
+    this.updateMenuOpen = false;
+    this.updatePhase = 'checking';
+    this.updateError = '';
+    this.latestVersion = '';
+    this.latestIsPrerelease = false;
+    this.latestNotes = '';
+    this.latestDownloadUrl = '';
+
+    let candidates: Array<UpdateCandidate | null>;
+    if (targetChannel === 'stable') {
+      const stableCandidate: UpdateCandidate | null = await this.fetchUpdateManifest(UPDATE_MANIFEST_URLS);
+      if (stableCandidate === null) {
+        this.updateError = !this.env.isChinese ? 'Unable to reach update server' : '无法获取版本信息，请检查网络';
+        this.updatePhase = 'failed';
+        return;
+      }
+      candidates = [stableCandidate];
+    } else {
+      const fetched: Array<UpdateCandidate | null> = await Promise.all([
+        this.fetchUpdateManifest(UPDATE_MANIFEST_URLS),
+        this.fetchUpdateManifest(UPDATE_PRERELEASE_MANIFEST_URLS),
+      ]);
+      if (fetched[0] === null && fetched[1] === null) {
+        this.updateError = !this.env.isChinese ? 'Unable to reach update server' : '无法获取版本信息，请检查网络';
+        this.updatePhase = 'failed';
+        return;
+      }
+      candidates = fetched;
+    }
+
+    const best: UpdateCandidate | null = selectBestUpdateCandidate(
+      candidates,
+      targetChannel,
+      this.appVersion,
+      this.appVersionCode,
+    );
+    if (best !== null) {
+      this.latestVersion = best.version;
+      this.latestIsPrerelease = best.isPrerelease;
+      this.latestNotes = best.notes;
+      this.latestDownloadUrl = best.downloadUrl;
+      this.updatePhase = 'available';
+    } else {
+      this.updatePhase = 'upToDate';
+    }
   }
 
   @Computed
@@ -567,13 +554,26 @@ export struct SettingsScreen {
       return Texts.settingsUpdChecking(zh);
     }
     if (this.updatePhase === 'upToDate') {
-      return Texts.settingsUpdUpToDate(zh);
+      const variant: UpToDateVariant = resolveUpToDateVariant(this.updateChannel, this.appVersion);
+      switch (variant) {
+        case 'onPrereleaseNoNewerStable':
+          return Texts.settingsUpdUpToDateOnPrerelease(zh);
+        case 'stable':
+          return Texts.settingsUpdUpToDateStable(zh);
+        case 'prerelease':
+          return Texts.settingsUpdUpToDatePrerelease(zh);
+        default:
+          return Texts.settingsUpdUpToDate(zh);
+      }
     }
     if (this.updatePhase === 'available') {
+      const prefix: string = this.latestIsPrerelease
+        ? Texts.settingsUpdFoundPrereleasePrefix(zh)
+        : Texts.settingsUpdFoundStablePrefix(zh);
       const firstLine: string = this.latestNotes.split('\n')[0].trim();
       return firstLine.length > 0
-        ? `${Texts.settingsUpdFoundPrefix(zh)}${this.latestVersion} · ${firstLine}`
-        : `${Texts.settingsUpdFoundPrefix(zh)}${this.latestVersion}`;
+        ? `${prefix}${this.latestVersion} · ${firstLine}`
+        : `${prefix}${this.latestVersion}`;
     }
     if (this.updatePhase === 'failed') {
       return `${Texts.settingsUpdFailedPrefix(zh)}${this.updateError}`;
@@ -1720,6 +1720,112 @@ export struct SettingsScreen {
   // ---- Section 6: About ----
 
   @Builder
+  private buildUpdateChannelMenuItem(
+    channel: UpdateChannel,
+    title: string,
+    desc: string,
+  ): void {
+    Row({ space: 10 }) {
+      Column({ space: 2 }) {
+        Text(title)
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.palette.label)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(desc)
+          .fontSize(12)
+          .fontColor(this.palette.label2)
+          .lineHeight(16)
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      if (this.updateChannel === channel) {
+        SymbolGlyph(RcSymbols.CHECK)
+          .fontSize(16)
+          .fontColor([this.palette.accent])
+          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+          .hitTestBehavior(HitTestMode.None)
+      }
+    }
+    .width('100%')
+    .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+    .borderRadius(12)
+    .alignItems(VerticalAlign.Center)
+    .onClick(() => {
+      this.onHaptic();
+      this.updateMenuOpen = false;
+      this.triggerUpdateCheck(channel);
+    })
+  }
+
+  @Builder
+  private buildUpdateChannelPopover(): void {
+    Stack({ alignContent: Alignment.TopStart }) {
+      Column() {
+        this.buildUpdateChannelMenuItem(
+          'prerelease',
+          Texts.settingsUpdChannelPrerelease(this.env.isChinese),
+          Texts.settingsUpdChannelPrereleaseDesc(this.env.isChinese),
+        )
+        Column() {
+          HairlineDivider({ insetStart: 10, insetEnd: 10, darkOverlay: false })
+        }
+        .width('100%')
+        .padding({ top: 2, bottom: 2 })
+        this.buildUpdateChannelMenuItem(
+          'stable',
+          Texts.settingsUpdChannelStable(this.env.isChinese),
+          Texts.settingsUpdChannelStableDesc(this.env.isChinese),
+        )
+      }
+      .width(252)
+      .padding(6)
+    }
+    .width(252)
+    .borderRadius(18)
+    .clip(true)
+    .linearGradient({
+      angle: 180,
+      colors: this.env.isDark
+        ? [
+          ['#F5252730', 0.0],
+          ['#F01B1C23', 1.0],
+        ]
+        : [
+          ['#FCFFFFFF', 0.0],
+          ['#F7F7F8FC', 1.0],
+        ],
+    })
+    .drawModifier(
+      this.updateMenuRimModifier.update(
+        18,
+        0.9,
+        this.env.isDark ? DARK_GLASS_RIM_STOPS : LIGHT_GLASS_RIM_STOPS,
+      ),
+    )
+  }
+
+  @Computed
+  get updateButtonText(): string {
+    const zh: boolean = this.env.isChinese;
+    if (this.updatePhase === 'checking') {
+      return Texts.settingsUpdCheckingBtn(zh);
+    }
+    if (this.updatePhase === 'upToDate') {
+      return Texts.settingsUpdRecheckBtn(zh);
+    }
+    if (this.updatePhase === 'available') {
+      return Texts.settingsUpdNowBtn(zh);
+    }
+    if (this.updatePhase === 'failed') {
+      return Texts.commonRetry(zh);
+    }
+    return Texts.settingsUpdCheckBtn(zh);
+  }
+
+  @Builder
   private buildAboutSection(): void {
     Column({ space: 8 }) {
       SectionHeader({ title: Texts.settingsSecAbout(this.env.isChinese), darkOverlay: false })
@@ -1743,53 +1849,48 @@ export struct SettingsScreen {
           .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
 
-          if (this.updatePhase === 'idle') {
-            LiquidRowPillButton({
-              text: Texts.settingsUpdCheckBtn(this.env.isChinese),
-              primary: false,
+          Stack() {
+            LiquidRowSplitPillButton({
+              text: this.updateButtonText,
+              pillStyle: this.updatePhase === 'available' ? PillButtonStyle.Primary : PillButtonStyle.Secondary,
+              isEnabled: this.updatePhase !== 'checking',
               onAction: () => {
-                this.triggerUpdateCheck();
+                if (this.updatePhase === 'available') {
+                  this.openExternalUrl(
+                    this.latestDownloadUrl.length > 0 ? this.latestDownloadUrl : RELEASES_FALLBACK_URL,
+                  );
+                } else {
+                  this.triggerUpdateCheck();
+                }
               },
-              onHaptic: () => this.onHaptic(),
-            })
-          } else if (this.updatePhase === 'checking') {
-            LiquidRowPillButton({
-              text: Texts.settingsUpdCheckingBtn(this.env.isChinese),
-              primary: false,
-              isEnabled: false,
-              onAction: () => {},
-              onHaptic: () => {},
-            })
-          } else if (this.updatePhase === 'upToDate') {
-            LiquidRowPillButton({
-              text: Texts.settingsUpdRecheckBtn(this.env.isChinese),
-              primary: false,
-              onAction: () => {
-                this.triggerUpdateCheck();
-              },
-              onHaptic: () => this.onHaptic(),
-            })
-          } else if (this.updatePhase === 'available') {
-            LiquidRowPillButton({
-              text: Texts.settingsUpdNowBtn(this.env.isChinese),
-              pillStyle: PillButtonStyle.Primary,
-              onAction: () => {
-                this.openExternalUrl(
-                  this.latestDownloadUrl.length > 0 ? this.latestDownloadUrl : RELEASES_FALLBACK_URL,
-                );
-              },
-              onHaptic: () => this.onHaptic(),
-            })
-          } else {
-            LiquidRowPillButton({
-              text: Texts.commonRetry(this.env.isChinese),
-              primary: false,
-              onAction: () => {
-                this.triggerUpdateCheck();
+              onMenuAction: () => {
+                this.updateMenuOpen = !this.updateMenuOpen;
               },
               onHaptic: () => this.onHaptic(),
             })
           }
+          .bindPopup(this.updateMenuOpen, {
+            builder: this.buildUpdateChannelPopover,
+            placement: Placement.TopRight,
+            offset: { x: 0, y: -4 },
+            enableArrow: false,
+            popupColor: '#00000000',
+            backgroundBlurStyle: BlurStyle.NONE,
+            radius: 18,
+            shadow: {
+              radius: 20,
+              color: this.env.isDark ? '#80000000' : '#2E19243E',
+              offsetX: 0,
+              offsetY: 8,
+            },
+            mask: false,
+            autoCancel: true,
+            onStateChange: (e) => {
+              if (!e.isVisible) {
+                this.updateMenuOpen = false;
+              }
+            },
+          })
         }
         .width('100%')
         .constraintSize({ minHeight: 64 })
