@@ -5,7 +5,7 @@ import { stripTypeScriptTypes } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import { computePinchPanStep, computeVideoRect, mapScreenToStream, NativeTapTracker, Offset } from '../../entry/src/main/ets/v2/ui/CoordinateMapping';
 import { HINT_LOCKED } from '../../entry/src/main/ets/v2/model/Models';
-import { charToScan, desktopKeyRoute, DesktopKeyRoute, macPhysicalScan, MetaKeyCapture, OhosKeyboardType, MORPH_DRAFT_SENTINEL, MorphImeMode, Scan } from '../../entry/src/main/ets/v2/ui/KeyboardCatalog';
+import { charToScan, desktopKeyRoute, DesktopKeyRoute, hasTypingKeyboard, macPhysicalScan, MetaKeyCapture, OhosKeyboardType, MORPH_DRAFT_SENTINEL, MorphImeMode, Scan } from '../../entry/src/main/ets/v2/ui/KeyboardCatalog';
 import { encodeTouchContact } from '../../entry/src/main/ets/v2/input/TouchWire';
 
 // Run the production adapters without loading ArkUI components/decorated models in Node.
@@ -139,6 +139,25 @@ test('local owners never dispatch; hotplug resets pending/automatic IME but pres
   assert.equal(screen.morphImeMode, MorphImeMode.None);
   assert.deepEqual(syncCalls, [true]);
   assert.deepEqual(transitions, ['hide']);
+
+  syncCalls.length = 0;
+  screen.hasHardwareKeyboard = false;
+  screen.onTypingKeyboardChanged();
+  assert.deepEqual(syncCalls, [undefined]);
+});
+
+test('hasTypingKeyboard ignores built-in unknown key devices and only matches non-virtual alphabetic keyboards', () => {
+  const builtinKeys = new Map([
+    [0, device(OhosKeyboardType.Unknown, true, false)], // power/volume/fingerprint GPIO keys
+    [4, device(OhosKeyboardType.Digital, true, false)],
+    [8, device(OhosKeyboardType.Unknown, false, true)],
+    [9, { keyboardType: OhosKeyboardType.Alphabetic, hasKeyboardSource: true, hasJoystickSource: false, isVirtual: true }],
+  ]);
+  assert.equal(hasTypingKeyboard(builtinKeys), false);
+
+  const withPhysical = new Map(builtinKeys);
+  withPhysical.set(10, device(OhosKeyboardType.Alphabetic, true, false));
+  assert.equal(hasTypingKeyboard(withPhysical), true);
 });
 
 const KEYBOARD = 5;

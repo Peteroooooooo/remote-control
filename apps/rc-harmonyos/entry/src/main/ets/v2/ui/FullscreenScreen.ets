@@ -879,6 +879,8 @@ export struct FullscreenScreen {
   onTypingKeyboardChanged(): void {
     if (this.hasHardwareKeyboard) {
       this.resetAutoIme();
+    } else {
+      this.syncAutoImeSetup();
     }
   }
 

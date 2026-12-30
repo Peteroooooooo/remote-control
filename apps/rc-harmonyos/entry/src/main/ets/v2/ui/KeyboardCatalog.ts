@@ -559,8 +559,7 @@ export type InputDevices = Map<number, InputDeviceCaps>;
 
 export function hasTypingKeyboard(devices: InputDevices): boolean {
   for (const device of devices.values()) {
-    if (!device.isVirtual && (device.keyboardType === OhosKeyboardType.Alphabetic ||
-      (device.keyboardType === OhosKeyboardType.Unknown && device.hasKeyboardSource && !device.hasJoystickSource))) {
+    if (!device.isVirtual && device.keyboardType === OhosKeyboardType.Alphabetic) {
       return true;
     }
   }
