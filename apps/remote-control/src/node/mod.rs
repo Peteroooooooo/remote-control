@@ -269,6 +269,10 @@ struct St {
     hosting: Option<Hosting>,
     /// Admitted terminal streams, excluding pooled connections and idle LINGER.
     active_terms: usize,
+    /// Subset of `active_terms` running as headless trusted (`auto_accept`) streams.
+    active_headless_terms: usize,
+    /// Headless trusted (`auto_accept`) terminal streams decoupled from the exclusive desktop slot.
+    headless_terms: BTreeMap<EndpointId, (usize, Arc<std::sync::atomic::AtomicBool>)>,
     /// Service mode: when the lobby last asked for a snapshot.
     lobby_seen: Option<Instant>,
     lobby_window: Option<String>,

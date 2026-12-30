@@ -21,18 +21,36 @@ type HostingToken = Arc<std::sync::atomic::AtomicBool>;
 static ADMISSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 impl Shared {
-    pub(super) fn disconnect_hosted_device(&self, st: std::sync::MutexGuard<'_, St>, id: EndpointId) {
-        if !st.hosting.as_ref().is_some_and(|h| h.id == id) { return; }
-        self.disconnect_hosting(st, Some(id));
+    pub(super) fn disconnect_hosted_device(&self, mut st: std::sync::MutexGuard<'_, St>, id: EndpointId) {
+        let has_slot = st.hosting.as_ref().is_some_and(|h| h.id == id);
+        let headless_cut = st.headless_terms.remove(&id).map(|(_, cut)| cut);
+        if let Some(cut) = &headless_cut {
+            cut.store(true, std::sync::atomic::Ordering::SeqCst);
+            crate::sessions::close_slot(Arc::as_ptr(cut) as usize, net::CLOSE_DISCONNECTED);
+        }
+        if has_slot {
+            self.disconnect_hosting(st, Some(id));
+        } else if headless_cut.is_some() {
+            drop(st);
+            self.changed();
+        }
     }
 
     // Admission and file registration also hold st. Cut only the current slot
     // and file transfers before reopening admission; never wait for privacy here.
     pub(super) fn disconnect_hosting(&self, mut st: std::sync::MutexGuard<'_, St>, peer: Option<EndpointId>) {
-        if let Some(h) = st.hosting.take() {
+        let cut_slot = st.hosting.take().map(|h| {
             h.cut.store(true, std::sync::atomic::Ordering::SeqCst);
+            Arc::as_ptr(&h.cut) as usize
+        });
+        if peer.is_none() {
+            for (_, (_, cut)) in std::mem::take(&mut st.headless_terms) {
+                cut.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            host::close_sessions(net::CLOSE_DISCONNECTED);
+        } else if let Some(slot) = cut_slot {
+            crate::sessions::close_slot(slot, net::CLOSE_DISCONNECTED);
         }
-        host::close_sessions(net::CLOSE_DISCONNECTED);
         self.files.disconnect(peer);
         #[cfg(all(windows, win_mac_desktop))]
         let lease_id = self.privacy.active_lease_id();
@@ -69,6 +87,8 @@ impl Shared {
 pub(super) fn can_register(st: &St, device: EndpointId, token: &HostingToken) -> bool {
     st.hosting.as_ref().is_some_and(|h| {
         h.id == device && Arc::ptr_eq(&h.cut, token) && h.uses != 0 && !h.cut.load(std::sync::atomic::Ordering::SeqCst)
+    }) || st.headless_terms.get(&device).is_some_and(|(uses, cut)| {
+        Arc::ptr_eq(cut, token) && *uses != 0 && !cut.load(std::sync::atomic::Ordering::SeqCst)
     })
 }
 
@@ -190,8 +210,8 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
         }
     };
     let allow_preempt = manual_primary_request(&hello.0);
-    let (name, auto_accept, token, new_slot) = match admit_inner(
-        &sh, device, &conn, &mut send, &Msg::Waiting.encode(), Access::Desktop, allow_preempt, false,
+    let (name, auto_accept, token, new_slot, _) = match admit_inner(
+        &sh, device, &conn, &mut send, &Msg::Waiting.encode(), Access::Desktop, allow_preempt, false, false,
     ).await {
         Ok(Some(a)) => a,
         Ok(None) => return,
@@ -1024,20 +1044,38 @@ async fn evict_term(lease: &TermLease, failed: &Connection) {
     }
 }
 
-pub(super) async fn open_pooled_term_stream(
+async fn open_pooled_term_stream_ex(
     sh: &Arc<Shared>, target: EndpointId, lease: &TermLease,
-) -> Result<(Connection, iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
+) -> Result<(Connection, iroh::endpoint::SendStream, iroh::endpoint::RecvStream, bool)> {
     let mut cached = lease.0.conn.lock().await;
     if let Some(conn) = cached.as_ref().filter(|c| c.close_reason().is_none())
         && let Ok((send, recv)) = conn.open_bi().await
     {
-        return Ok((conn.clone(), send, recv));
+        return Ok((conn.clone(), send, recv, true));
     }
     *cached = None;
     let conn = dial_fresh(sh, target, term::ALPN).await?;
     let (send, recv) = conn.open_bi().await.context("open pooled term stream")?;
     *cached = Some(conn.clone());
+    Ok((conn, send, recv, false))
+}
+
+#[cfg(test)]
+pub(super) async fn open_pooled_term_stream(
+    sh: &Arc<Shared>, target: EndpointId, lease: &TermLease,
+) -> Result<(Connection, iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
+    let (conn, send, recv, _) = open_pooled_term_stream_ex(sh, target, lease).await?;
     Ok((conn, send, recv))
+}
+
+fn term_close_error(conn: &Connection) -> Option<String> {
+    match conn.close_reason() {
+        Some(iroh::endpoint::ConnectionError::ApplicationClosed(c)) => {
+            let code = c.error_code.into_inner() as u32;
+            (code != 0).then(|| crate::net::close_text(code).to_string())
+        }
+        _ => None,
+    }
 }
 
 /// Gracefully closes a local term-proxy TCP connection without triggering a Windows Winsock RST
@@ -1091,38 +1129,88 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
     open.proof.clear();
 
     let lease = term_lease(&sh, target);
-    let (conn, mut q_send, mut q_recv) = match open_pooled_term_stream(&sh, target, &lease).await {
-        Ok(x) => x,
-        Err(e) => {
+    let open_bytes = open.encode();
+    let mut active_stream = None;
+    for attempt in 0..2 {
+        let (conn, mut q_send, mut q_recv, reused) = match open_pooled_term_stream_ex(&sh, target, &lease).await {
+            Ok(x) => x,
+            Err(e) => {
+                let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
+                graceful_close_tcp(tcp_r, tcp_w, true).await;
+                return Ok(());
+            }
+        };
+        if let Err(e) = term::write_frame(&mut q_send, term::OPEN, &open_bytes).await {
+            evict_term(&lease, &conn).await;
+            if let Some(msg) = term_close_error(&conn) {
+                let _ = term::write_frame_io(&mut tcp_w, term::ERROR, msg.as_bytes()).await;
+                graceful_close_tcp(tcp_r, tcp_w, true).await;
+                return Ok(());
+            }
+            if reused && attempt == 0 {
+                continue;
+            }
             let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
             graceful_close_tcp(tcp_r, tcp_w, true).await;
             return Ok(());
         }
-    };
-    if term::write_frame(&mut q_send, term::OPEN, &open.encode()).await.is_err() {
-        // Stale pooled connection: evict and retry once on a fresh connection.
-        evict_term(&lease, &conn).await;
-        match open_pooled_term_stream(&sh, target, &lease).await {
-            Ok((c2, mut s2, r2)) => {
-                if let Err(e2) = term::write_frame(&mut s2, term::OPEN, &open.encode()).await {
-                    evict_term(&lease, &c2).await;
-                    let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e2:#}").as_bytes()).await;
+        // Wait for the host's first frame before declaring the pooled connection alive:
+        // writing a small OPEN into the local QUIC send buffer can succeed on a half-dead
+        // or idle-closed connection, only failing once we try to read the reply.
+        match term::read_frame(&mut q_recv).await {
+            Ok(Some((k, p))) => {
+                if term::write_frame_io(&mut tcp_w, k, &p).await.is_err() {
+                    let _ = q_send.reset(0u32.into());
+                    let _ = q_recv.stop(0u32.into());
+                    return Ok(());
+                }
+                active_stream = Some((conn, q_send, q_recv, k));
+                break;
+            }
+            Ok(None) => {
+                evict_term(&lease, &conn).await;
+                if let Some(msg) = term_close_error(&conn) {
+                    let _ = term::write_frame_io(&mut tcp_w, term::ERROR, msg.as_bytes()).await;
                     graceful_close_tcp(tcp_r, tcp_w, true).await;
                     return Ok(());
                 }
-                q_send = s2;
-                q_recv = r2;
+                if reused && attempt == 0 {
+                    continue;
+                }
+                let msg = crate::i18n::tr("对方结束了连接", "remote peer closed the connection");
+                let _ = term::write_frame_io(&mut tcp_w, term::ERROR, msg.as_bytes()).await;
+                graceful_close_tcp(tcp_r, tcp_w, true).await;
+                return Ok(());
             }
             Err(e) => {
+                evict_term(&lease, &conn).await;
+                if let Some(msg) = term_close_error(&conn) {
+                    let _ = term::write_frame_io(&mut tcp_w, term::ERROR, msg.as_bytes()).await;
+                    graceful_close_tcp(tcp_r, tcp_w, true).await;
+                    return Ok(());
+                }
+                if reused && attempt == 0 {
+                    continue;
+                }
                 let _ = term::write_frame_io(&mut tcp_w, term::ERROR, format!("{e:#}").as_bytes()).await;
                 graceful_close_tcp(tcp_r, tcp_w, true).await;
                 return Ok(());
             }
         }
     }
+    let Some((conn, mut q_send, mut q_recv, first_k)) = active_stream else {
+        return Ok(());
+    };
+    let mut saw_ready = first_k == term::READY;
+    let mut saw_terminal = matches!(first_k, term::EXIT | term::DONE | term::END | term::ERROR);
+    if saw_terminal {
+        let _ = q_send.finish();
+        graceful_close_tcp(tcp_r, tcp_w, true).await;
+        return Ok(());
+    }
 
     // Pump frames bidirectionally between local CLI TCP and remote QUIC bi-stream.
-    let clean_remote_eof = {
+    let remote_ended = {
         let up = async {
             loop {
                 match term::read_frame_io(&mut tcp_r).await {
@@ -1136,31 +1224,44 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
             }
         };
         let down = async {
-            let mut saw_terminal = false;
             loop {
                 match term::read_frame(&mut q_recv).await {
                     Ok(Some((k, p))) => {
+                        if k == term::READY {
+                            saw_ready = true;
+                        }
                         if matches!(k, term::EXIT | term::DONE | term::END | term::ERROR) {
                             saw_terminal = true;
                         }
                         if term::write_frame_io(&mut tcp_w, k, &p).await.is_err() {
-                            break None;
+                            break false;
                         }
                     }
-                    Ok(None) => break Some(saw_terminal),
-                    Err(_) => break None,
+                    Ok(None) | Err(_) => break true,
                 }
             }
         };
         tokio::pin!(down);
         tokio::select! {
-            client_closed = up => if client_closed { None } else { down.await },
-            clean = &mut down => clean,
+            client_closed = up => if client_closed { false } else { down.await },
+            ended = &mut down => ended,
         }
     };
-    if let Some(saw_terminal) = clean_remote_eof {
+    if remote_ended {
+        let mut client_closes_first = saw_terminal;
+        if !saw_terminal {
+            if conn.close_reason().is_some() {
+                evict_term(&lease, &conn).await;
+            }
+            if let Some(msg) = term_close_error(&conn) {
+                let _ = term::write_frame_io(&mut tcp_w, term::ERROR, msg.as_bytes()).await;
+                // During handshake (e.g. after WAITING), try_connect_pooled exits immediately on ERROR;
+                // after READY, half-close immediately so clients that don't close first never stall 5s.
+                client_closes_first = !saw_ready;
+            }
+        }
         let _ = q_send.finish();
-        graceful_close_tcp(tcp_r, tcp_w, saw_terminal).await;
+        graceful_close_tcp(tcp_r, tcp_w, client_closes_first).await;
     } else {
         // Only this stream belongs to the disconnected CLI, not the pooled connection.
         let _ = q_send.reset(0u32.into());
@@ -1214,16 +1315,23 @@ fn append_agent_audit(
 // auto-accept devices with CLOSE_BUSY.
 struct HostingUseGuard {
     sh: Arc<Shared>,
+    device: EndpointId,
     active: Arc<std::sync::atomic::AtomicUsize>,
     token: HostingToken,
     linger: bool,
+    headless: bool,
 }
 impl Drop for HostingUseGuard {
     fn drop(&mut self) {
         {
             let mut st = self.sh.st.lock().unwrap();
             st.active_terms -= 1;
-            end_use(&mut st, &self.token, self.linger);
+            if self.headless {
+                st.active_headless_terms -= 1;
+                end_headless_term(&mut st, self.device, &self.token);
+            } else {
+                end_use(&mut st, &self.token, self.linger);
+            }
         }
         self.active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         self.sh.changed();
@@ -1252,8 +1360,9 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
         }
     };
     let access = Access::terminal(open.what);
-    let (name, auto_accept, token, _) =
-        match admit_inner(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[]), access, false, open.is_elevated()).await {
+    let headless_req = open.what != term::What::Gui;
+    let (name, auto_accept, token, _, headless) =
+        match admit_inner(&sh, device, &conn, &mut send, &term::frame(term::WAITING, &[]), access, false, open.is_elevated(), headless_req).await {
             Ok(Some(a)) => a,
             Ok(None) => return,
             Err(code) => {
@@ -1271,14 +1380,16 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                         name: String,
                         auto_accept: bool,
                         token: HostingToken,
+                        headless: bool,
                         active: Arc<std::sync::atomic::AtomicUsize>| {
         active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let guard = HostingUseGuard {
-            sh: sh.clone(), active, token, linger: open.what != term::What::Shell || !auto_accept,
+            sh: sh.clone(), device, active, token, linger: open.what != term::What::Shell || !auto_accept, headless,
         };
         tokio::spawn(async move {
             let started = Instant::now();
             let what = open.what;
+            let slot = Arc::as_ptr(&guard.token) as usize;
             let ai_admin = {
                 let st = sh.st.lock().unwrap();
                 // A local downgrade may have cut this use after admission but
@@ -1287,7 +1398,7 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                     conn.close(net::CLOSE_DISCONNECTED.into(), b"permission revoked");
                     return;
                 }
-                host::track(&conn);
+                crate::sessions::track_slot(&conn, slot);
                 auto_accept && st.settings.ai_admin
             };
             log!(
@@ -1305,9 +1416,9 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
             // should keep a hosting use alive or postpone its LINGER timer.
             drop(guard);
             #[cfg(win_mac_desktop)]
-            host::untrack(&conn, &sh.privacy).await;
+            host::untrack_slot(&conn, slot, &sh.privacy).await;
             #[cfg(not(win_mac_desktop))]
-            host::remove(&conn);
+            crate::sessions::remove_slot(&conn, slot);
             if let Err(e) = &r {
                 log!("{what:?} for {name}: {e:#}");
             }
@@ -1316,7 +1427,7 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
     };
 
     // `admit_inner` already acquired the first hosting use for `open`.
-    spawn_stream(sh.clone(), conn.clone(), open, send, recv, name, auto_accept, token, active.clone());
+    spawn_stream(sh.clone(), conn.clone(), open, send, recv, name, auto_accept, token, headless, active.clone());
 
     // Keep accepting additional bi-streams on this admitted connection (pooled CLI reuse).
     // Old v1 clients close `conn` immediately after 1 stream, which terminates this loop at once.
@@ -1338,9 +1449,10 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                         if let Some(open2) = open2 {
                             // A pooled transport is not a grant. Re-read this host's
                             // saved permissions and lock policy for every new stream.
-                            let (name, auto_accept, token, _) = match admit_inner(
+                            let headless_req2 = open2.what != term::What::Gui;
+                            let (name, auto_accept, token, _, headless2) = match admit_inner(
                                 &sh, device, &conn, &mut s2, &term::frame(term::WAITING, &[]),
-                                Access::terminal(open2.what), false, open2.is_elevated(),
+                                Access::terminal(open2.what), false, open2.is_elevated(), headless_req2,
                             ).await {
                                 Ok(Some(a)) => a,
                                 Ok(None) => continue,
@@ -1349,7 +1461,7 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                                     break;
                                 }
                             };
-                            spawn_stream(sh.clone(), conn.clone(), open2, s2, r2, name, auto_accept, token, active.clone());
+                            spawn_stream(sh.clone(), conn.clone(), open2, s2, r2, name, auto_accept, token, headless2, active.clone());
                         }
                     }
                     Ok(Err(_)) => break,
@@ -1510,6 +1622,7 @@ enum Admitted {
         shown: String,
         token: HostingToken,
         new_slot: bool,
+        headless: bool,
         yielded_from: Option<EndpointId>,
         evicted: Option<(EndpointId, HostingToken)>,
     },
@@ -1530,7 +1643,8 @@ async fn admit_inner(
     access: Access,
     allow_preempt: bool,
     elevated: bool,
-) -> Result<Option<(String, bool, HostingToken, bool)>, u32> {
+    headless_term: bool,
+) -> Result<Option<(String, bool, HostingToken, bool, bool)>, u32> {
     #[cfg(win_mac_desktop)]
     let prompt;
     let desktop_shown;
@@ -1577,8 +1691,22 @@ async fn admit_inner(
         let listed = st.store.get(&device).cloned();
         let auto_accept = listed.as_ref().is_some_and(|d| d.auto_accept);
         hosting_over(&mut st);
+        // Decouple trusted headless CLI (exec / cp / shell) from the exclusive desktop slot so
+        // viewing a remote desktop on one device never blocks another trusted device's CLI.
+        if headless_term && auto_accept {
+            let token = start_headless_term(&mut st, device);
+            break 'locked Admitted::Auto {
+                shown: name,
+                token,
+                new_slot: false,
+                headless: true,
+                yielded_from: None,
+                evicted: None,
+            };
+        }
         let mut evicted = None;
         let mut yielded_from = None;
+        let slotted_terms = st.active_terms.saturating_sub(st.active_headless_terms);
         match &st.hosting {
             Some(h) if h.id != device => {
                 if can_yield_idle_hosting(h.id, h.uses, device, auto_accept, h.term_granted) {
@@ -1587,7 +1715,7 @@ async fn admit_inner(
                         yielded_from = Some(h.id);
                         st.hosting = None;
                     }
-                } else if can_preempt_active_hosting(h.id, h.uses, st.active_terms, device, auto_accept, allow_preempt) {
+                } else if can_preempt_active_hosting(h.id, h.uses, slotted_terms, device, auto_accept, allow_preempt) {
                     let old = st.hosting.take().unwrap();
                     old.cut.store(true, std::sync::atomic::Ordering::SeqCst);
                     #[cfg(win_mac_desktop)]
@@ -1612,7 +1740,7 @@ async fn admit_inner(
             if let Some(h) = st.hosting.as_mut() {
                 h.term_granted = false;
             }
-            break 'locked Admitted::Auto { shown, token, new_slot, yielded_from, evicted };
+            break 'locked Admitted::Auto { shown, token, new_slot, headless: false, yielded_from, evicted };
         }
         // Linux paired devices reach the local approval UI, not an implicit
         // grant. This branch is unreachable for a non-auto terminal.
@@ -1622,7 +1750,7 @@ async fn admit_inner(
             #[cfg(linux_desktop)]
             if access == Access::Desktop && listed.is_some() {
                 let token = start_hosting(sh, &mut st, device, &name, access);
-                return Ok(Some((name, auto_accept, token, new_slot)));
+                return Ok(Some((name, auto_accept, token, new_slot, false)));
             }
             return Err(net::CLOSE_LOCKED);
         }
@@ -1637,7 +1765,7 @@ async fn admit_inner(
                     break 'locked Admitted::AdminDenied;
                 }
                 let token = start_hosting(sh, &mut st, device, &name, access);
-                return Ok(Some((name, false, token, false)));
+                return Ok(Some((name, false, token, false, false)));
             }
             let met = st.peers.get(&device).and_then(|p| p.met).filter(|m| match m {
                 Met::Lan => sh.lan_open(&st),
@@ -1685,7 +1813,7 @@ async fn admit_inner(
             drop(_admission);
             prompt = (kind, name, visibility);
         }
-        Admitted::Auto { shown, token, new_slot, yielded_from, evicted } => {
+        Admitted::Auto { shown, token, new_slot, headless, yielded_from, evicted } => {
             if let Some(old_id) = yielded_from {
                 #[cfg(win_mac_desktop)]
                 if access == Access::Desktop {
@@ -1728,7 +1856,7 @@ async fn admit_inner(
                     return Err(net::CLOSE_DISCONNECTED);
                 }
             }
-            return Ok(Some((shown, true, token, new_slot)));
+            return Ok(Some((shown, true, token, new_slot, headless)));
         }
     }
     #[cfg(win_mac_desktop)]
@@ -1797,7 +1925,7 @@ async fn admit_inner(
                 h.term_granted = true;
             }
         }
-        Ok(Some((name, auto_accept, token, new_slot)))
+        Ok(Some((name, auto_accept, token, new_slot, false)))
     }
 }
 
@@ -1836,6 +1964,30 @@ pub(super) fn can_preempt_active_hosting(
     host_id: EndpointId, uses: u32, active_terms: usize, incoming: EndpointId, auto_accept: bool, allow_preempt: bool,
 ) -> bool {
     host_id != incoming && uses > 0 && active_terms == 0 && auto_accept && allow_preempt
+}
+
+fn start_headless_term(st: &mut St, id: EndpointId) -> HostingToken {
+    st.active_terms += 1;
+    st.active_headless_terms += 1;
+    let entry = st
+        .headless_terms
+        .entry(id)
+        .or_insert_with(|| (0, Arc::new(std::sync::atomic::AtomicBool::new(false))));
+    entry.0 += 1;
+    entry.1.clone()
+}
+
+fn end_headless_term(st: &mut St, id: EndpointId, token: &HostingToken) {
+    let remove = match st.headless_terms.get_mut(&id) {
+        Some((uses, cut)) if Arc::ptr_eq(cut, token) => {
+            *uses = uses.saturating_sub(1);
+            *uses == 0
+        }
+        _ => false,
+    };
+    if remove {
+        st.headless_terms.remove(&id);
+    }
 }
 
 fn start_hosting(_sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str, access: Access) -> HostingToken {
@@ -1918,7 +2070,7 @@ async fn stuck_disconnect_is_generation_safe_and_pooled_streams_expire_after_lin
         let mut st = node.sh.st.lock().unwrap();
         let token = start_hosting(&node.sh, &mut st, peer, "peer", Access::Command);
         active.fetch_add(1, Ordering::SeqCst);
-        HostingUseGuard { sh: node.sh.clone(), active: active.clone(), token, linger: true }
+        HostingUseGuard { sh: node.sh.clone(), device: peer, active: active.clone(), token, linger: true, headless: false }
     };
     for lobby in [false, true] {
         node.sh.st.lock().unwrap().hosting = Some(slot());
@@ -1983,6 +2135,69 @@ async fn stuck_disconnect_is_generation_safe_and_pooled_streams_expire_after_lin
         st.hosting.as_mut().unwrap().idle_since = Some(Instant::now() - TERM_LINGER);
         assert!(hosting_over(&mut st));
         assert!(st.hosting.is_none());
+    }
+    node.stop().await;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn headless_trusted_term_coexists_with_desktop_and_revokes_independently() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = std::env::temp_dir().join(format!(
+        "rc-headless-term-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n")?;
+    let mut opts = test_options();
+    opts.key = dir.join("device.key");
+    opts.lan = false;
+    let node = Node::start(opts).await?;
+    let desktop_peer = SecretKey::generate().public();
+    let cli_peer = SecretKey::generate().public();
+    let desktop_cut: HostingToken = Default::default();
+    node.sh.st.lock().unwrap().hosting = Some(Hosting {
+        id: desktop_peer,
+        name: "desktop".into(),
+        uses: 1,
+        idle_since: None,
+        term_granted: false,
+        cut: desktop_cut.clone(),
+        #[cfg(win_mac_desktop)]
+        _bar: Default::default(),
+    });
+    let active = Arc::new(AtomicUsize::new(0));
+    let cli_guard = {
+        let mut st = node.sh.st.lock().unwrap();
+        let token = start_headless_term(&mut st, cli_peer);
+        active.fetch_add(1, Ordering::SeqCst);
+        assert!(can_register(&st, cli_peer, &token));
+        assert!(can_register(&st, desktop_peer, &desktop_cut));
+        assert_eq!(st.active_terms, 1);
+        assert_eq!(st.hosting.as_ref().unwrap().id, desktop_peer);
+        assert_eq!(st.hosting.as_ref().unwrap().uses, 1);
+        HostingUseGuard { sh: node.sh.clone(), device: cli_peer, active: active.clone(), token, linger: false, headless: true }
+    };
+    let cli_tok = cli_guard.token.clone();
+    // Revoking the CLI peer must cut only its headless entry, leaving the desktop peer untouched.
+    node.sh.disconnect_hosted_device(node.sh.st.lock().unwrap(), cli_peer);
+    {
+        let st = node.sh.st.lock().unwrap();
+        assert!(cli_tok.load(Ordering::SeqCst));
+        assert!(!can_register(&st, cli_peer, &cli_tok));
+        assert!(!desktop_cut.load(Ordering::SeqCst));
+        assert_eq!(st.hosting.as_ref().unwrap().id, desktop_peer);
+        assert_eq!(st.hosting.as_ref().unwrap().uses, 1);
+    }
+    drop(cli_guard);
+    {
+        let st = node.sh.st.lock().unwrap();
+        assert_eq!(st.active_terms, 0);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(st.hosting.as_ref().unwrap().uses, 1);
     }
     node.stop().await;
     std::fs::remove_dir_all(dir)?;

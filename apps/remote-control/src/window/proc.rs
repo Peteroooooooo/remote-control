@@ -640,6 +640,15 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         }
         super::WM_APP_REVEAL => super::reveal_on_ui(hwnd),
         super::WM_APP_UNLOCK_DIALOG => super::unlock_dialog::process_on_ui(hwnd),
+        super::WM_APP_HOST_NOTICE => {
+            if let Some(msg) = win.pending_host_notice.lock().unwrap().take() {
+                super::notice::show(
+                    crate::i18n::tr("远程主机提示", "Host notice"),
+                    &msg,
+                    std::time::Duration::from_secs(4),
+                );
+            }
+        }
         WM_CLOSE | super::WM_APP_DOCK_CLOSE => {
             if msg == super::WM_APP_DOCK_CLOSE && !win.detached.take_dock_close(wparam.0) {
                 return LRESULT(0);

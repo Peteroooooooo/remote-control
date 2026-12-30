@@ -416,6 +416,8 @@ pub fn clear_vdisplay_error() {
     }
 }
 
+pub fn show_host_notice(_msg: String) {}
+
 pub fn set_no_display(on: bool) {
     let instance = current_instance();
     if instance.no_display.swap(on, Ordering::SeqCst) != on {

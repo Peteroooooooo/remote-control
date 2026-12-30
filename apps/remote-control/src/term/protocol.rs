@@ -162,10 +162,21 @@ impl ShellKind {
     }
 
     pub fn as_str(self) -> &'static str {
-        match self {
-            ShellKind::Pwsh => "pwsh",
-            ShellKind::Cmd => "cmd",
-            ShellKind::Wsl => "wsl",
+        #[cfg(windows)]
+        {
+            match self {
+                ShellKind::Pwsh => "pwsh",
+                ShellKind::Cmd => "cmd",
+                ShellKind::Wsl => "wsl",
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            match self {
+                ShellKind::Pwsh => "default",
+                ShellKind::Cmd => "sh",
+                ShellKind::Wsl => "bash",
+            }
         }
     }
 }

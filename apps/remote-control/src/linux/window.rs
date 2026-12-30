@@ -898,6 +898,8 @@ pub fn clear_vdisplay_error() {
     *current_instance().vdisp_err.lock().unwrap() = None;
 }
 
+pub fn show_host_notice(_msg: String) {}
+
 pub fn set_no_display(on: bool) {
     if current_instance().no_display.swap(on, Ordering::SeqCst) != on {
         if on {

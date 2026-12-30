@@ -199,6 +199,17 @@ pub(crate) fn invalidate_absolute_position() {
     }
 }
 
+pub fn show_host_notice(msg: String) {
+    let win = current_instance();
+    *win.pending_host_notice.lock().unwrap() = Some(msg);
+    let h = win.window.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_APP_HOST_NOTICE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 pub(crate) fn reset_pointer_and_drain(drain: impl FnOnce()) {
     let win = current_instance();
     let mut position = win.state.get().map(|s| s.last_pos.lock().unwrap());
@@ -233,6 +244,7 @@ const WM_APP_PICTURE_READY: u32 = WM_APP + 13;
 const WM_APP_GAME_MOUSE_ON: u32 = WM_APP + 14;
 const WM_APP_GAME_MOUSE_OFF: u32 = WM_APP + 15;
 const WM_APP_DOCK_CLOSE: u32 = WM_APP + 16;
+const WM_APP_HOST_NOTICE: u32 = WM_APP + 17;
 
 // Shared registered-message and profile contract with the lobby tray.
 use crate::hotkeys::win as hotkey_win;
@@ -834,6 +846,7 @@ pub struct WindowInstance {
     has_frame: AtomicBool,
     /// Callback invoked on `WM_SIZE` to wake the render thread immediately.
     resize_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pending_host_notice: Mutex<Option<String>>,
     boss_hidden: BossHiddenState,
     pub(crate) input: input::InputState,
     pub(crate) game: game_mouse::GameMouseState,
@@ -870,6 +883,7 @@ impl WindowInstance {
             preview_mode: AtomicBool::new(false),
             has_frame: AtomicBool::new(false),
             resize_wake: Mutex::new(None),
+            pending_host_notice: Mutex::new(None),
             boss_hidden: BossHiddenState::new(&local),
             input: input::InputState::new(),
             game: game_mouse::GameMouseState::new(),

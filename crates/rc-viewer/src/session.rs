@@ -2118,6 +2118,9 @@ async fn run_session(
                     (peer.vdisplay.on_vdisplay_error)();
                     cb.on_vdisplay_error(token, &message);
                 }
+                Msg::HostNotice { message } => {
+                    tracing::info!("host notice: {message}");
+                }
                 Msg::PrivacyScreenState { on, error, allowed, physical } => {
                     cb.on_privacy_screen_state(token, on, &error, allowed, physical);
                 }

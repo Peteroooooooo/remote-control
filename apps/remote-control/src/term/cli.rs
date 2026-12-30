@@ -248,6 +248,7 @@ pub fn exec_with_opts(device: &str, command: &str, opts: ExecCliOpts) -> Result<
                     timed_out = true;
                 }
                 Ok(Some((EXIT, b))) => break Fields::new(&b).u32()? as i32,
+                Ok(Some((ERROR, b))) => bail!("{}", String::from_utf8_lossy(&b)),
                 Ok(Some(_)) => {}
                 _ => bail!(
                     "{}",

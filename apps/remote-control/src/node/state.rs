@@ -671,7 +671,9 @@ pub(super) async fn housekeeping(sh: Arc<Shared>) {
             if let Some((id, cut)) = term_slot && !super::hosting::desktop_unlocked() {
                 let mut st = sh.st.lock().unwrap();
                 if st.hosting.as_ref().is_some_and(|h| h.id == id && h.term_granted && Arc::ptr_eq(&h.cut, &cut)) {
-                    if st.active_terms > 0 || st.hosting.as_ref().is_some_and(|h| h.uses == 0) {
+                    if st.active_terms.saturating_sub(st.active_headless_terms) > 0
+                        || st.hosting.as_ref().is_some_and(|h| h.uses == 0)
+                    {
                         sh.disconnect_hosted_device(st, id);
                     } else if let Some(h) = st.hosting.as_mut() {
                         h.term_granted = false;

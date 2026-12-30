@@ -76,6 +76,7 @@ impl OutputFence {
     }
     pub fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
     pub(crate) fn close(&self) { self.closed.store(true, Ordering::Release); }
+    pub fn is_closed(&self) -> bool { self.closed.load(Ordering::Acquire) }
     pub fn permits(&self, generation: u64) -> bool {
         generation & 1 == 0 && self.pending.load(Ordering::Acquire) == 0
             && !self.closed.load(Ordering::Acquire) && self.generation() == generation

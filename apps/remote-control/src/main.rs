@@ -247,8 +247,7 @@ enum Cmd {
         #[arg(long)]
         cwd: Option<String>,
         /// Target shell: default, sh or bash on Unix; pwsh, cmd or wsl on Windows.
-        #[cfg_attr(unix, arg(long, default_value = "default"))]
-        #[cfg_attr(windows, arg(long, default_value = "pwsh"))]
+        #[arg(long, default_value = "default")]
         shell: String,
         /// Read the script body from stdin (zero quoting/escaping; bypasses 12KB command-line limit).
         #[arg(long)]
