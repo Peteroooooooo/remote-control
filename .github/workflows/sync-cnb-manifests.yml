@@ -1,0 +1,40 @@
+name: Sync manifests to CNB
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          ref: release-manifests
+          path: manifests
+          persist-credentials: false
+
+      - name: Sync latest manifests to CNB
+        env:
+          TAG: latest
+          OUT_MANIFEST: manifests/latest.json
+          OUT_MACOS_MANIFEST: manifests/latest-macos.json
+          OUT_IOS_SOURCE: ""
+          CNB_REPO: peteroooooooo/remote-control
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: node .github/scripts/publish-release.mjs --sync-cnb
+
+      - name: Verify CNB latest manifests
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/latest/latest.json" -o /tmp/cnb-latest.json
+          diff -u manifests/latest.json /tmp/cnb-latest.json
+          curl -fsSL "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/latest/latest-macos.json" -o /tmp/cnb-latest-macos.json
+          diff -u manifests/latest-macos.json /tmp/cnb-latest-macos.json
