@@ -783,6 +783,7 @@ impl App {
             if self.active_group.is_some() {
                 self.active_group = None;
                 self.offline_expanded = false;
+                self.card_edit = None;
             }
             self.set_page(Page::Devices);
         }

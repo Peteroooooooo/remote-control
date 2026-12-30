@@ -146,6 +146,7 @@ pub(super) fn spawn_ctrl_read(
     rt: &tokio::runtime::Handle,
     sh: Arc<Shared>,
     frames: Arc<FrameQueue>,
+    conn: Connection,
     mut recv: RecvStream,
     clip: Option<Arc<crate::clipsync::PendingClip>>,
     info_tx: mpsc::UnboundedSender<(u32, u32, String)>,
@@ -185,6 +186,7 @@ pub(super) fn spawn_ctrl_read(
                 Msg::LockKeysReady { supported } if input => { ack.send_replace(supported); }
                 Msg::Info { width, height, encoder, streaming: s } => {
                     let _ = sh.startup.info.set(Instant::now());
+                    if let Some(report) = sh.direct_report.lock().unwrap().as_mut() { report.admit(&conn); }
                     local().popouts.store(s.detached_display_supported, Ordering::Release);
                     local().private_switch.store(s.private_primary_switch, Ordering::Release);
                     log!(

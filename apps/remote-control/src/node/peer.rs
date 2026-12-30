@@ -65,6 +65,10 @@ impl Peer {
         }
     }
 
+    pub(super) fn fresh_view_hints(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.view_hints.iter().filter(|(_, t)| t.elapsed() < VIEW_HINT_TTL).map(|(a, _)| *a)
+    }
+
     pub(super) fn on_lan(&self) -> bool {
         self.lan.is_some_and(|(_, t)| t.elapsed() < LAN_FORGET)
     }
@@ -181,6 +185,40 @@ impl Shared {
         (addrs, relays)
     }
 
+    /// Offline Meet alone appends viewer-only candidates. Keep the boundary from
+    /// this attempt: a mixed-route handshake failure can't identify the bad socket.
+    pub(super) fn meet_plan(&self, st: &St, id: &EndpointId, round: u32) -> (Vec<SocketAddr>, Vec<RelayUrl>, usize) {
+        let (mut addrs, relays) = self.dial_plan(st, id, round);
+        #[cfg(feature = "desktop")]
+        if !is_lan_temp(st, id) && let Some(addr) = self.easytier.cached_candidate(*id)
+            && !addrs.contains(&addr)
+        {
+            addrs.push(addr);
+        }
+        let hint_start = addrs.len();
+        if st.store.get(id).is_some_and(|d| !d.tell) && let Some(p) = st.peers.get(id)
+            && p.conn.as_ref().is_none_or(|c| c.close_reason().is_some())
+        {
+            for addr in p.fresh_view_hints() {
+                if !addrs.contains(&addr) { addrs.push(addr); }
+            }
+        }
+        (addrs, relays, hint_start)
+    }
+
+    pub(super) fn purge_failed_meet(&self, st: &mut St, id: &EndpointId, addrs: &[SocketAddr], hint_start: usize) -> bool {
+        let hints = &addrs[hint_start..];
+        if hints.is_empty() {
+            return self.purge_cached_addrs(st, id, Some(addrs));
+        }
+        if let Some(p) = st.peers.get_mut(id) {
+            let before = p.view_hints.len();
+            p.view_hints.retain(|(a, _)| !hints.contains(a));
+            return before != p.view_hints.len();
+        }
+        false
+    }
+
     /// Session endpoints use a fresh socket. Prefer the live path but keep
     /// distinct saved routes and the peer's advertised public fallback.
     pub(super) fn session_plan(&self, st: &St, id: &EndpointId) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
@@ -294,7 +332,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
     let mut round = 0u32;
     let mut last_refresh = None;
     'dial: loop {
-        let (addrs, relays, lan_fallback, invite, redial, no_route) = {
+        let (addrs, relays, hint_start, lan_fallback, invite, redial, no_route) = {
             let mut st = sh.st.lock().unwrap();
             if !sh.wanted(&st, &id) {
                 // LAN 消失时房间快照可能没有变化，直接沿用当前拨号任务。
@@ -317,17 +355,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
                 sh.changed();
                 return;
             }
-            let (addrs, relays) = sh.dial_plan(&st, &id, round);
-            #[cfg(feature = "desktop")]
-            let addrs = {
-                let mut addrs = addrs;
-                if !is_lan_temp(&st, &id) && let Some(addr) = sh.easytier.cached_candidate(id)
-                    && !addrs.contains(&addr)
-                {
-                    addrs.push(addr);
-                }
-                addrs
-            };
+            let (addrs, relays, hint_start) = sh.meet_plan(&st, &id, round);
             let lan_fallback = if relays.is_empty() {
                 st.peers
                     .get(&id)
@@ -342,6 +370,7 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
             (
                 addrs,
                 relays,
+                hint_start,
                 lan_fallback,
                 st.peers.get(&id).and_then(|p| {
                     let invite = rc_net::net::filter_disabled_relays(p.invite.as_deref()?, &st.settings.disabled_relay_urls());
@@ -415,10 +444,10 @@ async fn peer_loop(sh: Arc<Shared>, id: EndpointId, wake: Arc<Notify>, delay: Du
         if outcome.as_ref().is_some_and(|o| o.poisoned_addrs) {
             let mut st = sh.st.lock().unwrap();
             if st.peers.get(&id).is_some_and(|p| p.redial == redial)
-                && sh.purge_cached_addrs(&mut st, &id, Some(&addrs))
+                && sh.purge_failed_meet(&mut st, &id, &addrs, hint_start)
             {
                 log!(
-                    "{}: purged stale cached direct addresses after handshake abort (falling back without cached IPs)",
+                    "{}: discarded suspect direct candidates after handshake abort",
                     id.fmt_short()
                 );
             }

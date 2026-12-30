@@ -371,25 +371,15 @@ pub fn remember_direct_addr_with(
     classify: EgressClassifier,
 ) -> bool {
     if addr.ip().to_canonical().is_loopback() { return false; }
-    const MAX_BUCKETS: usize = 5;
-    let b = addr_bucket(addr, classify);
-    if addrs.first() == Some(&addr)
-        && addrs.iter().skip(1).all(|a| addr_bucket(*a, classify) != b)
-        && addrs.len() <= MAX_BUCKETS
-    {
-        return false;
-    }
-    addrs.retain(|a| addr_bucket(*a, classify) != b);
-    addrs.insert(0, addr);
-    addrs.truncate(MAX_BUCKETS);
+    let merged = merge_live_addrs_with(Some(addr), None, addrs, classify);
+    if *addrs == merged { return false; }
+    *addrs = merged;
     true
 }
 
-/// Records `addr` as the latest direct address for a peer, keeping at most one
-/// address per bucket (LAN IPv4, overlay IPv4, WAN IPv4, IPv6, overlay IPv6;
-/// max 5 entries, newest first). Replacing older entries in the same bucket
-/// avoids accumulating stale NAT or proxy ports across network switches while
-/// keeping overlay routes and physical LAN addresses isolated from each other.
+/// Records `addr` as the latest direct address for a peer, keeping two distinct
+/// LAN IPv4s and one address each for overlay IPv4, WAN IPv4, IPv6 and overlay
+/// IPv6 (six total, newest first). A new port replaces the old one for a LAN IP.
 /// Returns `true` if `addrs` changed.
 pub fn remember_direct_addr(addrs: &mut Vec<SocketAddr>, addr: SocketAddr) -> bool {
     remember_direct_addr_with(addrs, addr, unknown_egress)
@@ -421,12 +411,8 @@ pub fn is_connect_timeout(err: &ConnectError) -> bool {
 }
 
 /// Merges a verified live direct address and/or fresh LAN discovery address ahead
-/// of `existing` candidate addresses while preserving distinct address buckets
-/// (LAN IPv4, CGNAT/overlay IPv4, WAN IPv4, IPv6).
-///
-/// Replacing only matching buckets avoids appending stale NAT ports while ensuring
-/// a new session endpoint (on a fresh UDP port that may not match a restricted WAN
-/// NAT pinhole) still retains Overlay/IPv6/LAN fallback candidates.
+/// of `existing` candidates, with the same per-bucket limits as [`remember_direct_addr`].
+/// Earlier candidates win when addresses compete for the same slot.
 pub fn merge_live_addrs(
     live: Option<SocketAddr>,
     lan: Option<SocketAddr>,
@@ -438,29 +424,18 @@ pub fn merge_live_addrs(
 pub fn merge_live_addrs_with(
     live: Option<SocketAddr>, lan: Option<SocketAddr>, existing: &[SocketAddr], classify: EgressClassifier,
 ) -> Vec<SocketAddr> {
-    let mut out = Vec::with_capacity(4);
-    let mut buckets: Vec<AddrBucket> = Vec::with_capacity(4);
-    let mut push_primary = |addr: SocketAddr| {
-        if !out.contains(&addr) {
-            out.push(addr);
-            let b = addr_bucket(addr, classify);
-            if !buckets.contains(&b) {
-                buckets.push(b);
-            }
+    let mut out: Vec<SocketAddr> = Vec::with_capacity(6);
+    let mut counts = [0; 5];
+    for mut addr in live.into_iter().chain(lan).chain(existing.iter().copied()) {
+        addr.set_ip(addr.ip().to_canonical());
+        let bucket = addr_bucket(addr, classify);
+        let count = &mut counts[bucket as usize];
+        let limit = if bucket == AddrBucket::LanV4 { 2 } else { 1 };
+        if *count >= limit || (bucket == AddrBucket::LanV4 && out.iter().any(|a| a.ip() == addr.ip())) {
+            continue;
         }
-    };
-    if let Some(a) = live {
-        push_primary(a);
-    }
-    if let Some(a) = lan {
-        push_primary(a);
-    }
-    for &a in existing {
-        let b = addr_bucket(a, classify);
-        if !buckets.contains(&b) && !out.contains(&a) {
-            buckets.push(b);
-            out.push(a);
-        }
+        *count += 1;
+        out.push(addr);
     }
     out
 }
@@ -1275,7 +1250,7 @@ mod tests {
     }
 
     #[test]
-    fn remember_direct_addr_keeps_one_per_bucket_and_replaces_stale_ports() {
+    fn remember_direct_addr_preserves_other_buckets_and_replaces_stale_ports() {
         let lan1: SocketAddr = "192.168.1.10:50001".parse().unwrap();
         let lan2: SocketAddr = "192.168.1.10:50002".parse().unwrap();
         let proxy1: SocketAddr = "203.0.113.5:36968".parse().unwrap();
@@ -1345,7 +1320,8 @@ mod tests {
         let overlay_v6: SocketAddr = "[fd7a:115c:a1e0::5]:47820".parse().unwrap();
 
         assert_eq!(merge_live_addrs_with(Some(zt2), None, &[zt1, phys_lan], fake_classifier), [zt2, phys_lan]);
-        assert_eq!(merge_live_addrs(Some(zt2), None, &[zt1, phys_lan]), [zt2]);
+        // Without an egress classifier, these private IPv4s share the two LAN slots.
+        assert_eq!(merge_live_addrs(Some(zt2), None, &[zt1, phys_lan]), [zt2, zt1]);
         let mut addrs = Vec::new();
         assert!(remember_direct_addr_with(&mut addrs, phys_lan, fake_classifier));
         assert!(remember_direct_addr_with(&mut addrs, zt1, fake_classifier));
@@ -1361,6 +1337,30 @@ mod tests {
             vec![overlay_v6, phys_v6, wan, zt2, phys_lan],
             "overlay IPv6 gets its own slot without evicting physical IPv6 or physical LAN"
         );
+        let second_lan = "192.168.2.50:47820".parse().unwrap();
+        assert!(remember_direct_addr_with(&mut addrs, second_lan, fake_classifier));
+        assert_eq!(addrs, [second_lan, overlay_v6, phys_v6, wan, zt2, phys_lan]);
+    }
+
+    #[test]
+    fn lan_slots_follow_distinct_ips_in_recency_order() {
+        let a = "192.168.1.20:47820".parse().unwrap();
+        let b = "10.0.2.20:47820".parse().unwrap();
+        let c = "192.168.1.21:47820".parse().unwrap();
+        let mapped_a = "[::ffff:192.168.1.20]:49000".parse().unwrap();
+        let fresh_a = "192.168.1.20:49000".parse().unwrap();
+        let mut addrs = vec![a];
+        assert!(remember_direct_addr(&mut addrs, b));
+        assert_eq!(addrs, [b, a]);
+        assert!(remember_direct_addr(&mut addrs, mapped_a));
+        assert_eq!(addrs, [fresh_a, b]);
+        assert!(!remember_direct_addr(&mut addrs, mapped_a));
+        assert!(remember_direct_addr(&mut addrs, c));
+        assert_eq!(addrs, [c, fresh_a]);
+
+        // A live IP wins over a LAN announcement of its old port, not over another IP.
+        assert_eq!(merge_live_addrs(Some(mapped_a), Some(a), &[b, c]), [fresh_a, b]);
+        assert_eq!(merge_live_addrs(Some(b), Some(c), &[fresh_a]), [b, c]);
     }
 
     #[test]

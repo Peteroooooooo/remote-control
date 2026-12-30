@@ -518,6 +518,7 @@ struct Shared {
     pub(super) throttle: ThrottleArbiter,
     caps: watch::Sender<u8>,
     active_conn: Mutex<Connection>,
+    direct_report: Mutex<Option<stats::DirectReport>>,
     /// One route generation: its endpoint already carries the session's relay TCP policy.
     file_dial: Mutex<(connection::ActiveEndpoint, Vec<std::net::SocketAddr>, Vec<iroh::RelayUrl>, bool)>,
     reconnecting: AtomicBool,
