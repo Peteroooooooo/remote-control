@@ -1310,7 +1310,7 @@ impl Engine {
 
         let DisplaySpec { width, height, hz } =
             DisplaySpec::following_controller(screen_w.into(), screen_h.into(), screen_hz.into());
-        let auto_spec = VdisplaySpec { width, height, hz, dpi_percent: 100 };
+        let auto_spec = VdisplaySpec { width, height, hz, dpi_percent: 0 };
         let inner_hello = self.inner.clone();
         let target_hello = target_str.clone();
         let inner_active = self.inner.clone();
@@ -1375,7 +1375,7 @@ impl Engine {
                         width: pref.custom_w,
                         height: pref.custom_h,
                         hz: pref.custom_hz,
-                        dpi_percent: 100,
+                        dpi_percent: 0,
                     },
                     last_display_id: pref.last_display_id,
                     read_only: false,
@@ -1947,13 +1947,11 @@ impl Engine {
                 custom_hz: hz,
             });
         }
-        // Only Macs say they can switch their physical displays off.
-        let mac = self.inner.can_physical_off.load(Ordering::SeqCst);
         s.send(Msg::VirtualDisplayCreate {
             width: w,
             height: h,
             hz,
-            dpi_percent: if mac { rc_proto::proto::mac_default_dpi(w, h) } else { 100 },
+            dpi_percent: 0,
             auto: is_auto_kind,
         });
     }

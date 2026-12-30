@@ -1255,6 +1255,11 @@ impl VirtualDisplayManager {
         dpi_percent: u16,
     ) -> Result<VirtualDisplayInfo> {
         let (w, h, hz) = validate_spec(width, height, hz)?;
+        let dpi_percent = if dpi_percent == 0 {
+            crate::proto::mac_default_dpi(w, h)
+        } else {
+            dpi_percent
+        };
         let _op = self.inner.op_lock.lock().unwrap();
         if self.inner.stop.load(Ordering::Acquire) {
             bail!("虚拟屏管理器已停止");

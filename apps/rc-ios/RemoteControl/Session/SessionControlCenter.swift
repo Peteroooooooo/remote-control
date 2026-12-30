@@ -941,6 +941,7 @@ struct SessionControlCenter: View {
             displaysListCard
         } right: {
             VStack(spacing: 10) {
+                virtualRoleCard
                 displayDpiCard
                 shortcutDisplayCard
             }
@@ -1077,6 +1078,53 @@ struct SessionControlCenter: View {
                         .foregroundStyle(Theme.ControlCenter.danger)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var virtualRoleCard: some View {
+        if model.canPhysicalOff {
+            glassCard(
+                title: model.tr("虚拟屏用作", "Use Virtual Display As"),
+                meta: model.physicalOff ? model.tr("主屏", "Main Screen") : model.tr("副屏", "Second Screen"),
+                icon: "display.2",
+                tint: .cyan
+            ) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 3) {
+                        glassChip(
+                            title: model.tr("副屏", "Second Screen"),
+                            selected: !model.physicalOff
+                        ) {
+                            model.setVirtualMain(false)
+                        }
+                        glassChip(
+                            title: model.tr("主屏", "Main Screen"),
+                            selected: model.physicalOff
+                        ) {
+                            model.setVirtualMain(true)
+                        }
+                    }
+                    .padding(3)
+                    .background(Color.white.opacity(0.075), in: Capsule())
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+                            .allowsHitTesting(false)
+                    }
+                    .disabled(model.phase != .connected)
+
+                    Text(model.physicalOff
+                        ? model.tr("对方实体屏已关闭，断开连接后自动恢复。",
+                                   "Remote physical displays are off. They come back when you disconnect.")
+                        : model.tr("对方实体屏照常显示。选「主屏」会关闭实体屏，窗口都移到虚拟屏，断开后自动恢复。",
+                                   "Remote physical displays stay on. Main Screen turns them off and moves all windows over; they come back when you disconnect."))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Theme.ControlCenter.textTertiary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
