@@ -18,9 +18,7 @@
   <p>Rust &amp; iroh · Windows / macOS / Linux Cross-Control · 4K / 144 fps / 4:4:4 · Tabbed Sessions &amp; Pop-Out Windows<br />Two-Way File Transfer · Virtual &amp; Privacy Display · Xbox Gamepad &amp; Virtual KBM · Plugin/Bundled EasyTier &amp; Self-Hosted Relay</p>
   <p>
     <a href="https://github.com/Peteroooooooo/remote-control/releases/latest"><strong>Download (GitHub)</strong></a> ·
-    <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>CNB Mirror</strong></a>
-  </p>
-  <p>
+    <a href="https://cnb.cool/peteroooooooo/remote-control/-/releases"><strong>CNB Mirror</strong></a> ·
     <a href="https://peteroooooooo.github.io/remote-control/?lang=en"><strong>Live Demo →</strong></a>
   </p>
   <picture>
