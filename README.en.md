@@ -47,6 +47,37 @@
 
 ---
 
+## Performance Across Network Conditions
+
+Tested on two physical Windows machines at a uniform **1080p60 / HEVC / 20 Mbps cap**, measured via external zero-copy 60 fps capture and **optical frame-by-frame Gray-code decoding** (not in-app HUD counters). Each stage runs for 30 s, reporting **effective content FPS · freeze ratio**:
+
+| Scenario | Network Profile | Remote Control | Parsec | RustDesk | Sunshine + Moonlight |
+| --- | --- | :---: | :---: | :---: | :---: |
+| **LAN Baseline** | 0% loss (unshaped) | **57.2 fps** · 0.0% | 56.8 fps · 0.0% | 29.5 fps · 0.0% | 54.4 fps · 0.0% |
+| **Mild Weaknet** | 8 Mbps · 5% loss · 30 ms | **44.8 fps** · 4.3% | 28.5 fps · 30.7% | 27.4 fps · **1.5%** | 9.1 fps · 81.7% |
+| **Heavy Weaknet** | 6 Mbps · 10% burst loss · 40 ms | **39.5 fps** · 10.9% | 19.7 fps · 58.4% | 21.6 fps · **10.5%** | 0.3 fps · 99.3% |
+| **Cross-Border** | 6 Mbps · 5% loss · 150 ms | **42.9 fps** · **9.7%** | 20.0 fps · 50.3% | 8.2 fps · 61.8% | 0.1 fps · 99.9% |
+| **2s Hard Blackout** | 12M / 30ms with 2s full drop | **43.5 fps** · 11.6% | 36.9 fps · 15.8% | 22.1 fps · **8.1%** | 0.2 fps · 99.4% |
+| **Blackout Recovery** | Time to first frame after drop | 1.65 s | 1.12 s | **1.07 s** | No recovery |
+
+> Note: A uniform 20 Mbps cap tests adaptive congestion control when bandwidth drops suddenly. **Moonlight** targets fixed-bitrate LAN game streaming without dynamic ABR, so it stalls when link bandwidth falls below its configured bitrate (manually lowering bitrate helps). **RustDesk** was configured with `H.265` and `custom-fps=60` (observed LAN ceiling ~30 fps) and excels in low-latency freeze control and blackout recovery. Metrics measure smoothness and freeze resistance only, not VMAF/SSIM visual quality.
+
+<details>
+<summary>Test setup & parameters (single run, 2026-12-30)</summary>
+
+- **Topology**: Host (Windows + WinDivert traffic shaping) → separate physical Viewer (Windows, Intel Arc QSV 60 fps zero-copy recording, `ff_drop ≤ 3` frames across 150 s).
+- **Optical decoding**: 30 s 1080p60 GPU-rendered stress footage with a 19-cell Gray-code frame strip and sync beacon in the bottom band; overall decode rate ≥ 95.0% across all four tools.
+- **5-stage gauntlet** (`seed=20261230`, 30 s per stage):
+  - `Stage 0`: Unshaped LAN baseline
+  - `Stage 1`: 8 Mbps, 5% loss, 30 ms delay, 120 ms queue
+  - `Stage 2`: 6 Mbps, 10% burst loss (`burst=2`), 40 ms delay, 150 ms queue
+  - `Stage 3`: 6 Mbps, 5% loss, 150 ms delay, 180 ms queue
+  - `Stage 4`: 10 s (12M / 30ms / 0%) → 2 s 100% blackout → 18 s (12M / 30ms / 2%)
+
+</details>
+
+---
+
 ## Comparison
 
 | | Remote Control | RustDesk | Sunshine / Apollo + Moonlight | Parsec | UU Remote |
