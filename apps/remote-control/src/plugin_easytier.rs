@@ -66,6 +66,7 @@ const EXE: &str = "rc-easytier.exe";
 #[cfg(unix)]
 const EXE: &str = "rc-easytier";
 const PIN: &str = "verified.json";
+const MIN_PLUGIN_VERSION: &str = "0.1.6";
 pub(crate) const ROOM_READ_FAILED: &str = "已安装，房间设置读取失败";
 // Protected DACL: SYSTEM and Administrators full control, Built-in Users read-only.
 #[cfg(windows)]
@@ -717,6 +718,8 @@ impl Room {
 #[derive(Clone, Deserialize)]
 struct Asset {
     #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
     url: String,
     #[serde(default)]
     urls: Vec<String>,
@@ -739,6 +742,8 @@ impl Asset {
 #[derive(Deserialize)]
 struct Manifest {
     #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
     windows_x64: Option<Asset>,
     #[serde(default)]
     macos_arm64: Option<Asset>,
@@ -750,9 +755,53 @@ struct Manifest {
     linux_arm64: Option<Asset>,
 }
 
+fn parse_plugin_version(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim();
+    let ver = trimmed
+        .strip_prefix("rc-plugin-v")
+        .or_else(|| trimmed.strip_prefix('v'))
+        .unwrap_or(trimmed);
+    let mut parts = ver.split('.');
+    let a = parts.next()?.parse().ok()?;
+    let b = parts.next()?.parse().ok()?;
+    let c = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((a, b, c))
+}
+
+fn meets_min_version(version: Option<&str>) -> bool {
+    let Some(v) = version.and_then(parse_plugin_version) else {
+        return false;
+    };
+    let Some(min) = parse_plugin_version(MIN_PLUGIN_VERSION) else {
+        return false;
+    };
+    v >= min
+}
+
+fn plugin_is_outdated(dir: &Path) -> bool {
+    use std::io::Read;
+    if !dir.join(EXE).is_file() {
+        return false;
+    }
+    let Ok(record) = fs::File::open(dir.join(PIN)) else {
+        return false;
+    };
+    let Ok(pin) = serde_json::from_reader::<_, Asset>(record.take(4096)) else {
+        return false;
+    };
+    !meets_min_version(pin.version.as_deref())
+}
+
 fn select_asset(m: Manifest) -> Result<Asset> {
     use std::env::consts::{ARCH, OS};
-    match (OS, ARCH) {
+    ensure!(
+        meets_min_version(m.version.as_deref()),
+        "插件清单版本过旧（需要 >= {MIN_PLUGIN_VERSION}）"
+    );
+    let mut asset = match (OS, ARCH) {
         ("windows", "x86_64") => m.windows_x64,
         ("macos", "aarch64") => m.macos_arm64,
         ("macos", "x86_64") => m.macos_x64,
@@ -760,7 +809,9 @@ fn select_asset(m: Manifest) -> Result<Asset> {
         ("linux", "aarch64") => m.linux_arm64,
         _ => bail!("不支持的插件平台：{OS}/{ARCH}"),
     }
-    .with_context(|| format!("清单缺少 {OS}/{ARCH} 插件"))
+    .with_context(|| format!("清单缺少 {OS}/{ARCH} 插件"))?;
+    asset.version = m.version;
+    Ok(asset)
 }
 
 async fn fetch(client: &reqwest::Client, url: &str, limit: usize) -> Result<Vec<u8>> {
@@ -888,7 +939,11 @@ async fn download_and_commit(
         drop(file);
         fs::rename(&staging.0, &dest)?;
         // A crash before this commit leaves the new binary untrusted.
-        let pin = serde_json::to_vec(&json!({"size":asset.size,"sha256":asset.sha256}))?;
+        let pin = serde_json::to_vec(&json!({
+            "version": asset.version,
+            "size": asset.size,
+            "sha256": asset.sha256
+        }))?;
         write_private_atomic(&dest.with_file_name(PIN), &pin)
     })
     .await??;
@@ -951,6 +1006,10 @@ fn verified_image(dir: &Path, _privileged: bool) -> Result<fs::File> {
     ensure!(record.metadata()?.len() <= 4096, "校验记录过大，请重新下载插件");
     let pin: Asset = serde_json::from_reader(record.take(4096))
         .map_err(|_| anyhow!("校验记录无效，请重新下载插件"))?;
+    ensure!(
+        meets_min_version(pin.version.as_deref()),
+        "插件版本过旧，请重新下载插件"
+    );
     ensure!((1..=128 * 1024 * 1024).contains(&pin.size), "校验记录无效");
     let mut opts = fs::OpenOptions::new();
     #[cfg(windows)]
@@ -989,6 +1048,10 @@ fn verified_image(dir: &Path, privileged: bool) -> Result<fs::File> {
         .context("缺少校验记录，请重新下载插件")?;
     let pin: Asset = serde_json::from_reader(record.take(4096))
         .map_err(|_| anyhow!("校验记录无效，请重新下载插件"))?;
+    ensure!(
+        meets_min_version(pin.version.as_deref()),
+        "插件版本过旧，请重新下载插件"
+    );
     ensure!((1..=128 * 1024 * 1024).contains(&pin.size), "校验记录无效");
     let mut file = fs::OpenOptions::new()
         .read(true)
@@ -1450,7 +1513,8 @@ impl Plugin {
         room.wipe();
         save_res?;
 
-        let need_install = enabled && !dir.join(EXE).try_exists().unwrap_or(false);
+        let need_install =
+            enabled && (!dir.join(EXE).try_exists().unwrap_or(false) || plugin_is_outdated(&dir));
         let mut s = self.state.lock().unwrap();
         ensure!(!s.closed && !s.busy, "插件正忙或节点已停止");
         if !need_install {
@@ -1547,6 +1611,21 @@ async fn run(
     if let Err(e) = room.normalize() {
         room.wipe();
         return Err(e);
+    }
+    if plugin_is_outdated(dir) {
+        {
+            let mut s = shared.lock().unwrap();
+            if s.generation != epoch {
+                room.wipe();
+                return Ok("已停用");
+            }
+            s.status = "正在更新插件".into();
+        }
+        install(dir, privileged).await?;
+        if shared.lock().unwrap().generation != epoch {
+            room.wipe();
+            return Ok("已停用");
+        }
     }
     // CreateProcess can block (e.g. antivirus). Never hold the fast-path
     // mutex there. A superseded child gets no configuration, and its job dies.
@@ -1980,7 +2059,16 @@ mod tests {
         #[cfg(target_os = "macos")]
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(verified_image(&root, false).is_err(), "untracked binary");
+        assert!(!plugin_is_outdated(&root), "untracked binary is not auto-upgraded");
+        // Legacy pin without version must be rejected so auto-upgrade triggers.
         fs::write(root.join(PIN), br#"{"size":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}"#).unwrap();
+        assert!(verified_image(&root, false).is_err(), "legacy unversioned pin");
+        assert!(plugin_is_outdated(&root));
+        fs::write(root.join(PIN), br#"{"version":"0.1.5","size":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}"#).unwrap();
+        assert!(verified_image(&root, false).is_err(), "outdated pin version");
+        assert!(plugin_is_outdated(&root));
+        fs::write(root.join(PIN), br#"{"version":"0.1.7","size":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}"#).unwrap();
+        assert!(!plugin_is_outdated(&root));
         let guard = verified_image(&root, false).unwrap();
         #[cfg(windows)]
         assert!(fs::OpenOptions::new().write(true).open(&exe).is_err());
@@ -1992,7 +2080,17 @@ mod tests {
     #[test]
     fn easytier_manifest_selects_only_the_current_platform() {
         let asset = |size: usize| json!({"size": size, "sha256": ""});
+        let old: Manifest = serde_json::from_value(json!({
+            "version": "0.1.5",
+            "windows_x64": asset(1),
+            "macos_arm64": asset(2),
+            "macos_x64": asset(3),
+            "linux_x64": asset(4),
+            "linux_arm64": asset(5)
+        })).unwrap();
+        assert!(select_asset(old).is_err(), "outdated manifest rejected");
         let m = serde_json::from_value(json!({
+            "version": "0.1.7",
             "windows_x64": asset(1),
             "macos_arm64": asset(2),
             "macos_x64": asset(3),
@@ -2007,12 +2105,14 @@ mod tests {
             ("linux", "aarch64") => 5,
             _ => { assert!(select_asset(m).is_err()); return; }
         };
-        assert_eq!(select_asset(m).unwrap().size, expected);
+        let selected = select_asset(m).unwrap();
+        assert_eq!(selected.size, expected);
+        assert_eq!(selected.version.as_deref(), Some("0.1.7"));
     }
 
     #[test]
     fn easytier_manifest_missing_platform_is_an_error() {
-        let m = serde_json::from_str("{}").unwrap();
+        let m = serde_json::from_str(r#"{"version":"0.1.7"}"#).unwrap();
         let err = select_asset(m).err().expect("missing platform asset");
         assert!(err.to_string().contains(std::env::consts::ARCH));
     }
@@ -2021,6 +2121,7 @@ mod tests {
     fn easytier_manifest_checks_both_size_and_hash() {
         let data = b"abc";
         let mut a = Asset {
+            version: Some("0.1.7".into()),
             url: "https://github.com/a/b".into(),
             urls: vec![
                 "https://cnb.cool/a/b".into(),
@@ -2070,7 +2171,7 @@ mod tests {
         let pin = root.join(PIN);
         write_private_atomic(
             &pin,
-            br#"{"size":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}"#,
+            br#"{"version":"0.1.7","size":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}"#,
         )
         .unwrap();
         assert_eq!(fs::symlink_metadata(&pin).unwrap().mode() & 0o777, 0o600);

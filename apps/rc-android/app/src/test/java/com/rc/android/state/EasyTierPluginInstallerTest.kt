@@ -92,6 +92,34 @@ class EasyTierPluginInstallerTest {
         assertFalse(EasyTierPluginInstaller.installed(files))
     }
 
+    @Test fun versionGateRejectsMissingOrOutdatedPluginAndAcceptsCurrent() {
+        assertFalse(EasyTierPluginInstaller.meetsMinVersion(null))
+        assertFalse(EasyTierPluginInstaller.meetsMinVersion(""))
+        assertFalse(EasyTierPluginInstaller.meetsMinVersion("0.1.5"))
+        assertFalse(EasyTierPluginInstaller.meetsMinVersion("rc-plugin-v0.1.5"))
+        assertTrue(EasyTierPluginInstaller.meetsMinVersion("0.1.6"))
+        assertTrue(EasyTierPluginInstaller.meetsMinVersion("0.1.7"))
+        assertTrue(EasyTierPluginInstaller.meetsMinVersion("0.1.10"))
+        assertTrue(EasyTierPluginInstaller.meetsMinVersion("1.0.0"))
+
+        val files = tmp.newFolder()
+        val lib = EasyTierPluginInstaller.library(files)
+        lib.parentFile!!.mkdirs()
+        lib.writeBytes("old".toByteArray())
+        // Legacy install without version file is treated as not installed.
+        assertFalse(EasyTierPluginInstaller.installed(files))
+
+        EasyTierPluginInstaller.publish(files, "abc".byteInputStream(), digest, 3, "0.1.7")
+        try {
+            assertTrue(EasyTierPluginInstaller.installed(files))
+            assertArrayEquals("abc".toByteArray(), lib.readBytes())
+        } finally {
+            assertTrue(lib.setWritable(true))
+        }
+        EasyTierPluginInstaller.uninstall(files)
+        assertFalse(EasyTierPluginInstaller.installed(files))
+    }
+
     @Test fun candidateUrlsPreferMirrorListAndDeduplicateFallback() {
         assertEquals(
             listOf("https://cnb.cool/a/b", "https://github.com/a/b"),

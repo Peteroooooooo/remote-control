@@ -147,7 +147,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Peteroooooooo/rc-easytier-plugin
-          ref: 01dc668a9db6d6520dbc3afa4d5610a831b8a781
+          ref: 6a91ec2df6d4dc650f54d8b732b6865e68f00459 # rc-plugin-v0.1.7
           path: .easytier-src
           persist-credentials: false
 

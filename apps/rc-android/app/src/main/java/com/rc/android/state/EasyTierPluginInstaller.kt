@@ -17,10 +17,31 @@ internal object EasyTierPluginInstaller {
         "https://cnb.cool/peteroooooooo/rc-easytier-plugin/-/releases/download/latest/manifest.json",
         "https://github.com/Peteroooooooo/rc-easytier-plugin/releases/latest/download/manifest.json",
     )
+    internal const val MIN_PLUGIN_VERSION = "0.1.6"
     private const val MAX_LIBRARY = 128L * 1024 * 1024
     fun library(files: File) = File(files, "easytier/librc_easytier.so")
+    private fun versionFile(files: File) = File(files, "easytier/version")
 
-    fun installed(files: File) = library(files).isFile
+    internal fun meetsMinVersion(version: String?, min: String = MIN_PLUGIN_VERSION): Boolean {
+        fun parse(raw: String?): List<Int>? {
+            val parts = raw?.trim()?.removePrefix("rc-plugin-v")?.removePrefix("v")?.split('.') ?: return null
+            if (parts.size != 3) return null
+            return parts.map { it.toIntOrNull()?.takeIf { n -> n >= 0 } ?: return null }
+        }
+        val current = parse(version) ?: return false
+        val target = parse(min) ?: return false
+        for (i in 0 until 3) {
+            if (current[i] != target[i]) return current[i] > target[i]
+        }
+        return true
+    }
+
+    fun installed(files: File): Boolean {
+        if (!library(files).isFile) return false
+        val vf = versionFile(files)
+        if (!vf.isFile) return false
+        return meetsMinVersion(runCatching { vf.readText().trim() }.getOrNull())
+    }
 
     private fun <T> download(url: URL, read: (InputStream) -> T): T {
         var current = url
@@ -64,7 +85,7 @@ internal object EasyTierPluginInstaller {
         return candidateUrls(urls, fallback)
     }
 
-    private fun fetchManifestEntry(): JSONObject {
+    private fun fetchManifestEntry(): Pair<String, JSONObject> {
         var lastError: Exception? = null
         for (manifestUrl in MANIFESTS) {
             try {
@@ -77,7 +98,10 @@ internal object EasyTierPluginInstaller {
                         require(out.size() + n <= 65536)
                         out.write(chunk, 0, n)
                     }
-                    JSONObject(out.toString("UTF-8")).getJSONObject("android_arm64")
+                    val manifest = JSONObject(out.toString("UTF-8"))
+                    val version = manifest.optString("version", "").trim()
+                    require(meetsMinVersion(version)) { "Plugin version $version below $MIN_PLUGIN_VERSION" }
+                    version to manifest.getJSONObject("android_arm64")
                 }
             } catch (e: Exception) {
                 lastError = e
@@ -88,11 +112,12 @@ internal object EasyTierPluginInstaller {
 
     @Synchronized fun install(files: File) {
         require(!installed(files))
-        val entry = fetchManifestEntry()
+        val (version, entry) = fetchManifestEntry()
         installFromUrls(
             files, entry.getLong("size"), entry.getString("sha256"),
             extractCandidateUrls(entry, "gzip_urls"),
             extractCandidateUrls(entry, "urls", entry.optString("url", "")),
+            version,
             ::download,
         )
     }
@@ -103,6 +128,7 @@ internal object EasyTierPluginInstaller {
         digest: String,
         gzipUrls: List<String>,
         rawUrls: List<String>,
+        version: String = MIN_PLUGIN_VERSION,
         fetch: (URL, (InputStream) -> Unit) -> Unit,
     ) {
         var lastError: Exception? = null
@@ -112,9 +138,9 @@ internal object EasyTierPluginInstaller {
                     fetch(URL(url)) { stream ->
                         // The manifest pins the library bytes, regardless of transport encoding.
                         if (compressed) {
-                            GZIPInputStream(stream, 32768).use { publish(files, it, digest, size) }
+                            GZIPInputStream(stream, 32768).use { publish(files, it, digest, size, version) }
                         } else {
-                            publish(files, stream, digest, size)
+                            publish(files, stream, digest, size, version)
                         }
                     }
                     return
@@ -126,8 +152,15 @@ internal object EasyTierPluginInstaller {
         throw lastError ?: IOException("Missing plugin download URL")
     }
 
-    internal fun publish(files: File, src: InputStream, digest: String, size: Long) {
+    internal fun publish(
+        files: File,
+        src: InputStream,
+        digest: String,
+        size: Long,
+        version: String = MIN_PLUGIN_VERSION,
+    ) {
         require(size in 1..MAX_LIBRARY && digest.matches(Regex("[0-9a-fA-F]{64}")))
+        require(meetsMinVersion(version))
         val dest = library(files).toPath()
         val dir = Files.createDirectories(dest.parent)
         val tmp = Files.createTempFile(dir, "room-", ".tmp")
@@ -148,9 +181,17 @@ internal object EasyTierPluginInstaller {
                 out.fd.sync()
             }
             check(tmp.toFile().setReadable(true, false) && tmp.toFile().setReadOnly())
-            Files.move(tmp, dest, StandardCopyOption.ATOMIC_MOVE)
+            Files.move(tmp, dest, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            val vTmp = Files.createTempFile(dir, "ver-", ".tmp")
+            try {
+                vTmp.toFile().writeText(version.trim())
+                Files.move(vTmp, versionFile(files).toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } finally { Files.deleteIfExists(vTmp) }
         } finally { Files.deleteIfExists(tmp) }
     }
 
-    @Synchronized fun uninstall(files: File) { Files.deleteIfExists(library(files).toPath()) }
+    @Synchronized fun uninstall(files: File) {
+        Files.deleteIfExists(library(files).toPath())
+        Files.deleteIfExists(versionFile(files).toPath())
+    }
 }

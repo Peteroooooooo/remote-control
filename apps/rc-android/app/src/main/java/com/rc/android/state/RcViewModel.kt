@@ -1068,10 +1068,14 @@ class RcViewModel : ViewModel(), NativeCallback {
                 null
             }
             val installed = EasyTierPluginInstaller.installed(appCtx.filesDir)
-            val enabled = installed && saved != null && sp.getBoolean("et_enabled", false)
+            val wantEnabled = saved != null && sp.getBoolean("et_enabled", false)
+            val enabled = installed && wantEnabled
             val active = enabled && RcNative.setEasyTier(saved!!.toRoomJson().toString())
             if (!enabled) RcNative.setEasyTier("")
             _ui.update { it.copy(easyTier = it.easyTier.copy(installed = installed, enabled = active, room = saved)) }
+            if (wantEnabled && !installed && EasyTierPluginInstaller.library(appCtx.filesDir).isFile) {
+                autoUpgradeRoomPlugin(appCtx, saved!!)
+            }
             RcNative.setSelfForm(selfForm)
             refreshAudioDeviceRate()
             // Only the fingerprint predates nativeInit. Never publish a pre-init snapshot.
@@ -1442,6 +1446,21 @@ class RcViewModel : ViewModel(), NativeCallback {
     }
 
     fun decodeRoom(code: String) = RcNative.rooms.decode(code)
+
+    private fun autoUpgradeRoomPlugin(ctx: Context, room: EasyTierRoom) {
+        _ui.update { it.copy(easyTier = it.easyTier.copy(op = EasyTierOp.Installing, error = null)) }
+        viewModelScope.launch(lifecycleDispatcher) {
+            try {
+                withContext(Dispatchers.IO) { EasyTierPluginInstaller.install(ctx.filesDir) }
+                val active = RcNative.setEasyTier(room.toRoomJson().toString())
+                val installed = EasyTierPluginInstaller.installed(ctx.filesDir)
+                _ui.update { it.copy(easyTier = it.easyTier.copy(installed = installed, enabled = active, op = EasyTierOp.Idle)) }
+            } catch (_: Exception) {
+                val installed = EasyTierPluginInstaller.installed(ctx.filesDir)
+                _ui.update { it.copy(easyTier = it.easyTier.copy(installed = installed, enabled = false, op = EasyTierOp.Idle)) }
+            }
+        }
+    }
 
     fun saveRoom(room: EasyTierRoom?, enable: Boolean): Boolean {
         val code = room?.toRoomJson()?.toString()
