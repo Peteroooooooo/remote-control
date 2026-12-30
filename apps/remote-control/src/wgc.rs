@@ -37,11 +37,18 @@ use windows::{
         Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, GENERIC_ALL, HANDLE, HWND, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Graphics::{
             Direct3D11::{
-                D3D11_FENCE_FLAG_SHARED, D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
-                D3D11_TEXTURE2D_DESC, ID3D11Device1, ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D,
+                D3D11_BIND_UNORDERED_ACCESS, D3D11_CPU_ACCESS_READ, D3D11_FENCE_FLAG_SHARED, D3D11_MAP_READ,
+                D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
+                D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+                ID3D11ComputeShader, ID3D11Device1, ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence,
+                ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
             },
             Dxgi::{
-                Common::DXGI_FORMAT_R16G16B16A16_FLOAT, CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, DXGI_SHARED_RESOURCE_READ,
+                Common::{
+                    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC,
+                },
+                CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, DXGI_SHARED_RESOURCE_READ,
                 DXGI_SHARED_RESOURCE_WRITE, IDXGIDevice, IDXGIFactory1, IDXGIKeyedMutex, IDXGIOutput1,
                 IDXGIResource1,
             },
@@ -57,7 +64,7 @@ use windows::{
             },
         },
     },
-    core::{Interface, PCWSTR},
+    core::{Interface, PCWSTR, s},
 };
 
 use crate::{capture::Grab, gpu::Gpu, log, term_proc};
@@ -98,6 +105,226 @@ fn empty_item() -> anyhow::Error {
     anyhow!("WGC item has zero size").context(Unavailable)
 }
 
+const STABILIZE_HLSL: &str = r#"
+Texture2D<float4> snapshot : register(t0);
+Texture2D<float4> live : register(t1);
+RWTexture2D<uint> bad : register(u0);
+groupshared uint failed;
+
+void check(uint3 p, uint i, bool require_opaque) {
+    if (i == 0) failed = 0;
+    GroupMemoryBarrierWithGroupSync();
+    uint w, h;
+    snapshot.GetDimensions(w, h);
+    if (p.x < w && p.y < h) {
+        float4 v = snapshot[p.xy];
+        // A composed SDR monitor is opaque; a partly cleared tile can
+        // otherwise look unchanged on both reads while DWM is mid-clear.
+        if ((require_opaque && v.a < 1.0) || any(v != live[p.xy])) {
+            InterlockedOr(failed, 1);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (i == 0 && failed != 0) InterlockedOr(bad[uint2(0, 0)], 1);
+}
+
+[numthreads(16, 16, 1)]
+void main_opaque(uint3 p : SV_DispatchThreadID, uint i : SV_GroupIndex) {
+    check(p, i, true);
+}
+
+[numthreads(16, 16, 1)]
+void main_diff(uint3 p : SV_DispatchThreadID, uint i : SV_GroupIndex) {
+    check(p, i, false);
+}
+"#;
+
+/// Paravirtualized (Hyper-V GPU-P) WGC frames can still be mid-write by DWM
+/// when `FrameArrived` fires because cross-process implicit WDDM sync is not
+/// serialized across the host vGPU bridge. Hold the same `Direct3D11CaptureFrame`
+/// open, snapshot it to a private texture, and verify on-GPU that the live WGC
+/// surface matches before handing the snapshot downstream. Bare-metal GPUs
+/// never instantiate this type.
+struct FrameStabilizer {
+    snapshot: ID3D11Texture2D,
+    snapshot_srv: ID3D11ShaderResourceView,
+    shader: ID3D11ComputeShader,
+    flag: ID3D11Texture2D,
+    flag_uav: ID3D11UnorderedAccessView,
+    readback: ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    head_start: Duration,
+    verify_gap: Duration,
+    retried_frames: std::cell::Cell<u64>,
+    dropped: std::cell::Cell<u64>,
+    consecutive_drops: std::cell::Cell<u32>,
+}
+
+const GPUP_HEAD_START: Duration = Duration::from_micros(2600);
+const GPUP_VERIFY_GAP: Duration = Duration::from_micros(1700);
+const GPUP_MAX_ATTEMPTS: u32 = 3;
+const GPUP_MAX_CONSECUTIVE_DROPS: u32 = 30;
+
+enum StabilizeOutcome<'a> {
+    Stable(&'a ID3D11Texture2D),
+    Unstable,
+    Mismatch,
+}
+
+fn should_log_count(n: u64) -> bool {
+    n.is_power_of_two() || n % 100 == 0
+}
+
+impl FrameStabilizer {
+    fn new(gpu: &Gpu, width: u32, height: u32, fp16: bool, require_opaque: bool) -> Result<Self> {
+        Self::with_delays(gpu, width, height, fp16, require_opaque, GPUP_HEAD_START, GPUP_VERIFY_GAP)
+    }
+
+    fn with_delays(
+        gpu: &Gpu,
+        width: u32,
+        height: u32,
+        fp16: bool,
+        require_opaque: bool,
+        head_start: Duration,
+        verify_gap: Duration,
+    ) -> Result<Self> {
+        let (snapshot, format) = if fp16 {
+            (crate::capture::fp16_texture(gpu, width, height, 0)?, DXGI_FORMAT_R16G16B16A16_FLOAT)
+        } else {
+            (crate::capture::bgra_texture(gpu, width, height, 0)?, DXGI_FORMAT_B8G8R8A8_UNORM)
+        };
+        let mut snapshot_srv = None;
+        unsafe { gpu.device.CreateShaderResourceView(&snapshot, None, Some(&mut snapshot_srv))? };
+        let snapshot_srv = snapshot_srv.context("WGC stabilizer snapshot SRV")?;
+
+        let entry = if require_opaque { s!("main_opaque") } else { s!("main_diff") };
+        let bytes = crate::gpu::compile_hlsl(STABILIZE_HLSL, entry, s!("cs_5_0"))?;
+        let mut shader = None;
+        unsafe { gpu.device.CreateComputeShader(&bytes, None, Some(&mut shader))? };
+        let shader = shader.context("WGC stabilizer compute shader")?;
+
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 1,
+            Height: 1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R32_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+            ..Default::default()
+        };
+        let mut flag = None;
+        let mut flag_uav = None;
+        let mut readback = None;
+        unsafe {
+            gpu.device.CreateTexture2D(&desc, None, Some(&mut flag))?;
+            let flag = flag.context("WGC stabilizer flag texture")?;
+            gpu.device.CreateUnorderedAccessView(&flag, None, Some(&mut flag_uav))?;
+            let staging = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..desc
+            };
+            gpu.device.CreateTexture2D(&staging, None, Some(&mut readback))?;
+            Ok(Self {
+                snapshot,
+                snapshot_srv,
+                shader,
+                flag,
+                flag_uav: flag_uav.context("WGC stabilizer flag UAV")?,
+                readback: readback.context("WGC stabilizer readback")?,
+                width,
+                height,
+                format,
+                head_start,
+                verify_gap,
+                retried_frames: std::cell::Cell::new(0),
+                dropped: std::cell::Cell::new(0),
+                consecutive_drops: std::cell::Cell::new(0),
+            })
+        }
+    }
+
+    fn matches(&self, gpu: &Gpu, live_srv: &ID3D11ShaderResourceView) -> Result<bool> {
+        let c = &gpu.ctx;
+        unsafe {
+            c.ClearUnorderedAccessViewUint(&self.flag_uav, &[0; 4]);
+            c.CSSetShader(&self.shader, None);
+            c.CSSetShaderResources(0, Some(&[Some(self.snapshot_srv.clone()), Some(live_srv.clone())]));
+            c.CSSetUnorderedAccessViews(0, 1, Some(&Some(self.flag_uav.clone())), None);
+            c.Dispatch(self.width.div_ceil(16), self.height.div_ceil(16), 1);
+            // Always unbind the live WGC surface view before returning so `frame.Close()`
+            // never races with a lingering SRV binding.
+            c.CSSetShaderResources(0, Some(&[None, None]));
+            c.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+            c.CSSetShader(None, None);
+            c.CopyResource(&self.readback, &self.flag);
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            c.Map(&self.readback, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+            let bad = *map.pData.cast::<u32>();
+            c.Unmap(&self.readback, 0);
+            Ok(bad == 0)
+        }
+    }
+
+    fn stabilize(&self, gpu: &Gpu, src: &ID3D11Texture2D, received: Instant) -> Result<StabilizeOutcome<'_>> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { src.GetDesc(&mut desc) };
+        if desc.Format != self.format
+            || desc.Width != self.width
+            || desc.Height != self.height
+            || desc.ArraySize != 1
+            || desc.MipLevels != 1
+            || desc.SampleDesc.Count != 1
+        {
+            return Ok(StabilizeOutcome::Mismatch);
+        }
+        let mut live_srv = None;
+        unsafe { gpu.device.CreateShaderResourceView(src, None, Some(&mut live_srv))? };
+        let live_srv = live_srv.context("WGC live surface SRV")?;
+
+        if let Some(wait) = self.head_start.checked_sub(received.elapsed()) {
+            std::thread::sleep(wait);
+        }
+        for attempt in 0..GPUP_MAX_ATTEMPTS {
+            unsafe {
+                gpu.ctx.CopyResource(&self.snapshot, src);
+                gpu.ctx.Flush();
+            }
+            if !self.verify_gap.is_zero() {
+                std::thread::sleep(self.verify_gap);
+            }
+            if self.matches(gpu, &live_srv)? {
+                self.consecutive_drops.set(0);
+                if attempt > 0 {
+                    let n = self.retried_frames.get() + 1;
+                    self.retried_frames.set(n);
+                    if should_log_count(n) {
+                        log!("wgc: paravirtualized frame stabilized after {attempt} retry(s) (retried_frames={n})");
+                    }
+                }
+                return Ok(StabilizeOutcome::Stable(&self.snapshot));
+            }
+        }
+        let n = self.dropped.get() + 1;
+        self.dropped.set(n);
+        let consec = self.consecutive_drops.get() + 1;
+        self.consecutive_drops.set(consec);
+        if should_log_count(n) {
+            log!("wgc: dropped unstable paravirtualized frame after {GPUP_MAX_ATTEMPTS} attempts (total dropped={n}, consecutive={consec})");
+        }
+        if consec >= GPUP_MAX_CONSECUTIVE_DROPS {
+            self.consecutive_drops.set(0);
+            return Ok(StabilizeOutcome::Mismatch);
+        }
+        Ok(StabilizeOutcome::Unstable)
+    }
+}
+
 pub struct Wgc {
     item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
@@ -106,6 +333,7 @@ pub struct Wgc {
     arrived: Arc<Event>,
     closed: Arc<AtomicBool>,
     closed_token: i64,
+    stabilizer: Option<FrameStabilizer>,
     pub width: u32,
     pub height: u32,
     pub fp16: bool,
@@ -142,7 +370,7 @@ impl Wgc {
     pub fn start(gpu: &Gpu, monitor: HMONITOR, want_fp16: bool) -> Result<Wgc> {
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().context("WGC")?;
         let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor) }.context("CreateForMonitor")?;
-        Self::start_item(gpu, item, want_fp16)
+        Self::start_item(gpu, item, want_fp16, false)
     }
 
     /// Captures a single top-level window `hwnd` onto `gpu`'s device via WGC
@@ -150,10 +378,10 @@ impl Wgc {
     pub fn start_window(gpu: &Gpu, hwnd: HWND) -> Result<Wgc> {
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().context("WGC")?;
         let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }.context("CreateForWindow")?;
-        Self::start_item(gpu, item, false)
+        Self::start_item(gpu, item, false, true)
     }
 
-    fn start_item(gpu: &Gpu, item: GraphicsCaptureItem, want_fp16: bool) -> Result<Wgc> {
+    fn start_item(gpu: &Gpu, item: GraphicsCaptureItem, want_fp16: bool, is_window: bool) -> Result<Wgc> {
         let size = item.Size().context("item-size")?;
         if size.Width <= 0 || size.Height <= 0 {
             return Err(empty_item());
@@ -161,11 +389,12 @@ impl Wgc {
         let dxgi: IDXGIDevice = gpu.device.cast().context("DXGI-device")?;
         let d3d: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
             .context("D3D-device")?.cast().context("D3D-device")?;
+        let pool_buffers = if gpu.is_paravirtualized { 3 } else { 2 };
         let (pool, fp16) = if want_fp16 {
             match Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &d3d,
                 DirectXPixelFormat::R16G16B16A16Float,
-                2,
+                pool_buffers,
                 size,
             ) {
                 Ok(p) => (p, true),
@@ -174,7 +403,7 @@ impl Wgc {
                     Direct3D11CaptureFramePool::CreateFreeThreaded(
                         &d3d,
                         DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        2,
+                        pool_buffers,
                         size,
                     ).context("frame-pool-bgra")?,
                     false,
@@ -185,7 +414,7 @@ impl Wgc {
                 Direct3D11CaptureFramePool::CreateFreeThreaded(
                     &d3d,
                     DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    2,
+                    pool_buffers,
                     size,
                 ).context("frame-pool-bgra")?,
                 false,
@@ -215,6 +444,27 @@ impl Wgc {
             }
             Ok(())
         })).context("Closed")?;
+        let width = size.Width as u32;
+        let height = size.Height as u32;
+        let stabilizer = if gpu.is_paravirtualized {
+            let require_opaque = !fp16 && !is_window;
+            match FrameStabilizer::new(gpu, width, height, fp16, require_opaque) {
+                Ok(s) => {
+                    log!(
+                        "wgc: paravirtualized GPU ({}) detected; enabling same-frame stability check ({width}x{height}, {}, opaque={require_opaque})",
+                        gpu.name,
+                        if fp16 { "FP16" } else { "BGRA8" },
+                    );
+                    Some(s)
+                }
+                Err(e) => {
+                    log!("wgc: paravirtualized stability check unavailable ({e:#}); continuing without it");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         if let Err(e) = session.StartCapture() {
             let _ = item.RemoveClosed(closed_token);
             return Err(e).context("StartCapture");
@@ -226,8 +476,9 @@ impl Wgc {
             arrived,
             closed,
             closed_token,
-            width: size.Width as u32,
-            height: size.Height as u32,
+            stabilizer,
+            width,
+            height,
             fp16,
         })
     }
@@ -246,7 +497,7 @@ impl Wgc {
     }
 
     /// Waits up to `timeout_ms` for a new frame and passes its texture to `on_frame`.
-    fn grab_with(&self, timeout_ms: u32, on_frame: impl FnOnce(&ID3D11Texture2D) -> Result<()>) -> Result<Grab> {
+    fn grab_with(&self, gpu: &Gpu, timeout_ms: u32, on_frame: impl FnOnce(&ID3D11Texture2D) -> Result<()>) -> Result<Grab> {
         if self.closed.load(Ordering::SeqCst) {
             return Ok(Grab::Lost);
         }
@@ -261,25 +512,44 @@ impl Wgc {
             f = self.newest()?;
         }
         let Some(frame) = f else { return Ok(Grab::Timeout) };
+        let received = Instant::now();
         let at = qpc();
         let s = frame.ContentSize()?;
-        let r = if (s.Width as u32, s.Height as u32) != (self.width, self.height) {
-            Ok(Grab::Lost)
-        } else {
-            (|| {
+        if (s.Width as u32, s.Height as u32) != (self.width, self.height) {
+            let _ = frame.Close();
+            return Ok(Grab::Lost);
+        }
+        if let Some(stab) = &self.stabilizer {
+            let stabilized = (|| -> Result<StabilizeOutcome<'_>> {
                 let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
                 let tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
-                on_frame(&tex)?;
-                Ok(Grab::New { present_qpc: at })
-            })()
-        };
+                stab.stabilize(gpu, &tex, received)
+            })();
+            // Release the WGC pool buffer before downstream copy/ring work since
+            // `on_frame` consumes our private `snapshot` texture.
+            let _ = frame.Close();
+            return match stabilized? {
+                StabilizeOutcome::Stable(snapshot) => {
+                    on_frame(snapshot)?;
+                    Ok(Grab::New { present_qpc: at })
+                }
+                StabilizeOutcome::Unstable => Ok(Grab::Timeout),
+                StabilizeOutcome::Mismatch => Ok(Grab::Lost),
+            };
+        }
+        let r = (|| {
+            let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+            let tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
+            on_frame(&tex)?;
+            Ok(Grab::New { present_qpc: at })
+        })();
         let _ = frame.Close();
         r
     }
 
     /// Waits up to `timeout_ms` for a new frame and copies it into `image`.
     pub fn grab(&self, gpu: &Gpu, image: &ID3D11Texture2D, timeout_ms: u32) -> Result<Grab> {
-        self.grab_with(timeout_ms, |tex| {
+        self.grab_with(gpu, timeout_ms, |tex| {
             unsafe { gpu.ctx.CopyResource(image, tex); gpu.ctx.Flush() };
             Ok(())
         })
@@ -703,7 +973,7 @@ fn serve_target(
         let active = wgc.as_ref().expect("active while unpaused");
         let mut sent_slot = None;
         let mut fence_error = None;
-        let at = match active.grab_with(COMMAND_POLL_MS, |tex| {
+        let at = match active.grab_with(g, COMMAND_POLL_MS, |tex| {
             if let Some(f) = fences.as_mut() {
                 let completed = unsafe { f.cons.GetCompletedValue() };
                 if let Some(slot) = (0..RING).map(|k| (next + k) % RING)
@@ -1256,5 +1526,75 @@ mod tests {
             drain_agent_cmds([AgentCmd::Open("d1".into()), AgentCmd::Pause, AgentCmd::Open("d2".into())]),
             (Some("d2".into()), false, None)
         );
+    }
+
+    #[test]
+    fn frame_stabilizer_accepts_stable_opaque_and_rejects_cleared_sdr_frames() -> anyhow::Result<()> {
+        use super::{Duration, FrameStabilizer, GPUP_MAX_CONSECUTIVE_DROPS, Gpu, Instant, StabilizeOutcome};
+        let gpu = Gpu::warp()?;
+        assert!(!gpu.is_paravirtualized);
+
+        let tex = crate::capture::bgra_texture(&gpu, 32, 32, 0)?;
+        let mut rtv = None;
+        unsafe { gpu.device.CreateRenderTargetView(&tex, None, Some(&mut rtv))? };
+        let rtv = rtv.unwrap();
+
+        let opaque = FrameStabilizer::with_delays(&gpu, 32, 32, false, true, Duration::ZERO, Duration::ZERO)?;
+        unsafe {
+            gpu.ctx.ClearRenderTargetView(&rtv, &[0.2, 0.4, 0.6, 1.0]);
+            gpu.ctx.Flush();
+        }
+        assert!(matches!(opaque.stabilize(&gpu, &tex, Instant::now())?, StabilizeOutcome::Stable(_)));
+        assert_eq!((opaque.retried_frames.get(), opaque.dropped.get()), (0, 0));
+
+        // Partly/fully cleared SDR surface (alpha < 1.0) must be rejected in opaque mode.
+        unsafe {
+            gpu.ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
+            gpu.ctx.Flush();
+        }
+        assert!(matches!(opaque.stabilize(&gpu, &tex, Instant::now())?, StabilizeOutcome::Unstable));
+        assert_eq!(opaque.dropped.get(), 1);
+
+        // Consecutive unstable frames past the threshold must escalate to Mismatch (Grab::Lost)
+        // so the capture session rebuilds instead of freezing forever on Grab::Timeout.
+        for _ in 1..GPUP_MAX_CONSECUTIVE_DROPS - 1 {
+            assert!(matches!(opaque.stabilize(&gpu, &tex, Instant::now())?, StabilizeOutcome::Unstable));
+        }
+        assert!(matches!(opaque.stabilize(&gpu, &tex, Instant::now())?, StabilizeOutcome::Mismatch));
+
+        // Window capture mode (`require_opaque = false`) allows alpha < 1.0 when stable.
+        let window_mode = FrameStabilizer::with_delays(&gpu, 32, 32, false, false, Duration::ZERO, Duration::ZERO)?;
+        assert!(matches!(window_mode.stabilize(&gpu, &tex, Instant::now())?, StabilizeOutcome::Stable(_)));
+        assert_eq!(window_mode.dropped.get(), 0);
+
+        // Size mismatch must return Mismatch (Grab::Lost) instead of Timeout or UB CopyResource.
+        let wrong_size = crate::capture::bgra_texture(&gpu, 16, 16, 0)?;
+        assert!(matches!(opaque.stabilize(&gpu, &wrong_size, Instant::now())?, StabilizeOutcome::Mismatch));
+        Ok(())
+    }
+
+    #[test]
+    fn frame_stabilizer_supports_fp16_surfaces() -> anyhow::Result<()> {
+        use super::{Duration, FrameStabilizer, Gpu, Instant, StabilizeOutcome};
+        let gpu = Gpu::warp()?;
+        let tex = crate::capture::fp16_texture(&gpu, 32, 32, 0)?;
+        let mut rtv = None;
+        unsafe { gpu.device.CreateRenderTargetView(&tex, None, Some(&mut rtv))? };
+        let rtv = rtv.unwrap();
+        unsafe {
+            gpu.ctx.ClearRenderTargetView(&rtv, &[0.5, 1.2, 0.25, 1.0]);
+            gpu.ctx.Flush();
+        }
+        let stab = FrameStabilizer::with_delays(&gpu, 32, 32, true, false, Duration::ZERO, Duration::ZERO)?;
+        assert!(matches!(stab.stabilize(&gpu, &tex, Instant::now())?, StabilizeOutcome::Stable(_)));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a physical non-paravirtualized GPU"]
+    fn physical_adapter_is_not_paravirtualized() -> anyhow::Result<()> {
+        let gpu = super::Gpu::default_adapter()?;
+        assert!(!gpu.is_paravirtualized, "physical adapter {} falsely marked paravirtualized", gpu.name);
+        Ok(())
     }
 }

@@ -63,6 +63,69 @@ pub(crate) fn route_rejected(err: &anyhow::Error) -> bool {
         Some(E_FAIL | E_INVALIDARG | E_NOINTERFACE | E_NOTIMPL | DXGI_ERROR_INVALID_CALL | DXGI_ERROR_UNSUPPORTED))
 }
 
+#[repr(C)]
+struct D3dkmtOpenAdapterFromLuid {
+    adapter_luid: LUID,
+    h_adapter: u32,
+}
+
+#[repr(C)]
+struct D3dkmtQueryAdapterInfo {
+    h_adapter: u32,
+    info_type: u32,
+    private_driver_data: *mut std::ffi::c_void,
+    private_driver_data_size: u32,
+}
+
+#[repr(C)]
+struct D3dkmtCloseAdapter {
+    h_adapter: u32,
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn D3DKMTOpenAdapterFromLuid(open: *mut D3dkmtOpenAdapterFromLuid) -> i32;
+    fn D3DKMTQueryAdapterInfo(query: *const D3dkmtQueryAdapterInfo) -> i32;
+    fn D3DKMTCloseAdapter(close: *const D3dkmtCloseAdapter) -> i32;
+}
+
+/// Returns true when WDDM reports the adapter as paravirtualized (e.g. Hyper-V GPU-P).
+pub(crate) fn adapter_is_paravirtualized(luid: LUID) -> bool {
+    const KMTQAITYPE_ADAPTERTYPE: u32 = 15;
+    const ADAPTERTYPE_PARAVIRTUALIZED: u32 = 1 << 7;
+    let mut open = D3dkmtOpenAdapterFromLuid { adapter_luid: luid, h_adapter: 0 };
+    let open_status = unsafe { D3DKMTOpenAdapterFromLuid(&mut open) };
+    if open_status != 0 || open.h_adapter == 0 {
+        crate::log!(
+            "gpu: D3DKMTOpenAdapterFromLuid({:08x}:{:08x}) failed status=0x{:08X}",
+            luid.HighPart as u32,
+            luid.LowPart,
+            open_status as u32,
+        );
+        return false;
+    }
+    let mut adapter_type: u32 = 0;
+    let query = D3dkmtQueryAdapterInfo {
+        h_adapter: open.h_adapter,
+        info_type: KMTQAITYPE_ADAPTERTYPE,
+        private_driver_data: (&mut adapter_type as *mut u32).cast(),
+        private_driver_data_size: std::mem::size_of::<u32>() as u32,
+    };
+    let status = unsafe { D3DKMTQueryAdapterInfo(&query) };
+    let close = D3dkmtCloseAdapter { h_adapter: open.h_adapter };
+    unsafe { D3DKMTCloseAdapter(&close) };
+    if status != 0 {
+        crate::log!(
+            "gpu: D3DKMTQueryAdapterInfo(ADAPTERTYPE, {:08x}:{:08x}) failed status=0x{:08X}",
+            luid.HighPart as u32,
+            luid.LowPart,
+            status as u32,
+        );
+        return false;
+    }
+    (adapter_type & ADAPTERTYPE_PARAVIRTUALIZED) != 0
+}
+
 pub struct Gpu {
     pub device: ID3D11Device,
     pub ctx: ID3D11DeviceContext,
@@ -71,6 +134,7 @@ pub struct Gpu {
     pub target_luid: LUID,
     pub name: String,
     pub is_warp: bool,
+    pub is_paravirtualized: bool,
 }
 
 // Only idle host devices are pooled. Two live sessions must not interleave
@@ -126,7 +190,17 @@ impl Gpu {
         let desc = unsafe { adapter.GetDesc1()? };
         let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         let name = String::from_utf16_lossy(&desc.Description[..len]);
-        Ok(Self { device, ctx, adapter, luid: desc.AdapterLuid, target_luid: desc.AdapterLuid, name, is_warp: false })
+        let is_paravirtualized = adapter_is_paravirtualized(desc.AdapterLuid);
+        Ok(Self {
+            device,
+            ctx,
+            adapter,
+            luid: desc.AdapterLuid,
+            target_luid: desc.AdapterLuid,
+            name,
+            is_warp: false,
+            is_paravirtualized,
+        })
     }
 
     /// Borrow the same hardware device and context for a production video-processor probe.
@@ -209,7 +283,16 @@ impl Gpu {
             let desc = adapter.GetDesc1()?;
             let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
             let name = format!("{} (WARP)", String::from_utf16_lossy(&desc.Description[..len]));
-            Ok(Gpu { device, ctx, adapter, luid: desc.AdapterLuid, target_luid: desc.AdapterLuid, name, is_warp: true })
+            Ok(Gpu {
+                device,
+                ctx,
+                adapter,
+                luid: desc.AdapterLuid,
+                target_luid: desc.AdapterLuid,
+                name,
+                is_warp: true,
+                is_paravirtualized: false,
+            })
         }
     }
 
