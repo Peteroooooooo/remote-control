@@ -1068,7 +1068,12 @@ impl ViewerWindowHandle {
         drop(self.0.lifecycle_changed.wait_while(self.0.lifecycle.lock().unwrap(), |s| !s.1).unwrap());
     }
 
-    pub fn own_refresh(&self) -> bool { self.with(|| !fullscreen()) && self.0.quality().frames_fit_screen() }
+    pub fn present_pacing(&self) -> (bool, u32) {
+        let fs = self.with(fullscreen);
+        let own = self.0.quality().own_refresh(fs);
+        let latency = if own && !fs { 1 } else { 2 };
+        (own, latency)
+    }
 
     pub(crate) fn session_id(&self) -> Option<crate::tabs::SessionId> {
         let id = self.0.session_id.load(Ordering::Acquire);

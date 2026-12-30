@@ -1021,16 +1021,17 @@ impl QualitySession {
         self.host_platform.load(Ordering::Relaxed) == 3
     }
 
-    /// Frames come no faster than the screen the session window is on shows
-    /// them: what the host said it streams, else what was asked for.
-    pub fn frames_fit_screen(&self) -> bool {
+    /// Give video its own refresh unless a fullscreen display can refresh twice per frame.
+    pub fn own_refresh(&self, fullscreen: bool) -> bool {
         let g = self.state.lock().unwrap();
         let Some(s) = g.as_ref() else { return false };
         let fps = match s.streaming {
             Some((_, st)) => st.fps,
             None => s.choice.fps_on(s.screen),
         };
-        s.screen.hz > 1 && u16::from(fps) <= s.screen.hz
+        let hz = s.screen.hz;
+        let fps = u16::from(fps);
+        hz > 1 && fps <= hz && (!fullscreen || hz < 2 * fps)
     }
 }
 
@@ -1231,6 +1232,25 @@ mod tests {
         assert_eq!((q.fit_w, q.fit_h, q.short, q.fps, q.kbps, q.yuv444, q.auto_fps), (0, 0, 720, 30, 10_000, true, false));
         let q = Choice { res: Res::Native, fps: 120, ..Choice::default() }.quality(screen);
         assert_eq!((q.fit_w, q.fit_h, q.short, q.auto_fps), (0, 0, 0, false));
+    }
+
+    #[test]
+    fn own_refresh_selects_mailbox_only_at_double_hz_in_fullscreen() {
+        let session = QualitySession::empty_at(PathBuf::new(), false);
+        assert!(!session.own_refresh(true));
+        for (fps, hz, windowed, fullscreen) in [
+            (60, 60, true, true), (120, 120, true, true), (144, 144, true, true),
+            (60, 119, true, true), (60, 120, true, false), (60, 144, true, false),
+            (120, 60, false, false), (60, 0, false, false), (60, 1, false, false),
+        ] {
+            *session.state.lock().unwrap() = Some(State {
+                device: String::new(), choice: Choice::default(), save: false,
+                screen: Screen { size: (1920, 1080), hz, dpi_percent: 100 },
+                ctrl: None, line: None, streaming: Some(((1920, 1080), Streaming { fps, ..Default::default() })),
+            });
+            assert_eq!(session.own_refresh(false), windowed, "windowed {fps}@{hz}");
+            assert_eq!(session.own_refresh(true), fullscreen, "fullscreen {fps}@{hz}");
+        }
     }
 
     #[test]

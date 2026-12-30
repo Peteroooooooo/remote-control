@@ -389,7 +389,7 @@ impl Wgc {
         let dxgi: IDXGIDevice = gpu.device.cast().context("DXGI-device")?;
         let d3d: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
             .context("D3D-device")?.cast().context("D3D-device")?;
-        let pool_buffers = if gpu.is_paravirtualized { 3 } else { 2 };
+        let pool_buffers = 3;
         let (pool, fp16) = if want_fp16 {
             match Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &d3d,
@@ -566,8 +566,8 @@ impl Drop for Wgc {
 
 // ---- the agent: the console user's process, for the service's helper ----
 
-/// Shared textures in the ring: one being filled, one being read, one spare.
-const RING: usize = 3;
+/// Shared capture textures between the agent and helper.
+const RING: usize = 4;
 /// How long the helper waits for the agent's textures.
 const START_WAIT: Duration = Duration::from_secs(2);
 
@@ -939,7 +939,7 @@ fn serve_target(
             return Ok(Some(t));
         }
         if paused {
-            // Drop the WGC session and 2-slot frame pool so DWM capture stops
+            // Drop the WGC session and frame pool so DWM capture stops
             // completely and resuming onto a static desktop gets a fresh live
             // frame instead of stale frames left in the pool.
             drop(wgc.take());

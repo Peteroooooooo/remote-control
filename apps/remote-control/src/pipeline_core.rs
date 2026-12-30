@@ -604,7 +604,7 @@ pub(crate) fn effective_pace_fps(fps: u32, throttle_fps: u8) -> u32 {
 /// down-sampling (e.g. 60 fps on a 120 Hz display), keep a tight guard so
 /// intermediate VSync frames are cleanly skipped.
 pub(crate) fn frame_min_gap(fps: u32, refresh_hz: u32) -> Duration {
-    let frac = if fps >= refresh_hz { 0.5 } else { 0.85 };
+    let frac = if fps >= refresh_hz { 0.25 } else { 0.85 };
     Duration::from_secs_f64(frac / fps.max(1) as f64)
 }
 
@@ -637,8 +637,7 @@ impl Pace {
     }
 
     /// Next slot for still-frame refining: there is no display VSync pacing
-    /// idle refines, so always space by a full frame interval (never the loose
-    /// `0.5 / fps` VSync guard, which ran 60 Hz still refines at ~102–120 fps).
+    /// idle refines, so always space by a full frame interval, not the VSync guard.
     pub(crate) fn next_refine(&self, now: Instant) -> Instant {
         now + self.interval
     }
@@ -1333,7 +1332,8 @@ mod tests {
         // refines are a full frame apart (they ran at ~102-120 fps).
         let pace = Pace::new(60, 60);
         let now = Instant::now();
-        assert!(pace.next(None, now) - now < Duration::from_millis(9));
+        let live_gap = pace.next(None, now) - now;
+        assert!(live_gap > Duration::from_millis(4) && live_gap < Duration::from_millis(5));
         let gap = pace.next_refine(now) - now;
         assert!(gap > Duration::from_millis(16) && gap < Duration::from_millis(17));
     }
@@ -1376,7 +1376,7 @@ mod tests {
         // Streaming at native 120 Hz: allows a slightly late frame without
         // delaying the next VSync (8.33 ms) frame.
         let g120 = frame_min_gap(120, 120);
-        assert!(g120 < Duration::from_millis(5));
+        assert_eq!(g120, Duration::from_secs_f64(0.25 / 120.0));
         // Down-sampling 60 fps on a 120 Hz screen: still skips the 8.33 ms
         // intermediate VSync frame and encodes every 16.67 ms frame.
         let g60 = frame_min_gap(60, 120);

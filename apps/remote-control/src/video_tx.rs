@@ -447,9 +447,8 @@ impl VideoTx {
                 let (fec_k, fec_n) = s.fec.codec_share(now);
                 let expected_payload = ((u64::from(chosen) / (8 * u64::from(fps))) as usize).max(MIN_PAYLOAD_BYTES);
                 let expected_wire = expected_payload.saturating_mul(fec_n as usize) / (fec_k as usize).max(1);
-                let queue_cap = playout_bytes(s.last_bw_bps, PLAYOUT_BUDGET, max)
-                    .min((64 * 1024).max(expected_wire.saturating_add(max)));
-                if queued.saturating_add(expected_wire) > queue_cap {
+                let playout = playout_bytes(s.last_bw_bps, PLAYOUT_BUDGET, max);
+                if p_frame_over_budget(queued, expected_wire, playout) {
                     s.sec.skipped += 1;
                     return Plan::Skip;
                 }
@@ -785,6 +784,11 @@ pub(crate) fn audio_datagram_admitted(conn: &Connection, payload_len: usize) -> 
     queued.saturating_add(payload_len) <= cap
 }
 
+/// Cap existing backlog at 64 KiB; only the playout budget includes the new frame.
+fn p_frame_over_budget(queued: usize, expected_wire: usize, playout: usize) -> bool {
+    queued > 64 * 1024 || queued.saturating_add(expected_wire) > playout
+}
+
 /// noq-proto reserves space for one Datagram even when no payload is queued.
 fn transport_queued(space: usize) -> usize {
     const EMPTY_SPACE: usize = SEND_BUFFER - size_of::<noq_proto::Datagram>();
@@ -901,6 +905,20 @@ mod tests {
             let order: Vec<_> = packets.iter().map(|p| ShardHeader::parse(p).unwrap().0.index).collect();
             assert_eq!(order, expected);
         }
+    }
+
+    #[test]
+    fn p_frame_backlog_and_playout_have_separate_limits() {
+        let lan = playout_bytes(20_000_000, PLAYOUT_BUDGET, MAX_DATAGRAM);
+        let frame = 20_000_000 / (8 * 60);
+        assert!(!p_frame_over_budget(30_000, frame, lan));
+        assert!(!p_frame_over_budget(65_536, frame, lan));
+        assert!(p_frame_over_budget(65_537, frame, lan));
+
+        let weak = playout_bytes(6_000_000, PLAYOUT_BUDGET, MAX_DATAGRAM);
+        let frame = 6_000_000 / (8 * 60);
+        assert!(!p_frame_over_budget(40_000, frame, weak));
+        assert!(p_frame_over_budget(40_001, frame, weak));
     }
 
     #[test]

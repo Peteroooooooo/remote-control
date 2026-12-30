@@ -2071,16 +2071,21 @@ fn stream(
             }
             let expensive = enc.rekeys_on_rate_change || quirks.rekeys || quirks.dies;
             let Plan::Encode { chosen } = tx.plan() else {
-                // Pace to the next frame slot so we don't spin-call tx.plan() while
-                // the send buffer drains. A real screen update stays pending: it
-                // may be the last one before the screen goes still.
+                // Retry as the send buffer drains. Keep real updates pending:
+                // this may be the last frame before the screen goes still.
                 if refining {
                     pending = None;
                     refining = false;
                     no_output_since = None;
                     refine_next = Some(pace.next_refine(Instant::now()));
                 }
-                due = Some(pace.next(due, Instant::now()));
+                let now = Instant::now();
+                let next = pace.next(due, now);
+                due = Some(if cur_pace_fps >= refresh {
+                    next.min(now + Duration::from_millis(3))
+                } else {
+                    next
+                });
                 continue;
             };
             let rate = chosen.min(enc_max_bps);
@@ -2141,7 +2146,7 @@ fn stream(
             }
             let t_enc = Instant::now();
             let enc_start_qpc = qpc();
-            let mut just_converted = false;
+            let mut needs_flush = false;
             match &conv {
                 // The slot grabbed last. When the agent took it back, a newer
                 // frame is on its way: skip this encode without advancing `due`
@@ -2149,7 +2154,6 @@ fn stream(
                 Convert::Nv12Agent(s, views) if pic_dirty => {
                     if cap.again(gpu, |slot| s.run(gpu, &views[slot][pic_slots.write_slot()])) {
                         pic_slots.mark_written();
-                        just_converted = true;
                         pic_dirty = false;
                     } else {
                         if pic_slots.ready_idx.is_none() {
@@ -2164,7 +2168,6 @@ fn stream(
                 Convert::AyuvAgent(a, views) if pic_dirty => {
                     if cap.again(gpu, |slot| a.run_views(gpu, &views[slot][pic_slots.write_slot()])) {
                         pic_slots.mark_written();
-                        just_converted = true;
                         pic_dirty = false;
                     } else {
                         if pic_slots.ready_idx.is_none() {
@@ -2180,19 +2183,19 @@ fn stream(
                     s.run(gpu, &views[pic_slots.write_slot()]);
                     pic_slots.mark_written();
                     pic_dirty = false;
-                    just_converted = true;
+                    needs_flush = true;
                 }
                 Convert::Vp(v, views) if pic_dirty => {
                     v.blt_views(&views[pic_slots.write_slot()], full)?;
                     pic_slots.mark_written();
                     pic_dirty = false;
-                    just_converted = true;
+                    needs_flush = true;
                 }
                 Convert::Ayuv(a, views) if pic_dirty => {
                     a.run_views(gpu, &views[pic_slots.write_slot()]);
                     pic_slots.mark_written();
                     pic_dirty = false;
-                    just_converted = true;
+                    needs_flush = true;
                 }
                 Convert::Nv12Agent(_, _)
                 | Convert::AyuvAgent(_, _)
@@ -2200,7 +2203,7 @@ fn stream(
                 | Convert::Vp(_, _)
                 | Convert::Ayuv(_, _) => {}
             }
-            if just_converted {
+            if needs_flush {
                 unsafe { gpu.ctx.Flush() };
             }
             due = Some(pace.next(due, Instant::now()));

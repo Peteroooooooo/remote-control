@@ -630,8 +630,11 @@ impl Presenter {
             self.draw_picture(gpu, pic, stream, &back, dest, top as u32)?;
             self.composite(gpu, &back, top as u32)?;
             drop(back);
-            let own_refresh = self.shown && self.window.own_refresh();
-            let want_latency = if own_refresh { 1 } else { 2 };
+            let (own_refresh, want_latency) = if self.shown {
+                self.window.present_pacing()
+            } else {
+                (false, 2)
+            };
             if want_latency != self.cur_latency {
                 if let Ok(sc2) = self.swap.cast::<IDXGISwapChain2>() {
                     let _ = sc2.SetMaximumFrameLatency(want_latency);

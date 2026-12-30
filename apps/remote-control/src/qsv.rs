@@ -1046,9 +1046,9 @@ impl QsvEncoder {
                 None => {
                     // TU=4 (BALANCED) on 11th-gen UHD iGPU takes 10-26 ms at 1440p/4K@60fps,
                     // exceeding the 16.6 ms frame budget and triggering sync timeouts.
-                    // Switch to BEST_SPEED (TU=7) whenever pixel throughput exceeds 1080p@60.
+                    // Switch to BEST_SPEED (TU=7) at pixel throughputs of 1080p@60 and above.
                     let pixels_per_sec = (width as u64) * (height as u64) * (fps as u64);
-                    if pixels_per_sec > 1920 * 1080 * 60 {
+                    if pixels_per_sec >= 1920 * 1080 * 60 {
                         MFX_TARGETUSAGE_BEST_SPEED
                     } else {
                         MFX_TARGETUSAGE_BALANCED
