@@ -31,19 +31,19 @@
 </div>
 
 > [!IMPORTANT]
-> **Updating & Compatibility**: Major releases are **not guaranteed to stay backward-compatible**. When upgrading across major versions, please **update all desktops, mobile apps, and self-hosted `rc-relay` servers together** — mixing old and new versions may cause connection failures or disconnects.
+> **Updating**: Major versions are **not backward-compatible**—update **desktops, mobile, and `rc-relay`** together.
 
 ---
 
 ## Key Highlights
 
-- **High-FPS Video & Hi-Fi Audio**: Windows, macOS, and Linux cross-control up to 4K 144 fps with 4:4:4 color, plus lossless Hi-Fi (PCM24) audio.
-- **Tabbed Sessions & Multi-Monitor**: Multi-tab device sessions, pop-out per-display windows, virtual displays, privacy screen, and remote unlock.
-- **Mobile & Tablet PC Hub**: Control any desktop from Android, iOS, or HarmonyOS NEXT with trackpad, direct touch, external/virtual KBM, and PiP ([Android](docs/guides/android.en.md) · [iOS](docs/guides/ios.en.md)).
-- **Gamepad & Gaming Ready**: Xbox 360 controller emulation with rumble, supporting physical gamepad passthrough plus Android/HarmonyOS virtual gamepads.
-- **Encrypted Direct File & Clipboard Sync**: Direct end-to-end transfers across all 6 platforms with resume, offline queues, per-device clipboard sync, and lock-screen abort.
-- **Native AI Agent & CLI**: One-click Skill install for Claude Code / Codex to run remote shells, transfer files, and see/control desktop GUIs directly.
-- **Weak-Network & Flexible Traversal**: Direct-first with EasyTier mesh networking and self-hosted `rc-relay`, backed by QUIC + BBRv3 + dynamic FEC.
+- **High-FPS & Hi-Fi Audio**: Win / macOS / Linux up to 4K 144 fps, 4:4:4, and lossless Hi-Fi (PCM24).
+- **Tabs & Multi-Monitor**: Multi-tab sessions, pop-out windows, virtual displays, privacy, and unlock.
+- **Mobile & Tablet PC Hub**: [Android](docs/guides/android.en.md) / [iOS](docs/guides/ios.en.md) / HarmonyOS with trackpad, touch, virtual KBM, and PiP.
+- **Gamepad & Gaming**: Xbox 360 rumble, physical passthrough, and Android / HarmonyOS virtual pads.
+- **Direct File & Clipboard**: E2E transfers across 6 platforms with resume, offline queue, and clipboard sync.
+- **AI Agent & CLI**: One-click Skill for Claude Code / Codex—remote shells, files, and desktop GUI control.
+- **Weak-Network Traversal**: Direct-first with EasyTier & `rc-relay`, backed by QUIC + BBRv3 + dynamic FEC.
 
 ---
 
@@ -75,20 +75,19 @@
 
 | Network Environment | Connection Method |
 | --- | --- |
-| Same LAN / Wi-Fi | Direct LAN (1–5 ms; discovery on `47821/UDP`, node on `47820/UDP`) |
-| Home broadband / IPv6 or public IP | Direct / automatic hole-punching |
-| Strict corporate or campus networks | **Enable EasyTier** (plugin on desktop/Android, bundled on iOS/HarmonyOS; manual mesh on Linux headless) |
-| Still blocked, UDP blocked, or want steadiest link | **Self-host `rc-relay`** (`7843/UDP` fast path, auto TCP fallback) |
+| Same LAN / Wi-Fi | Direct LAN (1–5 ms; `47820`/`47821 UDP`) |
+| Home broadband / IPv6 / public IP | Direct / auto hole-punching |
+| Strict corporate / campus network | **Enable EasyTier** (desktop/Android plugin, iOS/HarmonyOS built-in) |
+| Blocked UDP or steadiest route | **Self-host `rc-relay`** (`7843/UDP` fast path, auto TCP fallback) |
 
 > [!TIP]
 > **Can't connect across networks? Try in order: Direct → EasyTier → Self-Hosted Relay**
 >
-> - **Public node limits**: Public n0 relays only handle discovery and fallback—they **never carry file transfers** (file transfers reject or cancel after a 7 s direct-upgrade grace window if no direct or self-hosted relay path is active). EasyTier public peers **only discover devices** and cannot carry video or audio; if the plugin shows discovered peers with `0 direct`, sessions may close with `no direct path (code 8)`.
-> - **EasyTier advanced options**: Use the same room name and password (or scan `rcet1:` QR, max 512 chars). When direct fails, add a **self-hosted EasyTier relay** with optional secure mode, 32-byte Base64 `#pubkey=` pinning (requires secure mode), and IPv6 toggle.
-> - **Lowest latency / all platforms**: Deploy your own `rc-relay` ([Section 5](#5-deploy-a-private-relay-required-when-p2p-fails)). Multi-relay setups support auto-selection, failover, and isolated per-relay sync workers so slow nodes never stall healthy relays.
+> - **Public node limits**: Public relays handle discovery only (**no file transfers**); EasyTier public peers don't relay video.
+> - **EasyTier**: Use the same room name & password (or QR); add a **self-hosted EasyTier relay** (with secure mode) if needed.
+> - **Self-hosted `rc-relay`**: Lowest latency on all platforms ([Section 5](#5-deploy-a-private-relay-required-when-p2p-fails)), with auto-selection and failover.
 
-- **Weak-network & cross-border optimization**: QUIC + BBRv3 prioritizing control and audio with dynamic Reed-Solomon FEC.
-- **Network Diagnostics**: **Settings → Network Diagnostics** or `remote-control doctor` (desktop & mobile) checks IPv6, firewall, relay reachability, and Fake-IP anomalies; desktop also checks HTTP `Date` clock skew (≥10 min) and split-route exits.
+- **Network Diagnostics**: **Settings → Network Diagnostics** or `remote-control doctor` checks IPv6, firewall, relays, and proxies.
 
 ---
 
@@ -98,22 +97,20 @@ All packages are published on [GitHub Releases](https://github.com/Peteroooooooo
 
 ### 1. Remote Desktop (Windows / macOS / Linux)
 
-- **Windows**: Download and run `remote-control.exe` directly; install the background service ([Section 3](#3-background-service--auto-start)) for admin windows, UAC, `Ctrl+Alt+Del`, or lock-screen control.
-- **macOS (13+)**: Download `remote-control-macos-arm64.zip` or `remote-control-macos-x86_64.zip` and move `Remote Control.app` to `/Applications`; CI supports fixed self-signed certificates for TCC persistence across upgrades—see [macOS Guide (Chinese)](docs/guides/macos.md).
-- **Linux (amd64 / arm64)**: Available as `remote-control-desktop_<ver>_<arch>.deb` (Ubuntu 24.04, X11 + Wayland), `remote-control-desktop_<ver>_<arch>-legacy.deb` (Debian 11/12 & Ubuntu 20.04+, X11), and `remote-control-headless_<ver>_<arch>.tar.gz` (terminal & file transfer)—see [Linux Packaging Guide](apps/remote-control/src/linux/PACKAGING.md).
+- **Windows**: Run `remote-control.exe` directly; install the service ([Section 3](#3-background-service--auto-start)) for UAC and lock-screen control.
+- **macOS (13+)**: Unzip and move to `/Applications`; see [macOS Guide (Chinese)](docs/guides/macos.md) for permissions and keymaps.
+- **Linux (amd64 / arm64)**: Use `.deb` for desktop or `headless` for servers—see [Linux Packaging Guide](apps/remote-control/src/linux/PACKAGING.md).
 
-LAN devices appear automatically—click **Control** to connect; across networks, copy the connection code (or QR) and press `Ctrl+V` / `⌘V`. Click **Remember** and mark as **My Devices** for prompt-free access; the lobby includes a tabbed-session toggle and open-in-new-window, while the toolbar provides display detach / dock-back, virtual displays, scaling, window pulling, and Privacy Screen.
+LAN devices appear automatically; across networks, paste a code or scan QR, and mark **My Devices** for prompt-free access.
 
 ### 2. Control a Computer from Your Phone / Tablet (Android / iOS / HarmonyOS NEXT)
 
-All three apps control **Windows, macOS, and Linux** (auto-switching to Mac keymaps on Mac hosts) with two-way file and text transfer:
-
-- **Android (10+, arm64)**: Install `remote-control.apk` for PC Hub, offline QR scan, Trackpad/Direct-Touch, soft-keyboard overscroll avoidance, side cutout avoidance, external KBM / game mouse, virtual gamepads, and Virtual KBM (presets, layout editor, radial wheel, turbo, gyro, share codes)—see [Android Guide](docs/guides/android.en.md).
-- **iOS / iPadOS (16+)**: Sideload `remote-control-ios-unsigned.ipa` or subscribe to the official AltStore / SideStore source (`https://github.com/Peteroooooooo/remote-control/releases/latest/download/altstore-source.json` / [CNB Mirror](https://cnb.cool/peteroooooooo/remote-control/-/releases/download/latest/altstore-source.json)) for PC Hub, Liquid Glass (iOS 26+), PiP, Apple Pencil, native multitouch, physical gamepad passthrough, and Shortcuts—see [iOS Guide](docs/guides/ios.en.md).
-- **HarmonyOS NEXT (5.0+ / API 12+, target 23, arm64)**: Self-sign `remote-control-harmonyos-v<ver>-unsigned.hap` via DevEco Studio or HDC for PC Hub, multitouch, native glass effects, external KBM, virtual gamepads, Virtual KBM, and pre-bundled EasyTier.
+- **Android (10+)**: Install `remote-control.apk` for game mouse, virtual pad & KBM—see [Android Guide](docs/guides/android.en.md).
+- **iOS / iPadOS (16+)**: Sideload `.ipa` or add AltStore [GitHub](https://github.com/Peteroooooooo/remote-control/releases/latest/download/altstore-source.json) / [CNB](https://cnb.cool/peteroooooooo/remote-control/-/releases/download/latest/altstore-source.json) source ([iOS Guide](docs/guides/ios.en.md)).
+- **HarmonyOS NEXT (5.0+)**: Self-sign `.hap` via DevEco Studio or HDC, with built-in EasyTier.
 
 > [!TIP]
-> **Android External Keyboard & Game Mouse**: 3D camera lock and menus **switch automatically**; toggle **Game Mouse** in Control Center or press `Ctrl+Alt+Shift+G` if needed. Tap `Esc` to send to PC; **hold `Esc` for 1 second** to release the pointer.
+> **Android Game Mouse**: Auto-switches 3D camera & menus; press `Ctrl+Alt+Shift+G` to toggle, **hold `Esc` 1s** to release.
 
 <p align="center">
   <img src="docs/images/android-hub-en.png" width="760" alt="Android PC Hub" />
@@ -129,18 +126,13 @@ All three apps control **Windows, macOS, and Linux** (auto-switching to Mac keym
 
 ### 3. Background Service & Auto-Start
 
-- **Windows**: **Settings → Background Service → Install** (admin) for boot auto-start, background hosting, and admin / UAC / lock-screen control (lock-screen is **My Devices** only); config in `%APPDATA%\remote-control`.
-- **macOS**: Enable **Start at Login** (or `remote-control set boot on`) for a user LaunchAgent in the menu bar (hides Dock icon when lobby closes); data in `~/Library/Application Support/remote-control`. Supports unlocked-session remote unlock (Accessibility + **My Devices**), not FileVault pre-login or logged-out LoginWindow.
-- **Linux**: Desktop supports XDG autostart, tray, and `remote-control host` / `systemd --user`; lock-screen unlock includes an in-process PAM fallback, or install the root systemd helper via `remote-control install-unlock-helper`; headless servers use the `headless` package.
+- **Windows**: **Settings → Background Service → Install** (admin) for auto-start, UAC, and lock-screen control.
+- **macOS**: Enable **Start at Login** (LaunchAgent in menu bar) with remote unlock for unlocked-session lock screens.
+- **Linux**: Desktop supports autostart, tray, and optional `install-unlock-helper`; servers use the `headless` package.
 
 ### 4. AI Agent & CLI
 
-Install via **Settings → AI Integration → AI Skills → Install** on the controller for Claude Code / Codex:
-
-- **Direct desktop GUI control (Win / macOS / Linux desktop hosts)**: See the screen, inspect UI trees, and **click, type, scroll, and switch windows** directly (Windows service works locked/headless; macOS needs an unlocked desktop, macOS 14+ for `shot`, no `--bg`; Linux uses AT-SPI2 + Wayland/X11, no `--bg` or `--vdisplay`).
-- **Remote shell & file transfer (all desktop & Linux headless)**: Open remote shells, run commands, and copy files/folders both ways.
-
-Security: **My Devices** run unattended; other devices prompt once with a 10-minute idle grace window (revoked on lock/disconnect). Standard user by default with local logs; `--admin` is Windows service + **My Devices** only (disable with `remote-control set ai-admin off`).
+Install via **Settings → AI Integration → AI Skills → Install** so Claude Code / Codex can drive desktop GUIs or shells:
 
 ```powershell
 # 1. Direct desktop GUI control (Win / macOS / Linux desktop host)
@@ -172,15 +164,13 @@ remote-control cp .\src laptop:Desktop --exclude target # Copy files/folders (re
 | `ui <action> <device>` | Drive remote GUI (`tree` / `invoke` / `set-value` / `click` / `type` / `key` / `scroll` / `focus`; `--bg` Win only, `--vdisplay` non-Linux) |
 | `vdisplay [--key] <action>` | Manage virtual displays (Win / macOS: `status` / `add` / `list` / `close`; driver `install` / `uninstall` Win only) |
 | `deploy --config <file>` | Provision settings and install service from `deploy.toml` (Win only; `--key` / `--no-service`) |
-| `set [--key] <setting> <value> …` | Change settings (Win / macOS), see [section 6](#6-command-line-setup--batch-deployment-batch-deploy-windows-hosts-only) |
+| `set [--key] <setting> <value> …` | Change settings (Win / macOS), see [section 6](#6-command-line-setup--batch-deployment) |
 | `install-service` / `uninstall-service` / `restart-service` | Install / remove / restart background service (Win only, admin; `install-service` accepts `--allow`) |
 | `service-status` | Show background service status (Win only) |
 | `install-unlock-helper` / `uninstall-unlock-helper` | Install / remove lock-screen unlock helper (Linux desktop, `pkexec` / root) |
 | `doctor` | Network diagnostics (desktop only, omitted on Linux headless) |
 | `update` | Check and install updates (`--check` / `-y`; auto-replace on Win and writable macOS `.app`) |
 | `id [--key]` / `host` | Print device ID / stay online headless |
-
-> Note: On Windows, pass the full path to `remote-control.exe`. Linux omits `code`, `vdisplay`, `set`, `deploy`, and Windows service subcommands (`devices` takes no flags and `update` directs to package-manager upgrades); Linux headless also omits `lobby`, `view`, `doctor`, and `install/uninstall-unlock-helper`, while still exposing `windows` / `shot` / `ui` as a client targeting remote desktop hosts.
 
 </details>
 
@@ -200,18 +190,19 @@ volumes:
   rc-relay:
 ```
 
-1. Open `7843/TCP`, `7843/UDP` (relay & UDP fast path), and `7842/UDP` (NAT hole-punching).
-2. Copy the relay code `rcr1…` from `docker logs rc-relay` or `docker exec -it rc-relay ui` (supports `--demo` and `n` / `c` / `r` / `d` / `u` shortcuts) into **Settings → Private Relays**.
-3. For Raspberry Pi / home broadband see [Home Broadband Relay Guide](docs/guides/home-relay.en.md); for custom domains & TLS see [apps/rc-relay/README.en.md](apps/rc-relay/README.en.md).
+1. Open `7843/TCP`, `7843/UDP` (relay & fast path), and `7842/UDP` (NAT hole-punching).
+2. Copy `rcr1…` from `docker logs rc-relay` or `docker exec -it rc-relay ui` into **Settings → Private Relays**.
+3. Home broadband / Pi: [Home Relay Guide](docs/guides/home-relay.en.md); custom domain & TLS: [apps/rc-relay/README.en.md](apps/rc-relay/README.en.md).
 
    <img src="docs/images/relay-tui.png" alt="Self-hosted Relay TUI" />
 
-### 6. Command-Line Setup & Batch Deployment (Batch Deploy Windows Hosts Only)
+### 6. Command-Line Setup & Batch Deployment
 
-Zero-prompt batch enrollment, remote config / relay updates, and one-click fleet upgrades for Windows hosts—see [Batch Deployment & Fleet Ops Guide (Chinese)](docs/guides/remote-deploy.md) (basic `set` and `set boot` also work on macOS).
+Batch enrollment, remote config, relay sync, and upgrades for **Win / macOS / Linux**—full commands in [Batch Deploy Guide](docs/guides/remote-deploy.md).
 
-- **GUI**: Run `remote-control set fleet on` on the controller, export `deploy.toml` (or copy the PowerShell command), and run on target PCs to install the service and auto-enroll with zero prompts.
-- **CLI**:
+- **GUI**: Open **Settings → Advanced · Batch Deploy & Fleet Ops**, pick target OS (Win / macOS / Linux desktop or headless) & permissions.
+- **One-click**: Copy the generated PowerShell / shell command to run on target hosts (Windows can also export `deploy.toml`).
+- **CLI** (Windows example; full cross-platform commands in the guide above):
 
 ```powershell
 # Controller: issue a reusable batch code rcb1… (default 24h / 50 devices; 1–720h / 1–5000; revoke with --revoke)
@@ -222,7 +213,7 @@ remote-control set relay rcr1… public off host-only on allow <batch-code>
 remote-control install-service
 ```
 
-> Batch enrollment is **one-way** (hosts cannot control the controller). Exclude `%APPDATA%\remote-control\device.key` from golden OS images.
+> Batch enrollment is **one-way**; exclude `%APPDATA%\remote-control\device.key` from golden OS images.
 
 <details>
 <summary>All <code>set</code> options &amp; batch <code>deploy.bat</code> template</summary>
@@ -255,8 +246,8 @@ pause
 
 ## Updating & License
 
-- **In-app auto-update (GitHub + CNB mirrors)**: Windows, Android, and macOS support **Settings → Check for Updates** or `remote-control update` (macOS replaces writable `.app` bundles outside App Translocation).
-- **Manual upgrades**: Upgrade Linux `.deb` or replace `.tar.gz`; re-sideload iOS `.ipa` or update via the AltStore / SideStore source; re-sign HarmonyOS NEXT `.hap`.
+- **Auto-update (GitHub + CNB)**: Win / macOS / Android support in-app updates or `remote-control update`.
+- **Manual upgrade**: Upgrade Linux `.deb` / `.tar.gz`; update iOS via AltStore or re-sign `.ipa`; re-sign HarmonyOS `.hap`.
 - Licensed under AGPL-3.0, see [LICENSE](LICENSE). Community: [QQ Group](https://qm.qq.com/q/lFZXQWzKuW) · [Telegram](https://t.me/+ajbWIp_ct8kwNzc0) · [LINUX DO](https://linux.do/t/topic/3382510).
 
 ## Code signing policy
