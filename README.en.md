@@ -37,14 +37,13 @@
 
 ## Key Highlights
 
-- **High-FPS Cross-Platform Desktop**: Windows, macOS, and Linux cross-control with H.264 / HEVC / HEVC 4:4:4 from 15 to 144 fps at up to 4K (Windows adds Intel oneVPL/QSV and built-in OpenH264 software fallback with auto FPS capped at 30 on software encode) and Opus / PCM24 system audio (even when muted on Windows and macOS; macOS 14.2+ uses Process Tap with ScreenCaptureKit fallback on 13+).
-- **Tabbed Sessions & Multi-Monitor**: Windows, macOS, and Linux viewers support multi-tab session isolation, display detach / dock-back into independent pop-out windows, and window pulling; up to 4 virtual displays (Windows SudoVDA 60–240Hz, macOS native virtual displays), per-device clipboard sync toggle, up to 16 custom local hotkey passthrough bindings, boss key, and glass themes.
-- **Privacy Screen & Remote Unlock**: One click hides the remote screen and locks local input, with auto-enable on connect and auto-lock on disconnect (Windows overlay / physical screen-off, macOS privacy cover, Linux `/sys/class/backlight` dimming).
-- **Mobile & Tablet PC Hub**: Android, iOS, and HarmonyOS NEXT control all desktop hosts with Trackpad (with long-press right-click), Direct-Touch, pinch zoom, zoomed edge overscroll for soft keyboard avoidance, external KBM / game mouse, PiP, Apple Pencil, virtual gamepads, and Virtual KBM; Android supports side cutout avoidance ([Android](docs/guides/android.en.md) · [iOS](docs/guides/ios.en.md)).
-- **Two-Way File & Text Transfer**: Direct transfers across all 6 platforms (public relays never carry file data) with resume, offline queues, accept prompts, and instant lock / revocation protection; per-device clipboard sync toggle across platforms.
-- **Xbox Gamepad**: Windows hosts support ViGEm Xbox 360 gamepads with rumble (up to 4 slots); Windows / macOS / Android / iOS forward physical controllers, and Android / HarmonyOS NEXT add on-screen virtual gamepads.
-- **Native AI Agent & CLI**: One-click Skill install lets Claude Code / Codex **see the screen and drive GUI apps** (Windows UIA3, macOS AX, Linux AT-SPI2 + Wayland/X11) or **run remote shell commands and file transfers** (including Linux headless).
-- **Weak-Network Ready & EasyTier**: End-to-end encrypted over QUIC + BBRv3 with dynamic FEC; EasyTier is an on-demand plugin on desktop & Android and pre-bundled on iOS & HarmonyOS NEXT, supporting self-hosted EasyTier relays, secure mode, `#pubkey=` pinning, and IPv6 toggle—plus self-hosted `rc-relay` with isolated multi-relay sync and Network Diagnostics.
+- **High-FPS Video & Hi-Fi Audio**: Windows, macOS, and Linux cross-control up to 4K 144 fps with 4:4:4 color, plus lossless Hi-Fi (PCM24) audio.
+- **Tabbed Sessions & Multi-Monitor**: Multi-tab device sessions, pop-out per-display windows, virtual displays, privacy screen, and remote unlock.
+- **Mobile & Tablet PC Hub**: Control any desktop from Android, iOS, or HarmonyOS NEXT with trackpad, direct touch, external/virtual KBM, and PiP ([Android](docs/guides/android.en.md) · [iOS](docs/guides/ios.en.md)).
+- **Gamepad & Gaming Ready**: Xbox 360 controller emulation with rumble, supporting physical gamepad passthrough plus Android/HarmonyOS virtual gamepads.
+- **Encrypted Direct File & Clipboard Sync**: Direct end-to-end transfers across all 6 platforms with resume, offline queues, per-device clipboard sync, and lock-screen abort.
+- **Native AI Agent & CLI**: One-click Skill install for Claude Code / Codex to run remote shells, transfer files, and see/control desktop GUIs directly.
+- **Weak-Network & Flexible Traversal**: Direct-first with EasyTier mesh networking and self-hosted `rc-relay`, backed by QUIC + BBRv3 + dynamic FEC.
 
 ---
 
