@@ -31,6 +31,8 @@ volumes:
 2. 从 `docker logs rc-relay` 或 `docker exec -it rc-relay ui` 复制中转码，粘贴到客户端 **「设置 → 自建中转」**。
 
 持久化数据（中转码、成员列表、自签证书）保存在 `/var/lib/rc-relay`。
+重建容器或从备份恢复时，请保留 `/var/lib/rc-relay/tls`：中转码里绑定的是该目录下自签证书的指纹。
+若证书重新生成，使用旧码的客户端会持续连接失败（`unknown CA`）。恢复原数据卷，或在这些客户端重新粘贴新中转码。
 
 ---
 

@@ -23,7 +23,10 @@ const HEAD_START: Duration = Duration::from_millis(250);
 fn http_builder(ca: &CaTlsConfig) -> Result<reqwest::ClientBuilder> {
     let tls = ca.client_config(iroh_relay::tls::default_provider()).context("TLS setup")?;
     // iroh reaches relays without the system proxy; these calls go the same way.
-    Ok(reqwest::Client::builder().tls_backend_preconfigured(tls).no_proxy())
+    Ok(reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .no_proxy()
+        .pool_idle_timeout(Duration::from_secs(45)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

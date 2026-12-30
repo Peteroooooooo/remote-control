@@ -2,7 +2,7 @@
 
 这里是 crates.io 上 iroh-relay 1.4.1 的原样拷贝（去掉了 `.cargo-ok` 和 `Cargo.lock`），
 工作区根 `Cargo.toml` 用 `[patch.crates-io]` 让所有人（包括 iroh 客户端那一侧）都编译这一份。
-服务端只加了 rc-relay 需要的钩子，不改原有行为：不用这些钩子时，和原版完全一样。
+服务端包含 rc-relay 的扩展钩子及下列连接生命周期改动。
 客户端只改了拨号时 IPv4/IPv6 的先后（见表最后一行）。
 
 升级 iroh 时：拿新版本重新拷一份，按下表把改动补回去，再跑 `cargo test -p rc-relay`。
@@ -32,3 +32,9 @@
 | `src/server/clients.rs`、`src/server/client.rs`、`src/udp_relay.rs` | 登记时先锁定端点再启动 I/O；同一把锁下校验 active 并写入 UDP 路由，替换和注销串行清理；原连接仅在短探测 PONG 匹配且没有新 active 时恢复转发 | 防止先退出后入表、旧 READY 在清理后回写，以及新连接早退时将半开的旧连接提前扶正 |
 
 | `src/relay_map.rs`, `src/protos/relay.rs`, `src/client.rs`, `src/server/{client,clients,http_server}.rs` | Relay TCP preference (`RelayConfig::prefer_tcp`), `x-rc-prefer-tcp` handshake, `PeerTcpOnly` frame 14, and per-peer UDP bypass with TCP fallback (relay-tcp-w1) | A client can pin a relay or peer to TCP without changing existing UDP-capable clients; hints are deduplicated per connection and normal datagrams remain unchanged |
+
+### HTTP 连接生命周期（Discussion #212）
+
+`src/server/http_server.rs`、`Cargo.toml`：TLS 握手与升级后的 relay 鉴权各限时 30 秒；Hyper 的 TokioTimer 为每次读取请求头独立计时 60 秒，不限制响应正文。活跃的 keep-alive 可跨轮复用，流式响应无需用 `Established` 手动取消超时，空闲连接仍会回收。
+
+预期的 HTTP 协议结束、请求头超时、对端断开及指定的对端 TLS 错误记 DEBUG，不计入 `http_connections_errored`；本地配置、监听和 handler 故障仍按错误报告。

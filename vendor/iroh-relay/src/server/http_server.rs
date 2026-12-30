@@ -22,7 +22,7 @@ use hyper::{
     upgrade::Upgraded,
 };
 use n0_error::{e, ensure, stack_error};
-use n0_future::MaybeFuture;
+use tokio::time::timeout;
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Notify, watch},
@@ -67,27 +67,13 @@ pub type HyperHandler = Box<
         + 'static,
 >;
 
-/// rc-relay patch: in the extensions of a request to an extra route. A
-/// handler whose answer stays open (a long poll) calls [`Established::confirm`]
-/// once it trusts the request, so the connection outlives `ESTABLISH_TIMEOUT`.
-#[derive(Debug, Clone)]
-pub struct Established(Arc<Notify>);
-
-impl Established {
-    /// Lifts the timeout for this request's connection.
-    pub fn confirm(&self) {
-        self.0.notify_waiters();
-    }
-}
-
 /// WebSocket GUID needed for accepting websocket connections, see RFC 6455 (<https://www.rfc-editor.org/rfc/rfc6455>) section 1.3
 const SEC_WEBSOCKET_ACCEPT_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-/// Timeout for a connection to finish the TLS and WebSocket upgrade handshakes.
-///
-/// The connection is aborted if the connection does not complete the TLS handshake
-/// and establishes relay protocol WebSocket stream within this timeout.
+/// Separate budgets for the TLS handshake and post-upgrade relay authentication.
 const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Each request gets a fresh header deadline, including on an idle keep-alive connection.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Derives the accept key for WebSocket handshake according to RFC 6455.
 /// Takes the client's Sec-WebSocket-Key value and returns the calculated accept key.
@@ -285,7 +271,7 @@ pub enum ServeConnectionError {
         #[error(std_err)]
         source: std::io::Error,
     },
-    #[error("TLS[acme] serve connection")]
+    #[error("serve HTTP connection")]
     ServeConnection {
         #[error(std_err)]
         source: hyper::Error,
@@ -300,17 +286,7 @@ pub enum ServeConnectionError {
         #[error(std_err)]
         source: std::io::Error,
     },
-    #[error("HTTPS connection")]
-    Https {
-        #[error(std_err)]
-        source: hyper::Error,
-    },
-    #[error("HTTP connection")]
-    Http {
-        #[error(std_err)]
-        source: hyper::Error,
-    },
-    #[error("Connection did not reach established state within timeout")]
+    #[error("connection handshake timed out")]
     EstablishTimeout,
 }
 
@@ -368,6 +344,7 @@ pub(super) struct ServerBuilder {
     access: Arc<dyn DynAccessControl>,
     metrics: Option<Arc<Metrics>>,
     establish_timeout: Duration,
+    header_read_timeout: Duration,
     enable_udp_relay: bool,
 }
 
@@ -384,6 +361,7 @@ impl ServerBuilder {
             access: Arc::new(AllowAll),
             metrics: None,
             establish_timeout: ESTABLISH_TIMEOUT,
+            header_read_timeout: HEADER_READ_TIMEOUT,
             enable_udp_relay: false,
         }
     }
@@ -412,17 +390,11 @@ impl ServerBuilder {
         self
     }
 
-    /// Sets the timeout after which connections are aborted if they don't become fully established.
-    ///
-    /// The timeout is started immediately after a TCP connection comes in, and cleared once
-    /// the connection has finished the TLS handshake and fully processed the WebSocket request
-    /// to initiate the relay protocol. If the timeout expires before being cleared, the
-    /// connection is aborted.
-    ///
-    /// Defaults to 30s.
+    /// Overrides the handshake and HTTP header deadlines together for tests.
     #[cfg(test)]
     pub(super) fn establish_timeout(mut self, timeout: Duration) -> Self {
         self.establish_timeout = timeout;
+        self.header_read_timeout = timeout;
         self
     }
 
@@ -541,7 +513,9 @@ impl ServerBuilder {
                                 // spawn a task to handle the connection
                                 set.spawn(async move {
                                     service
-                                        .handle_connection(stream, tls_config, self.establish_timeout)
+                                        .handle_connection_with_timeouts(
+                                            stream, tls_config, self.establish_timeout, self.header_read_timeout,
+                                        )
                                         .await
                                 }.instrument(info_span!("conn", peer = %peer_addr)));
                             }
@@ -691,26 +665,27 @@ impl RelayServiceWithNotify {
                 match hyper::upgrade::on(&mut req).await {
                     Ok(upgraded) => {
                         let (parts, _) = req.into_parts();
-                        if let Err(err) = this
-                            .service
-                            .0
-                            .relay_connection_handler(
+                        match timeout(
+                            this.establish_timeout,
+                            this.service.0.relay_connection_handler(
                                 upgraded,
                                 parts,
                                 protocol_version,
                                 prefer_tcp,
                                 udp_token,
-                            )
-                            .await
+                            ),
+                        )
+                        .await
                         {
-                            warn!("error accepting upgraded connection: {err:#}",);
-                        } else {
-                            // We have passed the connection to the relay protocol handler,
-                            // thus we trigger the on_establish notification so that timeouts
-                            // on the upper layer will be cleared.
-                            this.on_establish.notify_waiters();
-                            debug!("upgraded connection completed");
-                        };
+                            Ok(Ok(())) => {
+                                if let Some(notify) = &this.on_establish {
+                                    notify.notify_waiters();
+                                }
+                                debug!("upgraded connection completed");
+                            }
+                            Ok(Err(err)) => warn!("error accepting upgraded connection: {err:#}"),
+                            Err(_) => debug!("relay authentication timed out"),
+                        }
                     }
                     Err(err) => warn!("upgrade error: {err:#}"),
                 }
@@ -790,7 +765,8 @@ impl RelayServiceWithNotify {
 #[derive(Debug, Clone)]
 pub struct RelayServiceWithNotify {
     service: RelayService,
-    on_establish: Arc<Notify>,
+    on_establish: Option<Arc<Notify>>,
+    establish_timeout: Duration,
 }
 
 impl RelayServiceWithNotify {
@@ -801,7 +777,8 @@ impl RelayServiceWithNotify {
     pub fn new(service: RelayService, on_establish: Arc<Notify>) -> Self {
         Self {
             service,
-            on_establish,
+            on_establish: Some(on_establish),
+            establish_timeout: ESTABLISH_TIMEOUT,
         }
     }
 }
@@ -843,9 +820,6 @@ impl Service<Request<Incoming>> for RelayServiceWithNotify {
             .handlers
             .get(&(req.method().clone(), uri.path()))
         {
-            let mut req = req;
-            req.extensions_mut()
-                .insert(Established(self.on_establish.clone()));
             let response = handler(req, self.service.0.default_response());
             return std::future::ready(response);
         }
@@ -1040,8 +1014,8 @@ impl RelayService {
     ///
     /// If a `tls_config` is given, will serve the connection using HTTPS, otherwise HTTP.
     ///
-    /// If the connection did not fully upgrade to a relay WebSocket connection after
-    /// `establish_timeout`, the connection is aborted.
+    /// TLS and post-upgrade relay handshakes each get `establish_timeout`.
+    /// HTTP request headers have a separate 60s deadline; responses are not timed out.
     ///
     /// # Example
     ///
@@ -1100,54 +1074,74 @@ impl RelayService {
         tls_config: Option<TlsConfig>,
         establish_timeout: Duration,
     ) {
+        self.handle_connection_with_timeouts(
+            stream,
+            tls_config,
+            establish_timeout,
+            HEADER_READ_TIMEOUT,
+        )
+        .await;
+    }
+
+    async fn handle_connection_with_timeouts(
+        self,
+        stream: TcpStream,
+        tls_config: Option<TlsConfig>,
+        establish_timeout: Duration,
+        header_read_timeout: Duration,
+    ) {
         let metrics = self.0.metrics.clone();
         metrics.http_connections.inc();
-        // We create a notification token to be triggered once the connection is fully established
-        // and passed to the relay server.
-        let on_establish = Arc::new(Notify::new());
-        let service = RelayServiceWithNotify::new(self, on_establish.clone());
-
-        // This is the main connection future, driving the connection to completion.
-        let serve_fut = async move {
-            match tls_config {
-                Some(tls_config) => {
-                    debug!("HTTPS: serve connection");
-                    service.tls_serve_connection(stream, tls_config).await
-                }
-                None => {
-                    debug!("HTTP: serve connection");
-                    let stream = MaybeTlsStream::Plain(stream);
-                    service.serve_connection(stream).await
-                }
-            }
+        let service = RelayServiceWithNotify {
+            service: self,
+            on_establish: None,
+            establish_timeout,
         };
-
-        // We set a timeout for the connection to limit lingering connections during establishment.
-        // The timeout is cleared once the connection has completed the TLS and WebSocket
-        // handshakes and has been passed over to the relay protocol handler.
-        // If the timeout expires before that happens, the connection is aborted.
-        let res = clearable_timeout(establish_timeout, on_establish, serve_fut)
-            .await
-            .map_err(|_elapsed| e!(ServeConnectionError::EstablishTimeout))
-            .flatten();
+        let res = async {
+            let io = match tls_config {
+                Some(config) => match timeout(establish_timeout, config.accept(stream))
+                    .await
+                    .map_err(|_| e!(ServeConnectionError::EstablishTimeout))??
+                {
+                    Some(tls) => tls,
+                    None => return Ok(()), // ACME validation, no HTTP connection.
+                },
+                None => MaybeTlsStream::Plain(stream),
+            };
+            hyper::server::conn::http1::Builder::new()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(header_read_timeout)
+                .serve_connection(hyper_util::rt::TokioIo::new(io), service)
+                .with_upgrades()
+                .await
+                .map_err(|err| e!(ServeConnectionError::ServeConnection, err))
+        }
+        .await;
 
         metrics.http_connections_closed.inc();
 
         if let Err(error) = res {
             match error {
+                ServeConnectionError::EstablishTimeout { .. } => debug!("TLS handshake timed out"),
                 ServeConnectionError::ManualAccept { source, .. }
                 | ServeConnectionError::LetsEncryptAccept { source, .. }
-                    if source.kind() == std::io::ErrorKind::UnexpectedEof =>
+                | ServeConnectionError::TlsHandshake { source, .. }
+                    if peer_tls_error(&source) =>
                 {
-                    debug!(reason=?source, "peer disconnected");
+                    debug!(reason=?source, "peer ended TLS handshake");
                 }
-                // From hyper: <https://github.com/hyperium/hyper/commit/271bba16672ff54a44e043c5cc1ae6b9345bb172>
-                // `hyper::Error::IncompleteMessage` is hyper's equivalent of UnexpectedEof
-                ServeConnectionError::Https { source, .. }
-                | ServeConnectionError::Http { source, .. }
-                    if source.is_incomplete_message() =>
+                ServeConnectionError::ServeConnection { source, .. }
+                    if !source.is_user()
+                        && (source.is_incomplete_message()
+                            || source.is_timeout()
+                            || source.is_parse()
+                            || source.is_closed()
+                            || source.is_canceled()
+                            || std::error::Error::source(&source)
+                                .and_then(|e| e.downcast_ref::<std::io::Error>())
+                                .is_some_and(peer_io_disconnect)) =>
                 {
-                    debug!(reason=?source, "peer disconnected");
+                    debug!(reason=?source, "peer ended HTTP connection");
                 }
                 _ => {
                     metrics.http_connections_errored.inc();
@@ -1158,14 +1152,39 @@ impl RelayService {
     }
 }
 
-impl RelayServiceWithNotify {
-    /// Serves a TLS connection.
-    async fn tls_serve_connection(
+fn peer_io_disconnect(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionAborted
+    )
+}
+
+fn peer_tls_error(err: &std::io::Error) -> bool {
+    use rustls::{AlertDescription, Error};
+    peer_io_disconnect(err)
+        || matches!(
+            err.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+            Some(
+                Error::AlertReceived(
+                    AlertDescription::UnknownCA
+                        | AlertDescription::CertificateUnknown
+                        | AlertDescription::BadCertificate
+                ) | Error::InvalidMessage(_)
+                    | Error::InappropriateMessage { .. }
+                    | Error::InappropriateHandshakeMessage { .. }
+            )
+        )
+}
+
+impl TlsConfig {
+    async fn accept(
         self,
         stream: TcpStream,
-        tls_config: TlsConfig,
-    ) -> Result<(), ServeConnectionError> {
-        let TlsConfig { acceptor, config } = tls_config;
+    ) -> Result<Option<MaybeTlsStream>, ServeConnectionError> {
+        let Self { acceptor, config } = self;
         let stream = match acceptor {
             TlsAcceptor::LetsEncrypt(a) => {
                 match a
@@ -1175,7 +1194,7 @@ impl RelayServiceWithNotify {
                 {
                     None => {
                         info!("TLS[acme]: received TLS-ALPN-01 validation request");
-                        return Ok(());
+                        return Ok(None);
                     }
                     Some(start_handshake) => {
                         debug!("TLS[acme]: start handshake");
@@ -1196,16 +1215,7 @@ impl RelayServiceWithNotify {
                 MaybeTlsStream::Tls(tls_stream)
             }
         };
-        self.serve_connection(stream).await
-    }
-
-    /// Wrapper for the actual http connection (with upgrades)
-    async fn serve_connection(self, io: MaybeTlsStream) -> Result<(), ServeConnectionError> {
-        hyper::server::conn::http1::Builder::new()
-            .serve_connection(hyper_util::rt::TokioIo::new(io), self)
-            .with_upgrades()
-            .await
-            .map_err(|err| e!(ServeConnectionError::ServeConnection, err))
+        Ok(Some(stream))
     }
 }
 
@@ -1236,40 +1246,6 @@ impl std::ops::DerefMut for Handlers {
         &mut self.0
     }
 }
-
-/// Requires a future to complete before the specified duration elapses, unless the timeout is cleared.
-///
-/// If the future completes before the duration has elapsed, then the completed value is returned.
-/// Otherwise, an error is returned and the future is canceled.
-///
-/// If `clear_timeout` is triggered, the timeout is cleared and the future is always run to completion.
-async fn clearable_timeout<F: Future>(
-    timeout: Duration,
-    clear_timeout: Arc<Notify>,
-    fut: F,
-) -> Result<F::Output, Elapsed> {
-    tokio::pin!(fut);
-    let timeout = MaybeFuture::Some(tokio::time::sleep(timeout));
-    tokio::pin!(timeout);
-    loop {
-        tokio::select! {
-            biased;
-            res = &mut fut => {
-                return Ok(res);
-            }
-            _ = clear_timeout.notified() => {
-                timeout.as_mut().set_none();
-            },
-            _ = &mut timeout => {
-                return Err(Elapsed);
-            }
-        }
-    }
-}
-
-#[stack_error(derive)]
-#[error("Timeout elapsed")]
-struct Elapsed;
 
 #[cfg(test)]
 mod tests {
@@ -1841,6 +1817,207 @@ mod tests {
             .await;
         assert!(res.is_err());
         assert!(new_client_b.next().await.is_none());
+        Ok(())
+    }
+
+    const PHASE: Duration = Duration::from_millis(500);
+    const TEST_LIMIT: Duration = Duration::from_secs(5);
+
+    fn lifecycle_server(metrics: &Arc<Metrics>) -> ServerBuilder {
+        ServerBuilder::new("127.0.0.1:0".parse().unwrap())
+            .establish_timeout(PHASE)
+            .metrics(metrics.clone())
+    }
+
+    #[tokio::test]
+    async fn http_lifecycle_active_then_idle_keep_alive() -> HyperResult<()> {
+        use http_body_util::{BodyExt, Empty};
+        let metrics = Arc::new(Metrics::default());
+        let server = lifecycle_server(&metrics)
+            .request_handler(
+                Method::GET,
+                "/ping",
+                Box::new(|_, res| Ok(res.body(body_full("pong"))?)),
+            )
+            .spawn()
+            .await?;
+        let socket = TcpStream::connect(server.addr()).await?;
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket)).await?;
+        let conn = tokio::spawn(conn);
+        let ping = || {
+            Request::get("/ping")
+                .header("host", "localhost")
+                .body(Empty::<Bytes>::new())
+                .unwrap()
+        };
+        // This sender owns exactly one TCP connection and cannot reconnect.
+        let start = tokio::time::Instant::now();
+        let last_ping = loop {
+            let sent = tokio::time::Instant::now();
+            let res = timeout(TEST_LIMIT, sender.send_request(ping())).await??;
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(res.into_body().collect().await?.to_bytes(), "pong");
+            if sent - start > PHASE {
+                break sent;
+            }
+            tokio::time::sleep(PHASE / 4).await;
+        };
+        assert_eq!(metrics.http_connections.get(), 1);
+        assert_eq!(metrics.http_connections_closed.get(), 0);
+        // No next request: the new header deadline, not a connection-age timer, closes it.
+        timeout(TEST_LIMIT, conn).await???;
+        assert!(last_ping.elapsed() >= PHASE);
+        assert_eq!(metrics.http_connections_closed.get(), 1);
+        assert_eq!(metrics.http_connections_errored.get(), 0);
+        server.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_lifecycle_stream_outlives_header_deadline() -> HyperResult<()> {
+        use http_body_util::{BodyExt, Empty, StreamBody};
+        let metrics = Arc::new(Metrics::default());
+        let server = lifecycle_server(&metrics)
+            .request_handler(
+                Method::GET,
+                "/rc/watch",
+                Box::new(|_, res| {
+                    let frames =
+                        n0_future::stream::iter(["first", "last"]).then(|chunk| async move {
+                            if chunk == "last" {
+                                tokio::time::sleep(PHASE * 2).await;
+                            }
+                            Ok::<_, Infallible>(hyper::body::Frame::data(Bytes::from_static(
+                                chunk.as_bytes(),
+                            )))
+                        });
+                    Ok(res.body(Box::new(StreamBody::new(Box::pin(frames))) as BytesBody)?)
+                }),
+            )
+            .spawn()
+            .await?;
+        let socket = TcpStream::connect(server.addr()).await?;
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket)).await?;
+        let _conn = AbortOnDropHandle::new(tokio::spawn(conn));
+        let req = Request::get("/rc/watch")
+            .header("host", "localhost")
+            .body(Empty::<Bytes>::new())?;
+        let res = timeout(TEST_LIMIT, sender.send_request(req)).await??;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            timeout(TEST_LIMIT, res.into_body().collect())
+                .await??
+                .to_bytes(),
+            "firstlast"
+        );
+        assert_eq!(metrics.http_connections.get(), 1);
+        assert_eq!(metrics.http_connections_errored.get(), 0);
+        server.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_lifecycle_tls_waits_only_for_handshake_budget() -> HyperResult<()> {
+        let metrics = Arc::new(Metrics::default());
+        let server = lifecycle_server(&metrics)
+            .tls_config(Some(make_tls_config()))
+            .spawn()
+            .await?;
+        let start = tokio::time::Instant::now();
+        let mut socket = TcpStream::connect(server.addr()).await?;
+        assert_eq!(timeout(TEST_LIMIT, socket.read(&mut [0])).await??, 0);
+        assert!(start.elapsed() >= PHASE);
+        assert_eq!(metrics.http_connections_closed.get(), 1);
+        assert_eq!(metrics.http_connections_errored.get(), 0);
+        server.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn http_lifecycle_client_rejects_untrusted_cert() -> HyperResult<()> {
+        let metrics = Arc::new(Metrics::default());
+        let server = lifecycle_server(&metrics)
+            .tls_config(Some(make_tls_config()))
+            .spawn()
+            .await?;
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        let socket = TcpStream::connect(server.addr()).await?;
+        let err = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect("localhost".try_into()?, socket)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.get_ref()
+                .and_then(|e| e.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer
+            ))
+        ));
+        timeout(TEST_LIMIT, async {
+            while metrics.http_connections_closed.get() != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        assert!(logs_contain("AlertReceived(UnknownCA)"));
+        assert_eq!(metrics.http_connections_errored.get(), 0);
+        server.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn http_lifecycle_upgraded_relay_requires_timely_auth() -> HyperResult<()> {
+        let metrics = Arc::new(Metrics::default());
+        let server = lifecycle_server(&metrics).spawn().await?;
+        let uri = format!("ws://{}{RELAY_PATH}", server.addr());
+        let (mut ws, response) = tokio_websockets::ClientBuilder::new()
+            .uri(&uri)?
+            .add_header(
+                SEC_WEBSOCKET_PROTOCOL,
+                HeaderValue::from_static("iroh-relay-v2"),
+            )?
+            .connect()
+            .await?;
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        // A 101 alone must neither clear the relay deadline nor register a client.
+        timeout(TEST_LIMIT, async {
+            while let Some(Ok(_)) = ws.next().await {}
+        })
+        .await?;
+        assert!(logs_contain("relay authentication timed out"));
+        assert_eq!(metrics.accepts.get(), 0);
+        server.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_lifecycle_handler_failure_is_still_an_error() -> HyperResult<()> {
+        let metrics = Arc::new(Metrics::default());
+        let server = lifecycle_server(&metrics)
+            .request_handler(
+                Method::GET,
+                "/failed",
+                Box::new(|_, _| Err("handler failed".into())),
+            )
+            .spawn()
+            .await?;
+        let mut socket = TcpStream::connect(server.addr()).await?;
+        socket
+            .write_all(b"GET /failed HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await?;
+        assert_eq!(timeout(TEST_LIMIT, socket.read(&mut [0])).await??, 0);
+        assert_eq!(metrics.http_connections_closed.get(), 1);
+        assert_eq!(metrics.http_connections_errored.get(), 1);
+        server.shutdown();
         Ok(())
     }
 

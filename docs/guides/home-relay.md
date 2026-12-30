@@ -40,4 +40,7 @@ volumes:
   rc-relay:
 ```
 
+重建容器或从备份恢复时，请保留 `/var/lib/rc-relay/tls`：中转码里绑定的是该目录下自签证书的指纹。
+若证书重新生成，使用旧码的客户端会持续连接失败（`unknown CA`）。恢复原数据卷，或在这些客户端重新粘贴新中转码。
+
 其余证书与管理命令见 [apps/rc-relay/README.md](../../apps/rc-relay/README.md)。
