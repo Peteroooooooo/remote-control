@@ -255,8 +255,8 @@ pause
 
 ## 更新与许可
 
-- **应用内自动更新（GitHub + CNB 双源）**：Windows、Android、macOS 支持 **「设置 → 检查更新」** 或 `remote-control update`（macOS 非 App Translocation 且可写时就地替换，否则手动覆盖）。
-- **手动升级**：Linux 覆盖安装 `.deb` 或替换 `.tar.gz`；iOS 重签 `.ipa` 或用 AltStore / SideStore 源一键更新；HarmonyOS NEXT 重签 `.hap`。
+- **自动更新（GitHub + CNB）**：Win / macOS / Android 支持应用内更新或 `remote-control update`。
+- **手动升级**：Linux 覆盖 `.deb` / `.tar.gz`；iOS 走 AltStore 或重签 `.ipa`；鸿蒙重签 `.hap`。
 - AGPL-3.0 许可证，见 [LICENSE](LICENSE)。社区交流：[QQ 群](https://qm.qq.com/q/lFZXQWzKuW) · [Telegram 群](https://t.me/+ajbWIp_ct8kwNzc0) · [LINUX DO 讨论帖](https://linux.do/t/topic/3382510)。
 
 ## 代码签名政策（Code signing policy）
