@@ -337,7 +337,9 @@ mod property_tests {
             Devices::Display::{
                 DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
                 DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL,
-                DISPLAYCONFIG_PATH_INFO, QDC_ONLY_ACTIVE_PATHS, QUERY_DISPLAY_CONFIG_FLAGS,
+                DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_ROTATION, DISPLAYCONFIG_ROTATION_IDENTITY,
+                DISPLAYCONFIG_ROTATION_ROTATE90, DISPLAYCONFIG_SCALING, DISPLAYCONFIG_SCALING_CENTERED,
+                DISPLAYCONFIG_SCALING_IDENTITY, QDC_ONLY_ACTIVE_PATHS, QUERY_DISPLAY_CONFIG_FLAGS,
                 SDC_SAVE_TO_DATABASE, SET_DISPLAY_CONFIG_FLAGS,
             },
             Foundation::LUID,
@@ -352,6 +354,8 @@ mod property_tests {
     const PHYS_LUID: LUID = LUID { LowPart: 1, HighPart: 0 };
     const VIRT_LUID: LUID = LUID { LowPart: 99, HighPart: 0 };
     const WDDM3_HIGH_BIT: u32 = 0x0400_0000;
+    const IDENTITY: (DISPLAYCONFIG_ROTATION, DISPLAYCONFIG_SCALING) =
+        (DISPLAYCONFIG_ROTATION_IDENTITY, DISPLAYCONFIG_SCALING_IDENTITY);
 
     #[derive(Clone)]
     struct FakeTarget {
@@ -363,6 +367,7 @@ mod property_tests {
         active: bool,
         source_id: u32,
         position: (i32, i32),
+        orientation: (DISPLAYCONFIG_ROTATION, DISPLAYCONFIG_SCALING),
         device_name: String,
         mode: DisplayModeInfo,
         dpi: u16,
@@ -457,6 +462,7 @@ mod property_tests {
                 active: true,
                 source_id: 0,
                 position: (0, 0),
+                orientation: IDENTITY,
                 device_name: r"\\.\DISPLAY1".into(),
                 mode: DisplayModeInfo { width: 2560, height: 1440, hz: 60 },
                 dpi: 125,
@@ -472,6 +478,7 @@ mod property_tests {
                     active: true,
                     source_id: 0,
                     position: (0, 0),
+                    orientation: IDENTITY,
                     device_name: r"\\.\DISPLAY1".into(),
                     mode: DisplayModeInfo { width: 2560, height: 1440, hz: 60 },
                     dpi: 125,
@@ -485,6 +492,7 @@ mod property_tests {
                     active: false,
                     source_id: 1,
                     position: (2560, 0),
+                    orientation: IDENTITY,
                     device_name: r"\\.\DISPLAY2".into(),
                     mode: DisplayModeInfo { width: 1920, height: 1080, hz: 60 },
                     dpi: 100,
@@ -548,6 +556,7 @@ mod property_tests {
                 } else {
                     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI
                 };
+                (p.targetInfo.rotation, p.targetInfo.scaling) = if t.active { t.orientation } else { IDENTITY };
                 if t.active {
                     p.targetInfo.refreshRate.Numerator = t.mode.hz;
                     p.targetInfo.refreshRate.Denominator = 1;
@@ -654,6 +663,7 @@ mod property_tests {
                 active: auto_active,
                 source_id: sid,
                 position: (x, 0),
+                orientation: IDENTITY,
                 device_name: format!(r"\\.\DISPLAY_V{tid}"),
                 mode: init_mode,
                 dpi: 100,
@@ -762,6 +772,7 @@ mod property_tests {
                         t.active = true;
                         assert!(crate::ccd::same_luid(p.sourceInfo.adapterId, t.luid));
                         t.source_id = p.sourceInfo.id;
+                        t.orientation = (p.targetInfo.rotation, p.targetInfo.scaling);
                         let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
                         if let Some(m) = modes.and_then(|ms| ms.get(idx)) {
                             assert_eq!(m.infoType, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE);
@@ -1222,6 +1233,71 @@ mod property_tests {
             assert!(st.last_applied_modes_len > 0, "snapshot modes must be passed to SetDisplayConfig");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_privacy_restores_rotated_target_and_source_mode() {
+        for source_id in [0, 7] {
+            let hw = FakeHw::new_with_physicals(false);
+            let rotated = (DISPLAYCONFIG_ROTATION_ROTATE90, DISPLAYCONFIG_SCALING_CENTERED);
+            {
+                let mut st = hw.st.lock().unwrap();
+                st.targets[0].orientation = rotated;
+                st.targets[0].mode.hz = 75;
+            }
+            let (mgr, dir) = make_fake_manager(hw.clone(), "rotated_exit");
+            mgr.set_physical_privacy(true, "p1", "P1", DesiredSpec::default()).unwrap();
+            {
+                let mut st = hw.st.lock().unwrap();
+                let t = &mut st.targets[0];
+                assert!(!t.active);
+                t.source_id = source_id;
+                t.mode = DisplayModeInfo { width: 800, height: 600, hz: 30 };
+            }
+            let (all, _) = hw.query_config(QDC_ALL_PATHS).unwrap();
+            let sleeping = all.iter().find(|p| p.targetInfo.id == 100).unwrap();
+            assert_eq!((sleeping.targetInfo.rotation, sleeping.targetInfo.scaling), IDENTITY);
+            assert_eq!((sleeping.targetInfo.refreshRate.Numerator, sleeping.targetInfo.refreshRate.Denominator), (0, 0));
+
+            mgr.set_physical_privacy(false, "p1", "P1", DesiredSpec::default()).unwrap();
+            let st = hw.st.lock().unwrap();
+            let t = &st.targets[0];
+            assert!(t.active);
+            assert_eq!(t.source_id, source_id);
+            assert_eq!(t.orientation, rotated);
+            assert_eq!((t.mode.width, t.mode.height, t.mode.hz), (2560, 1440, 75));
+            drop(st);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn exit_privacy_keeps_remaining_clones_and_wddm3_virtual_when_first_clone_unplugs() {
+        let hw = FakeHw::new_with_physicals(true);
+        hw.wddm3_next.store(true, Ordering::Relaxed);
+        {
+            let mut st = hw.st.lock().unwrap();
+            st.targets[2] = st.targets[1].clone();
+            st.targets[2].base_target_id = 102;
+            st.reject_virtualized_target_id = true;
+        }
+        let (mgr, dir) = make_fake_manager(hw.clone(), "exit_clone_alias");
+        let spec = crate::proto::VdisplaySpec { width: 1920, height: 1080, hz: 60, dpi_percent: 100 };
+        mgr.set_physical_privacy_with_restore(true, "p1", "P1", DesiredSpec::default(), &[spec]).unwrap();
+        {
+            let mut st = hw.st.lock().unwrap();
+            st.unavailable_targets.push(100);
+            st.targets[1].source_id = 7;
+            st.targets[2].source_id = 7;
+        }
+
+        mgr.set_physical_privacy(false, "p1", "P1", DesiredSpec::default()).unwrap();
+        let st = hw.st.lock().unwrap();
+        assert!(!st.targets[0].active && !st.saw_unavailable_in_plan);
+        assert!(st.targets[1..3].iter().all(|t| t.active && t.source_id == 7));
+        assert!(st.targets.iter().any(|t| t.is_virtual && t.wddm3_alias && t.active));
+        drop(st);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

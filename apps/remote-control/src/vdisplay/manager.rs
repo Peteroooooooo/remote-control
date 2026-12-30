@@ -260,6 +260,99 @@ fn remap_path_modes(
     path
 }
 
+/// Returns (any expected, missing required). A snapshot member may be unplugged on privacy exit.
+fn append_snapshot_paths(
+    snap: &PhysicalSnapshot,
+    all: &[DISPLAYCONFIG_PATH_INFO],
+    plan: &mut Vec<DISPLAYCONFIG_PATH_INFO>,
+    modes: &mut Vec<DISPLAYCONFIG_MODE_INFO>,
+    skip: impl Fn(TargetKey) -> bool,
+    require_all: bool,
+) -> (bool, bool) {
+    let mut indices = HashMap::new();
+    let mut placed = vec![None; snap.paths.len()];
+    let mut expected = false;
+    for (i, sp) in snap.paths.iter().enumerate() {
+        let key = TargetKey::from_raw(sp);
+        if skip(key) {
+            continue;
+        }
+        expected = true;
+        // A clone's first snapshot member may have been skipped or unplugged.
+        let clone_of = snap.paths[..i].iter().zip(&placed)
+            .find_map(|(q, &idx)| if same_source(q, sp) { idx } else { None });
+        let Some(mut p) = all.iter().copied().filter(|p| {
+            same_logical_target(p, key) && !is_headless_placeholder_path(p)
+                && match clone_of {
+                    Some(j) => same_source(p, &plan[j]),
+                    None => source_unused(p, plan),
+                }
+        }).min_by_key(|p| !same_source(p, sp)) else {
+            if require_all {
+                return (true, true);
+            }
+            continue;
+        };
+        let saved = remap_path_modes(*sp, &snap.modes, modes, &mut indices);
+        let src = unsafe { saved.sourceInfo.Anonymous.modeInfoIdx };
+        let tgt = unsafe { saved.targetInfo.Anonymous.modeInfoIdx };
+        if let Some(m) = modes.get_mut(src as usize) {
+            m.adapterId = p.sourceInfo.adapterId;
+            m.id = p.sourceInfo.id;
+        }
+        if let Some(m) = modes.get_mut(tgt as usize) {
+            m.adapterId = p.targetInfo.adapterId;
+            m.id = p.targetInfo.id;
+        }
+        p.flags = DISPLAYCONFIG_PATH_ACTIVE;
+        p.sourceInfo.Anonymous.modeInfoIdx = src;
+        p.targetInfo.Anonymous.modeInfoIdx = tgt;
+        if tgt != DISPLAYCONFIG_PATH_MODE_IDX_INVALID
+            || (sp.targetInfo.refreshRate.Numerator != 0 && sp.targetInfo.refreshRate.Denominator != 0)
+        {
+            p.targetInfo.refreshRate = sp.targetInfo.refreshRate;
+        }
+        p.targetInfo.rotation = sp.targetInfo.rotation;
+        p.targetInfo.scaling = sp.targetInfo.scaling;
+        placed[i] = Some(plan.len());
+        plan.push(p);
+    }
+    (expected, false)
+}
+
+/// Returns true if a desired target is missing from the plan.
+fn append_desired_paths(
+    hw: &dyn VdisplayHw,
+    desired_keys: &[TargetKey],
+    all: &[DISPLAYCONFIG_PATH_INFO],
+    current_modes: &[DISPLAYCONFIG_MODE_INFO],
+    plan: &mut Vec<DISPLAYCONFIG_PATH_INFO>,
+    modes: &mut Vec<DISPLAYCONFIG_MODE_INFO>,
+    current_indices: &mut HashMap<u32, u32>,
+) -> bool {
+    for &key in desired_keys {
+        let mut p = if let Some(mut p) = all.iter().copied().find(|p| {
+            p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0 && p.targetInfo.targetAvailable.as_bool()
+                && same_luid(p.sourceInfo.adapterId, p.targetInfo.adapterId)
+                && same_logical_target(p, key) && source_unused(p, plan)
+        }) {
+            if p.targetInfo.id != key.target_id {
+                p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            }
+            remap_path_modes(p, current_modes, modes, current_indices)
+        } else if let Some(mut p) = find_ready_target_path_with(all, key, plan, |a, t| hw.target_device_path(a, t)) {
+            reset_path_modes(std::slice::from_mut(&mut p));
+            p
+        } else {
+            return true;
+        };
+        p.flags = DISPLAYCONFIG_PATH_ACTIVE;
+        p.targetInfo.id = key.target_id;
+        plan.push(p);
+    }
+    false
+}
+
 pub(super) fn apply_ccd_plan(
     hw: &dyn VdisplayHw,
     plan: &mut [DISPLAYCONFIG_PATH_INFO],
@@ -1217,47 +1310,10 @@ impl VirtualDisplayManager {
 
             let (all, current_modes) = hw.query_config(QDC_ALL_PATHS)?;
             let (mut plan, mut modes) = (Vec::new(), Vec::new());
-            let (mut saved_indices, mut current_indices) = (HashMap::new(), HashMap::new());
-            let mut missing = false;
-            if let Some(snap) = physical {
-                for (i, sp) in snap.paths.iter().enumerate() {
-                    let key = TargetKey::from_raw(sp);
-                    let clone_of = snap.paths[..i].iter().position(|q| same_source(q, sp));
-                    let Some(mut p) = all.iter().copied().filter(|p| {
-                        same_logical_target(p, key) && !is_headless_placeholder_path(p)
-                            && match clone_of {
-                                Some(j) => same_source(p, &plan[j]),
-                                None => source_unused(p, &plan),
-                            }
-                    }).min_by_key(|p| !same_source(p, sp)) else {
-                        missing = true;
-                        break;
-                    };
-                    let saved = remap_path_modes(*sp, &snap.modes, &mut modes, &mut saved_indices);
-                    let src = unsafe { saved.sourceInfo.Anonymous.modeInfoIdx };
-                    let tgt = unsafe { saved.targetInfo.Anonymous.modeInfoIdx };
-                    if let Some(m) = modes.get_mut(src as usize) {
-                        m.adapterId = p.sourceInfo.adapterId;
-                        m.id = p.sourceInfo.id;
-                    }
-                    if let Some(m) = modes.get_mut(tgt as usize) {
-                        m.adapterId = p.targetInfo.adapterId;
-                        m.id = p.targetInfo.id;
-                    }
-                    p.flags = DISPLAYCONFIG_PATH_ACTIVE;
-                    p.sourceInfo.Anonymous.modeInfoIdx = src;
-                    p.targetInfo.Anonymous.modeInfoIdx = tgt;
-                    if tgt != DISPLAYCONFIG_PATH_MODE_IDX_INVALID
-                        || (sp.targetInfo.refreshRate.Numerator != 0 && sp.targetInfo.refreshRate.Denominator != 0)
-                    {
-                        p.targetInfo.refreshRate = sp.targetInfo.refreshRate;
-                    }
-                    p.targetInfo.rotation = sp.targetInfo.rotation;
-                    p.targetInfo.scaling = sp.targetInfo.scaling;
-                    plan.push(p);
-                }
-            }
-            if missing {
+            let mut current_indices = HashMap::new();
+            if physical.is_some_and(|snap| {
+                append_snapshot_paths(snap, &all, &mut plan, &mut modes, |_| false, true).1
+            }) {
                 hw.sleep(Duration::from_millis(120));
                 continue;
             }
@@ -1276,28 +1332,9 @@ impl VirtualDisplayManager {
                 }
                 plan.push(remap_path_modes(p, &current_modes, &mut modes, &mut current_indices));
             }
-            for &key in desired_keys {
-                let mut p = if let Some(p) = all.iter().copied().find(|p| {
-                    p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0 && p.targetInfo.targetAvailable.as_bool()
-                        && same_luid(p.sourceInfo.adapterId, p.targetInfo.adapterId)
-                        && same_logical_target(p, key) && source_unused(p, &plan)
-                }) {
-                    let mut p = p;
-                    if p.targetInfo.id != key.target_id {
-                        p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-                    }
-                    remap_path_modes(p, &current_modes, &mut modes, &mut current_indices)
-                } else if let Some(mut p) = find_ready_target_path_with(&all, key, &plan, |a, t| hw.target_device_path(a, t)) {
-                    reset_path_modes(std::slice::from_mut(&mut p));
-                    p
-                } else {
-                    missing = true;
-                    break;
-                };
-                p.flags = DISPLAYCONFIG_PATH_ACTIVE;
-                p.targetInfo.id = key.target_id;
-                plan.push(p);
-            }
+            let missing = append_desired_paths(
+                hw, desired_keys, &all, &current_modes, &mut plan, &mut modes, &mut current_indices,
+            );
             if !missing {
                 if plan.is_empty() {
                     return Ok(applied); // Last headless virtual is removed by the driver in step 3.
@@ -1328,75 +1365,21 @@ impl VirtualDisplayManager {
         let mut last_rc = None;
         loop {
             let (all, current_modes) = hw.query_config(QDC_ALL_PATHS)?;
-            let mut plan: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
-            let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = Vec::new();
-            let mut snap_remap: HashMap<u32, u32> = HashMap::new();
-            let mut cur_remap: HashMap<u32, u32> = HashMap::new();
-            let mut uses_modes = false;
-            let mut snap_expected = false;
-
-            if let Some(snap) = snapshot {
-                for sp in &snap.paths {
-                    let sk = TargetKey::from_raw(sp);
-                    if desired_keys.iter().any(|&dk| same_logical_key(sk, dk))
-                        || removed_keys.iter().any(|&rk| same_logical_key(sk, rk))
-                    {
-                        continue;
-                    }
-                    snap_expected = true;
-                    // Keep exact source_id and remapped snapshot modes to preserve multi-monitor layout & Clone groups.
-                    if let Some(mut p) = all.iter().copied().find(|p| {
-                        same_logical_target(p, sk)
-                            && p.targetInfo.targetAvailable.as_bool()
-                            && same_luid(p.sourceInfo.adapterId, sp.sourceInfo.adapterId)
-                            && p.sourceInfo.id == sp.sourceInfo.id
-                    }) {
-                        p.flags = DISPLAYCONFIG_PATH_ACTIVE;
-                        p.sourceInfo.Anonymous.modeInfoIdx = unsafe { sp.sourceInfo.Anonymous.modeInfoIdx };
-                        p.targetInfo.Anonymous.modeInfoIdx = unsafe { sp.targetInfo.Anonymous.modeInfoIdx };
-                        plan.push(remap_path_modes(p, &snap.modes, &mut modes, &mut snap_remap));
-                        uses_modes = !modes.is_empty();
-                    } else if let Some(mut p) =
-                        find_ready_target_path_with(&all, sk, &plan, |a, t| hw.target_device_path(a, t))
-                    {
-                        p.flags = DISPLAYCONFIG_PATH_ACTIVE;
-                        p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-                        p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-                        plan.push(p);
-                    }
-                }
-            }
-
-            let mut missing = false;
-            for &dk in desired_keys {
-                if let Some(mut p) = all.iter().copied().find(|p| {
-                    (p.flags & DISPLAYCONFIG_PATH_ACTIVE) != 0
-                        && p.targetInfo.targetAvailable.as_bool()
-                        && same_luid(p.sourceInfo.adapterId, p.targetInfo.adapterId)
-                        && same_logical_target(p, dk)
-                        && source_unused(p, &plan)
-                }) {
-                    p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
-                    plan.push(remap_path_modes(p, &current_modes, &mut modes, &mut cur_remap));
-                    uses_modes = !modes.is_empty();
-                } else if let Some(mut p) =
-                    find_ready_target_path_with(&all, dk, &plan, |a, t| hw.target_device_path(a, t))
-                {
-                    p.flags = DISPLAYCONFIG_PATH_ACTIVE;
-                    p.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-                    p.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-                    plan.push(p);
-                } else {
-                    missing = true;
-                    break;
-                }
-            }
+            let (mut plan, mut modes) = (Vec::new(), Vec::new());
+            let snap_expected = snapshot.is_some_and(|snap| {
+                let skip = |key| desired_keys.iter().chain(removed_keys).any(|&k| same_logical_key(key, k));
+                append_snapshot_paths(snap, &all, &mut plan, &mut modes, skip, false).0
+            });
+            let missing = append_desired_paths(
+                hw, desired_keys, &all, &current_modes, &mut plan, &mut modes, &mut HashMap::new(),
+            );
 
             if !missing && !plan.is_empty() {
                 // Returning the physical primary to (0,0) displaces its virtual stand-in.
                 if snap_expected {
                     place_extended_sources(&plan, &mut modes, desired_keys);
                 }
+                let uses_modes = !modes.is_empty();
                 let rc = apply_ccd_plan(hw, &mut plan, &mut modes, uses_modes);
                 if rc == ERROR_SUCCESS.0 as i32 {
                     return Ok(());
