@@ -526,6 +526,10 @@ struct MonitorInfo: Identifiable, Equatable, Decodable {
     var dpiMinPercent: Int
     var dpiMaxPercent: Int
     var dpiSteps: [Int]
+    /// The host's physical displays are off: its virtual ones are the whole desktop.
+    var physicalOff: Bool
+    /// The host can switch them off for this session.
+    var canPhysicalOff: Bool
 
     var id: String { displayID.isEmpty ? "index:\(index)" : "display:\(displayID)" }
 
@@ -562,6 +566,7 @@ struct MonitorInfo: Identifiable, Equatable, Decodable {
         case dpiMinPercent = "dpi_min_percent"
         case dpiMaxPercent = "dpi_max_percent"
         case dpiSteps = "dpi_steps"
+        case physicalOff = "physical_off", canPhysicalOff = "can_physical_off"
     }
 
     init(from decoder: Decoder) throws {
@@ -583,6 +588,8 @@ struct MonitorInfo: Identifiable, Equatable, Decodable {
         dpiMinPercent = try c.decodeIfPresent(Int.self, forKey: .dpiMinPercent) ?? 0
         dpiMaxPercent = try c.decodeIfPresent(Int.self, forKey: .dpiMaxPercent) ?? 0
         dpiSteps = try c.decodeIfPresent([Int].self, forKey: .dpiSteps) ?? []
+        physicalOff = try c.decodeIfPresent(Bool.self, forKey: .physicalOff) ?? false
+        canPhysicalOff = try c.decodeIfPresent(Bool.self, forKey: .canPhysicalOff) ?? false
     }
 }
 

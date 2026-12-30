@@ -331,6 +331,8 @@ pub(super) enum MonAction {
     ToggleLockOnDisconnect,
     SetPrivacyMode(bool),
     ToggleRememberVdisplays,
+    /// The remote virtual displays as the whole desktop, or next to the physical ones.
+    VirtualMain(bool),
     MoreGameMouse,
     ToggleInvertScroll,
     ToggleClipboardSync,

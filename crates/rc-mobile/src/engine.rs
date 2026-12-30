@@ -633,6 +633,8 @@ struct Inner {
     display_save_revision: AtomicU64,
     confirmed_display_writes: Mutex<BTreeMap<String, (u64, String)>>,
     known_virtual_ids: Mutex<HashSet<String>>,
+    /// The host takes `Msg::SetVirtualMain`; one that does not would end the session.
+    can_physical_off: AtomicBool,
     pending_vdisplay: Mutex<Option<PendingAutoVdisplay>>,
     session_monitor_dpi: Mutex<BTreeMap<String, u16>>,
     audio: Mutex<AudioEngineState>,
@@ -974,6 +976,7 @@ fn take_session(inner: &Inner, generation: Option<u64>) -> Option<ActiveSession>
     if old.is_some() { inner.desktop.send_replace(None); }
     *inner.pending_vdisplay.lock().unwrap() = None;
     inner.known_virtual_ids.lock().unwrap().clear();
+    inner.can_physical_off.store(false, Ordering::SeqCst);
     inner.session_monitor_dpi.lock().unwrap().clear();
     inner.audio.lock().unwrap().end_session();
     {
@@ -1075,6 +1078,7 @@ impl Engine {
             display_save_revision: AtomicU64::new(0),
             confirmed_display_writes: Mutex::new(BTreeMap::new()),
             known_virtual_ids: Mutex::new(HashSet::new()),
+            can_physical_off: AtomicBool::new(false),
             pending_vdisplay: Mutex::new(None),
             session_monitor_dpi: Mutex::new(BTreeMap::new()),
             audio: Mutex::new(AudioEngineState::new(audio_allowed)),
@@ -1958,6 +1962,21 @@ impl Engine {
         }
     }
 
+    /// The host's virtual displays as its whole desktop, with the physical ones
+    /// off (`on`), or next to them. Without a virtual display one like this screen
+    /// is created first; the host handles the two in order.
+    pub fn set_virtual_main(&self, on: bool, width: u16, height: u16, hz: u16) {
+        let sess = self.inner.session.lock().unwrap();
+        let Some(s) = sess.as_ref() else {
+            return;
+        };
+        let has_virtual = !self.inner.known_virtual_ids.lock().unwrap().is_empty();
+        let can = self.inner.can_physical_off.load(Ordering::SeqCst);
+        for msg in virtual_main_requests(on, can, has_virtual, (width, height, hz)) {
+            s.send(msg);
+        }
+    }
+
     pub fn install_virtual_display_driver(&self) {
         if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
             s.send(Msg::VirtualDisplayDriverInstall);
@@ -2165,6 +2184,26 @@ impl Engine {
     }
 }
 
+/// What `Engine::set_virtual_main` sends; nothing to a host that does not know it.
+fn virtual_main_requests(on: bool, can: bool, has_virtual: bool, (w, h, hz): (u16, u16, u16)) -> Vec<Msg> {
+    let mut requests = Vec::new();
+    if !can {
+        return requests;
+    }
+    if on && !has_virtual {
+        let spec = DisplaySpec::following_controller(w.into(), h.into(), hz.into());
+        requests.push(Msg::VirtualDisplayCreate {
+            width: spec.width,
+            height: spec.height,
+            hz: spec.hz,
+            dpi_percent: 100,
+            auto: false,
+        });
+    }
+    requests.push(Msg::SetVirtualMain { on });
+    requests
+}
+
 /// Tracks virtual display IDs on the session and commits a pending headless auto-display
 /// preference only once the host confirms a new `Auto` virtual display in `Msg::Monitors`.
 fn apply_vdisplay_monitors(inner: &Inner, session_token: u64, list: &[MonitorDesc]) {
@@ -2174,6 +2213,7 @@ fn apply_vdisplay_monitors(inner: &Inner, session_token: u64, list: &[MonitorDes
         .map(|m| m.id.clone())
         .collect();
     *inner.known_virtual_ids.lock().unwrap() = current_virtual_ids;
+    inner.can_physical_off.store(list.iter().any(|m| m.can_physical_off), Ordering::SeqCst);
 
     let confirmed = {
         let mut pending_slot = inner.pending_vdisplay.lock().unwrap();
@@ -3083,6 +3123,21 @@ mod keep_tests {
     }
 
     #[test]
+    fn virtual_main_creates_a_display_only_when_there_is_none_and_never_asks_an_old_host() {
+        let size = (3000, 2000, 120);
+        assert!(virtual_main_requests(true, false, true, size).is_empty());
+        assert!(matches!(virtual_main_requests(true, true, true, size)[..], [Msg::SetVirtualMain { on: true }]));
+        assert!(matches!(virtual_main_requests(false, true, false, size)[..], [Msg::SetVirtualMain { on: false }]));
+        assert!(matches!(
+            virtual_main_requests(true, true, false, size)[..],
+            [
+                Msg::VirtualDisplayCreate { width: 3000, height: 2000, hz: 120, dpi_percent: 100, auto: false },
+                Msg::SetVirtualMain { on: true },
+            ]
+        ));
+    }
+
+    #[test]
     fn temporary_virtual_display_does_not_overwrite_headless_auto_pref() {
         let dir = std::env::temp_dir().join(format!("rc-vdisp-pref-{}", SecretKey::generate().public()));
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
@@ -3249,6 +3304,7 @@ mod keep_tests {
             app_state: Mutex::default(),
             hevc_supported: AtomicBool::new(true),
             known_virtual_ids: Mutex::new(HashSet::new()),
+            can_physical_off: AtomicBool::new(false),
             pending_vdisplay: Mutex::new(None),
             display_save_revision: AtomicU64::new(0),
             confirmed_display_writes: Mutex::new(BTreeMap::new()),

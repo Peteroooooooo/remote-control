@@ -110,6 +110,28 @@ pub(crate) fn create_vdisplay(custom: Option<(u16, u16, u16)>) -> bool {
     true
 }
 
+/// The viewer's choice what the remote virtual displays are for: the whole
+/// desktop, with the physical displays off, or more room next to them.
+pub(crate) fn set_virtual_main(main: bool) {
+    if window::is_closed() {
+        return;
+    }
+    let (_, displays) = window::monitors_list();
+    let choices = crate::viewer_menu::vdisp_role_choices(&displays, window::input(), window::detached());
+    if !choices.iter().any(|c| c.main == main && !c.checked) {
+        return;
+    }
+    window::clear_vdisplay_error();
+    for request in crate::viewer_menu::vdisp_role_requests(&displays, main, quality::follow_vdisplay_spec()) {
+        if !window::try_send_ctrl(request) {
+            window::set_vdisplay_error(tr(
+                "连接已断开，未发送切换请求", "Disconnected; the display change was not sent",
+            ).into());
+            return;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -84,6 +84,9 @@ mod power;
 mod liquid_glass;
 #[cfg(windows)]
 mod present;
+#[cfg(target_os = "macos")]
+#[path = "mac/physical_off.rs"]
+mod physical_off;
 mod popout_link;
 #[cfg_attr(target_os = "macos", path = "mac/privacy.rs")]
 #[cfg_attr(target_os = "linux", path = "linux/privacy.rs")]

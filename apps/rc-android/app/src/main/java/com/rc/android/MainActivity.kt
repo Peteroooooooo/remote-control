@@ -899,6 +899,7 @@ class MainActivity : ComponentActivity() {
                                     onSelectMonitor = { i -> state.monitors.getOrNull(i)?.let { vm.selectMonitor(state.sessionToken, it.id) } },
                                     onOpenCreateVirtualDisplay = { vm.openCreateVirtualDisplay(forNoDisplay = false) },
                                     onCloseVirtualDisplay = { vm.closeVirtualDisplay(it) },
+                                    onSetVirtualMain = vm::setVirtualMain,
                                     onSetMonitorDpi = vm::setMonitorDpi,
                                     onToggleRememberMonitorDpi = vm::toggleRememberMonitorDpi,
                                     onInstallVirtualDisplayDriver = { vm.installVirtualDisplayDriver() },

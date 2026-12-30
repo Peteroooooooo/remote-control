@@ -1889,6 +1889,18 @@ final class AppModel: ObservableObject {
         io.async { self.bridge.closeVirtualDisplay(monitor.displayID) }
     }
 
+    var canPhysicalOff: Bool { monitors.contains { $0.canPhysicalOff } }
+    var physicalOff: Bool { monitors.contains { $0.physicalOff } }
+
+    /// The virtual displays as the whole desktop, or next to the physical ones.
+    func setVirtualMain(_ on: Bool) {
+        guard !monitorSwitch.isPending, phase == .connected, canPhysicalOff, on != physicalOff else { return }
+        vdisplayError = nil
+        let spec = controllerSpec.evenDimensions
+        io.async { self.bridge.setVirtualMain(on, width: spec.width, height: spec.height, hz: spec.hz) }
+        showToast(MobileUiStrings.displayVdRoleSwitching(isChinese: !isEnglish))
+    }
+
     func installVirtualDisplayDriver() {
         guard !hostMac, canOpenVirtualDisplay, vdriverStatus == .notInstalled || vdriverStatus == .failed else { return }
         vdisplayError = nil

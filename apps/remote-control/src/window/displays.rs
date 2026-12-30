@@ -543,6 +543,8 @@ mod tests {
                 dpi_two_step: false,
                 protected: false,
                 is_privacy_auto: false,
+                physical_off: false,
+                can_physical_off: false,
             },
             MonitorDesc {
                 name: "DISPLAY2".into(),
@@ -563,6 +565,8 @@ mod tests {
                 dpi_two_step: false,
                 protected: false,
                 is_privacy_auto: false,
+                physical_off: false,
+                can_physical_off: false,
             },
         ];
         assert_eq!(display_label(&list, 0).as_deref(), Some(crate::i18n::tr("屏幕 1", "Display 1")));
@@ -589,6 +593,8 @@ mod tests {
             dpi_two_step: false,
             protected: false,
             is_privacy_auto: false,
+            physical_off: false,
+            can_physical_off: false,
         }
     }
 

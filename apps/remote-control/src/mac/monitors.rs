@@ -95,6 +95,12 @@ impl Selection {
         Ok(())
     }
 
+    /// The display the viewer asked for last, on screen yet or not.
+    pub(crate) fn wanted_or_active_id(&self) -> Option<String> {
+        let wanted = self.0.lock().unwrap().wanted_id.clone();
+        wanted.or_else(|| self.active_id())
+    }
+
     pub fn active_id(&self) -> Option<String> {
         let s = self.0.lock().unwrap();
         s.list.get(s.current).map(|m| m.id.clone())
@@ -288,6 +294,8 @@ fn describe_from(
         dpi_two_step: false,
         protected: false,
         is_privacy_auto: false,
+        physical_off: false,
+        can_physical_off: false,
     }
 }
 
@@ -361,13 +369,18 @@ pub(crate) fn enumerate_with(vdisp: Option<&VirtualDisplayManager>) -> Result<Ve
             || !crate::vdisplay_driver::is_rc_display(*id)
     };
     active.retain(visible);
-    enumerate_snapshot_with(
+    let mut list = enumerate_snapshot_with(
         Ok(active),
         || macsys::try_online_displays().map(|ids| ids.iter().any(visible)),
         asleep,
         describe,
         &vdisplays,
-    )
+    )?;
+    if let Some(vd) = vdisp {
+        let (off, can) = (vd.physical_off(), vd.can_physical_off());
+        for m in &mut list { (m.physical_off, m.can_physical_off) = (off, can); }
+    }
+    Ok(list)
 }
 
 fn enumerate_snapshot(ids: Result<Vec<CGDirectDisplayID>>, online: impl FnOnce() -> Result<bool>,
@@ -518,9 +531,10 @@ impl State {
         }
         let i = match choose(list, self.wanted_id.as_deref(), self.wanted_name.as_deref()) {
             Some(i) => i,
-            None if !self.pinned && self.wanted_virtual => {
+            // The physical displays going off is no reason to end a session either.
+            None if !self.pinned && (self.wanted_virtual || self.vdisp.as_ref().is_some_and(|vd| vd.physical_off())) => {
                 log!(
-                    "virtual display {} is gone; falling back to available display",
+                    "display {} is gone; falling back to available display",
                     self.wanted_id.as_deref().unwrap_or("")
                 );
                 list.iter().enumerate()

@@ -65,6 +65,9 @@ struct SessionMonitorSection: View {
                         .foregroundStyle(.secondary)
                     }
                 }
+                if model.canPhysicalOff {
+                    virtualRole
+                }
                 if let error = model.vdisplayError {
                     Text(error).font(.footnote).foregroundStyle(.red)
                 }
@@ -242,6 +245,28 @@ struct SessionMonitorSection: View {
             Text(model.tr("隐私与安全", "Privacy & Security"))
         } footer: {
             Text(privacySectionFooter)
+        }
+    }
+
+    private var virtualRole: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+            Picker(
+                model.tr("虚拟屏用作", "Use Virtual Display As"),
+                selection: Binding(get: { model.physicalOff }, set: { model.setVirtualMain($0) })
+            ) {
+                Text(model.tr("副屏", "Second Screen")).tag(false)
+                Text(model.tr("主屏", "Main Screen")).tag(true)
+            }
+            .pickerStyle(.menu)
+            .disabled(model.phase != .connected)
+            Text(model.physicalOff
+                ? model.tr("对方实体屏已关闭，断开连接后自动恢复。",
+                           "Remote physical displays are off. They come back when you disconnect.")
+                : model.tr("对方实体屏照常显示。选「主屏」会关闭实体屏，窗口都移到虚拟屏，断开后自动恢复。",
+                           "Remote physical displays stay on. Main Screen turns them off and moves all windows over; they come back when you disconnect."))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

@@ -386,6 +386,8 @@ fn finish_peer_disconnect(peer: &str, privacy: &crate::privacy::PrivacyControlle
     vdisplay: &Option<VirtualDisplayManager>, allow_privacy: bool, disconnect: Option<bool>, grace: Duration) {
     let Some(lock_on_disconnect) = disconnect else { return };
     if peer_has_desktop(peer) { return; }
+    #[cfg(target_os = "macos")]
+    let locks = privacy.is_active() || (allow_privacy && lock_on_disconnect);
     if privacy.is_active() {
         privacy.on_peer_disconnected(peer, grace);
     } else if allow_privacy && lock_on_disconnect {
@@ -393,6 +395,17 @@ fn finish_peer_disconnect(peer: &str, privacy: &crate::privacy::PrivacyControlle
     }
     if let Some(vd) = vdisplay {
         let protected: Vec<String> = privacy.protected_display().into_iter().collect();
+        // Switching the physical displays can hold the manager for seconds.
+        #[cfg(target_os = "macos")]
+        {
+            let vd = vd.clone();
+            let peer = peer.to_owned();
+            tokio::task::spawn_blocking(move || {
+                vd.schedule_physical_restore(&peer, grace, locks);
+                vd.on_peer_disconnected(&peer, &protected);
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
         vd.on_peer_disconnected(peer, &protected);
     }
 }
@@ -1017,8 +1030,11 @@ async fn stream(
                 if let Msg::Info { streaming, .. } = &mut m {
                     streaming.multi_touch_supported = cfg!(windows) && !read_only;
                 }
-                if read_only && let Msg::Monitors { list, .. } = &mut m {
-                    for screen in list { screen.dpi_min_percent = 0; screen.dpi_max_percent = 0; }
+                if let Msg::Monitors { list, .. } = &mut m {
+                    for screen in list {
+                        if read_only { screen.dpi_min_percent = 0; screen.dpi_max_percent = 0; }
+                        screen.can_physical_off &= allow_privacy;
+                    }
                 }
                 #[cfg(windows)]
                 if privacy_fwd.is_overlay_active() {
@@ -1158,6 +1174,8 @@ async fn stream(
         let p = privacy.clone();
         let (conn, wtx, sh) = (conn.clone(), wtx.clone(), sh.clone());
         let (cid, pname, req) = (peer_id.clone(), peer_name.clone(), hello.restore_vdisplays.clone());
+        #[cfg(target_os = "macos")]
+        let peer_id_main = peer_id.clone();
         let mut first_frame_rx = tx.subscribe_first_frame();
         Some(tokio::spawn(async move {
             // Wait until the first video frame has been queued (or channel closes) so
@@ -1171,6 +1189,8 @@ async fn stream(
                 return;
             }
             if !want_vdisplay_restore {
+                #[cfg(target_os = "macos")]
+                let vd_main = vd.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     let _ = vd.cleanup_expired();
                     #[cfg(windows)]
@@ -1178,6 +1198,14 @@ async fn stream(
                         let _ = vd.retire_auto_if_physical();
                     }
                 }).await;
+                #[cfg(target_os = "macos")]
+                if allow_privacy && vd_main.resumes_virtual_main(&peer_id_main) {
+                    let _display_op_guard = sh.display_op_lock.lock().await;
+                    if conn.close_reason().is_some() || sh.stop.load(Ordering::Relaxed) { return; }
+                    if vd_main.resumes_virtual_main(&peer_id_main) {
+                        set_virtual_main(vd_main, &sh, &wtx, &peer_id_main, true).await;
+                    }
+                }
                 return;
             }
             let _display_op_guard = sh.display_op_lock.lock().await;
@@ -1185,6 +1213,8 @@ async fn stream(
                 return;
             }
             let (conn_cancel, sh_cancel) = (conn.clone(), sh.clone());
+            #[cfg(target_os = "macos")]
+            let vd_main = vd.clone();
             match tokio::task::spawn_blocking(move || {
                 let _ = vd.cleanup_expired();
                 during_private_display_change(&conn_cancel, &sh_cancel, &p, Some(&vd), || vd.restore_remote_displays(&cid, &pname, &req, ||
@@ -1200,6 +1230,10 @@ async fn stream(
                     }
                     let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                     notify_detached_monitors_changed();
+                    #[cfg(target_os = "macos")]
+                    if allow_privacy && vd_main.resumes_virtual_main(&peer_id_main) {
+                        set_virtual_main(vd_main, &sh, &wtx, &peer_id_main, true).await;
+                    }
                 }
                 Err(e) => {
                     log!("vdisplay: restore remembered displays task failed: {e}");
@@ -1827,7 +1861,7 @@ fn normalize_ime_up(msg: Msg) -> (Msg, Option<u32>) {
 fn host_message_allowed(msg: &Msg, read_only: bool, allow_privacy: bool) -> bool {
     match msg {
         Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::VirtualDisplayDriverInstall
-        | Msg::SetMonitorDpi { .. } | Msg::GamepadDriverInstall | Msg::SetPrivacyScreen { .. }
+        | Msg::SetVirtualMain { .. } | Msg::SetMonitorDpi { .. } | Msg::GamepadDriverInstall | Msg::SetPrivacyScreen { .. }
         | Msg::Unlock { .. } => !read_only && allow_privacy,
         Msg::Ping { .. } | Msg::NeedKey { .. } | Msg::SetCodec { .. } | Msg::Quality(_) | Msg::Throttle { .. } | Msg::SelectMonitor { .. } => true,
         _ => !read_only,
@@ -1851,6 +1885,33 @@ fn enqueue_display(tx: &mpsc::Sender<DisplayOp>, output: &Arc<crate::video_tx::O
     Ok(())
 }
 
+/// `Msg::SetVirtualMain`: the stream moves to the virtual display before the
+/// physical ones go off, so the session never looks at a dark one.
+#[cfg(target_os = "macos")]
+async fn set_virtual_main(vd: VirtualDisplayManager, sh: &Arc<PipeShared>, wtx: &mpsc::UnboundedSender<Msg>, peer_id: &str, on: bool) {
+    let (state, peer) = (sh.clone(), peer_id.to_owned());
+    let result = tokio::task::spawn_blocking(move || {
+        if !on { return vd.leave_virtual_main(&peer); }
+        let target = vd.virtual_main_target(&peer, state.monitors.wanted_or_active_id().as_deref())
+            .ok_or_else(|| anyhow::anyhow!("{}", crate::i18n::tr("没有虚拟屏，请先新建一块", "There is no virtual display; create one first")))?;
+        if state.target_window.swap(0, Ordering::AcqRel) != 0 { state.target_window_changed.store(true, Ordering::Release); }
+        crate::monitors::set_wanted_id(&state.monitors, Some(target.id.clone()), true);
+        state.notify_wake();
+        vd.enter_virtual_main(&peer, &target.id)
+    }).await;
+    let error = match result {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(format!("{e:#}")),
+        Err(e) => Some(format!("internal error: {e}")),
+    };
+    if let Some(message) = error {
+        log!("vdisplay: {message}");
+        let _ = wtx.send(Msg::VirtualDisplayError { message });
+    }
+    sh.notify_wake();
+    sh.wake_win_watch();
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn display_op_worker(
     mut queue: mpsc::Receiver<DisplayOp>,
@@ -1865,6 +1926,10 @@ async fn display_op_worker(
     let session_id = conn.stable_id();
     let vdisplay = vdisplay.as_ref();
     let (peer_id, peer_name) = (peer_id.as_str(), peer_name.as_str());
+    // A viewer without a virtual display asks for one and makes it the main
+    // one in the same breath: one failure, one message.
+    #[cfg(target_os = "macos")]
+    let mut create_failed = false;
     while let Some((msg, privacy_hold)) = queue.recv().await {
         let _display_op_guard = sh.display_op_lock.lock().await;
         if queue.is_closed() || conn.close_reason().is_some() { break; }
@@ -1875,7 +1940,21 @@ async fn display_op_worker(
         let revision = None;
         #[cfg(target_os = "macos")]
         let revision = crate::monitors::ready(&sh.monitors, generation);
+        #[cfg(target_os = "macos")]
+        let after_failed_create = std::mem::take(&mut create_failed);
         match msg {
+            #[cfg(target_os = "macos")]
+            Msg::SetVirtualMain { on: true } if after_failed_create => {}
+            #[cfg(target_os = "macos")]
+            Msg::SetVirtualMain { on } => {
+                let Some(vd) = vdisplay.cloned() else {
+                    let _ = wtx.send(Msg::VirtualDisplayError {
+                        message: crate::i18n::tr("当前主机未启用虚拟屏管理", "Virtual display manager is unavailable on this host").into(),
+                    });
+                    continue;
+                };
+                set_virtual_main(vd, &sh, &wtx, peer_id, on).await;
+            }
             Msg::SetMonitorDpi { monitor_id, dpi_percent } if !read_only => {
                 let Some(m) = crate::monitors::snapshot(&sh.monitors).into_iter().find(|m| m.id == monitor_id)
                     else { continue; };
@@ -1940,9 +2019,13 @@ async fn display_op_worker(
                         notify_detached_monitors_changed();
                     }
                     Ok(Err(e)) => {
+                        #[cfg(target_os = "macos")]
+                        { create_failed = true; }
                         let _ = wtx.send(Msg::VirtualDisplayError { message: format!("{e:#}") });
                     }
                     Err(e) => {
+                        #[cfg(target_os = "macos")]
+                        { create_failed = true; }
                         let _ = wtx.send(Msg::VirtualDisplayError { message: format!("internal error: {e}") });
                     }
                 }
@@ -2554,7 +2637,7 @@ async fn control_loop(
                 Msg::VirtualDisplayDriverInstall => Msg::VirtualDisplayDriverStatus {
                     status: VDRIVER_FAILED, error: error.into(),
                 },
-                Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::SetMonitorDpi { .. } =>
+                Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::SetVirtualMain { .. } | Msg::SetMonitorDpi { .. } =>
                     Msg::VirtualDisplayError { message: error.into() },
                 Msg::SetPrivacyScreen { .. } => Msg::PrivacyScreenState {
                     on: privacy.is_active(), error: error.into(), allowed: false, physical: privacy.is_physical_active(),
@@ -2572,6 +2655,7 @@ async fn control_loop(
             | Msg::SetPrivacyScreen { .. } | Msg::SetMonitorDpi { .. }
             | Msg::SelectMonitor { .. })
             || (!cfg!(target_os = "macos") && matches!(msg, Msg::SendSas))
+            || (cfg!(target_os = "macos") && matches!(msg, Msg::SetVirtualMain { .. }))
         {
             if matches!(msg, Msg::SelectMonitor { .. }) {
                 last_client_key_req = None;

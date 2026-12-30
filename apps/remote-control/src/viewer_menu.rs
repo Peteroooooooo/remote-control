@@ -1,8 +1,8 @@
 //! Desktop viewer menu presentation only. No commands, settings writes or host authorization.
 use std::collections::HashSet;
 use crate::i18n::tr;
-use crate::proto::{AudioCfg, MonitorDesc, Streaming, VDISP_KIND_AUTO, VDISP_KIND_PERSISTENT,
-    VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED};
+use crate::proto::{AudioCfg, MonitorDesc, Msg, Streaming, VDISP_KIND_AUTO, VDISP_KIND_PERSISTENT,
+    VDRIVER_FAILED, VDRIVER_INSTALLED, VDRIVER_INSTALLING, VDRIVER_NOT_INSTALLED, VdisplaySpec};
 
 pub(crate) const HOST_VDISPLAY_LIMIT: usize = crate::vdisplay::MAX_VIRTUAL_DISPLAYS;
 pub(crate) const VDISP_RES_PRESETS: &[(u16, u16)] = &[
@@ -381,6 +381,47 @@ pub(crate) fn no_display_card<'a>(
     NoDisplayCard { title, detail, button }
 }
 
+/// One of the two uses of the remote virtual displays: next to the physical
+/// ones, or instead of them (`Msg::SetVirtualMain`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct VdispRoleChoice {
+    pub main: bool,
+    pub label: &'static str,
+    pub subtitle: &'static str,
+    pub checked: bool,
+}
+
+/// Nothing when the host cannot switch its physical displays off, or this
+/// session may not ask it to.
+pub(crate) fn vdisp_role_choices(displays: &[MonitorDesc], input: bool, detached: bool) -> Vec<VdispRoleChoice> {
+    if !input || detached || !displays.iter().any(|m| m.can_physical_off) { return Vec::new(); }
+    let main = displays.iter().any(|m| m.physical_off);
+    vec![
+        VdispRoleChoice {
+            main: false, checked: !main,
+            label: tr("虚拟屏作为副屏", "Virtual Display as Second Screen"),
+            subtitle: tr("对方实体屏照常显示", "Remote physical displays stay on"),
+        },
+        VdispRoleChoice {
+            main: true, checked: main,
+            label: tr("虚拟屏作为主屏", "Virtual Display as Main Screen"),
+            subtitle: if main { tr("对方实体屏已关闭，断开后自动恢复", "Remote physical displays are off until you disconnect") }
+                else { tr("关闭对方实体屏，窗口都移到虚拟屏", "Turns the remote physical displays off and moves all windows over") },
+        },
+    ]
+}
+
+/// What to send for a choice. Without a virtual display one like this screen comes first.
+pub(crate) fn vdisp_role_requests(displays: &[MonitorDesc], main: bool, follow: VdisplaySpec) -> Vec<Msg> {
+    let mut requests = Vec::new();
+    if main && !displays.iter().any(|m| m.is_virtual) {
+        let VdisplaySpec { width, height, hz, dpi_percent } = follow;
+        requests.push(Msg::VirtualDisplayCreate { width, height, hz, dpi_percent, auto: false });
+    }
+    requests.push(Msg::SetVirtualMain { on: main });
+    requests
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct FilesCaps {
     pub can_send: bool,
@@ -685,6 +726,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn virtual_display_role_needs_a_capable_host_and_a_display_to_be_main() {
+        let physical = MonitorDesc { can_physical_off: true, ..Default::default() };
+        let virt = MonitorDesc { is_virtual: true, ..physical.clone() };
+        let checked = |list: &[MonitorDesc]| vdisp_role_choices(list, true, false).iter().map(|c| (c.main, c.checked)).collect::<Vec<_>>();
+        assert_eq!(checked(std::slice::from_ref(&physical)), [(false, true), (true, false)]);
+        assert_eq!(checked(&[MonitorDesc { physical_off: true, ..virt.clone() }]), [(false, false), (true, true)]);
+        // An older or incapable host, a viewer that only watches, a pop-out window.
+        assert!(checked(&[MonitorDesc::default()]).is_empty());
+        assert!(checked(&[]).is_empty());
+        assert!(vdisp_role_choices(std::slice::from_ref(&physical), false, false).is_empty());
+        assert!(vdisp_role_choices(std::slice::from_ref(&physical), true, true).is_empty());
+
+        let follow = VdisplaySpec { width: 3000, height: 2000, hz: 120, dpi_percent: 200 };
+        assert!(matches!(vdisp_role_requests(std::slice::from_ref(&physical), true, follow)[..], [
+            Msg::VirtualDisplayCreate { width: 3000, height: 2000, hz: 120, dpi_percent: 200, auto: false },
+            Msg::SetVirtualMain { on: true },
+        ]));
+        assert!(matches!(vdisp_role_requests(&[physical.clone(), virt], true, follow)[..], [Msg::SetVirtualMain { on: true }]));
+        assert!(matches!(vdisp_role_requests(&[physical], false, follow)[..], [Msg::SetVirtualMain { on: false }]));
     }
 
     #[test]

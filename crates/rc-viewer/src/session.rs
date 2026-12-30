@@ -168,6 +168,8 @@ struct MonitorJson<'a> {
     dpi_min_percent: u16,
     dpi_max_percent: u16,
     dpi_steps: &'static [u16],
+    physical_off: bool,
+    can_physical_off: bool,
 }
 
 #[derive(Serialize)]
@@ -2016,6 +2018,8 @@ async fn run_session(
                             dpi_min_percent: m.dpi_min_percent,
                             dpi_max_percent: m.dpi_max_percent,
                             dpi_steps: rc_proto::proto::dpi_steps_for(m),
+                            physical_off: m.physical_off,
+                            can_physical_off: m.can_physical_off,
                         })
                         .collect();
                     if let Ok(json) = serde_json::to_string(&items) {
@@ -2307,7 +2311,7 @@ fn flush_takeover_ctrl(
         match msg {
             ref input if is_common_input(input) => {}
             Msg::InputTick { .. } | Msg::TouchFrame(_) | Msg::ReleaseAll | Msg::SetMonitorDpi { .. } => {}
-            Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } => {
+            Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::SetVirtualMain { .. } => {
                 dropped_vdisplay_op = true;
             }
             Msg::VirtualDisplayDriverInstall => {

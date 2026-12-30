@@ -29,6 +29,8 @@ pub(super) enum Action {
     Create(VdisplaySpec, bool),
     CustomVdisplay,
     Close(String),
+    /// The remote virtual displays as the whole desktop, or next to the physical ones.
+    VirtualMain(bool),
     /// Install (or retry) the virtual display driver on a Windows host.
     InstallDriver,
 }
@@ -399,6 +401,16 @@ pub(super) fn displays(s: &DisplayState<'_>) -> Vec<Row> {
             }
             VdispSectionAction::Create { .. } | VdispSectionAction::InstallDriver { .. } | VdispSectionAction::Hidden => {}
         }
+        for c in viewer_menu::vdisp_role_choices(s.list, s.input, s.detached) {
+            vdisp_rows.push(opt_rich(
+                c.label,
+                Some(c.subtitle.into()),
+                Some(if c.main { "display.and.arrow.down" } else { "rectangle.on.rectangle" }),
+                Action::VirtualMain(c.main),
+                c.checked,
+                !c.checked,
+            ));
+        }
         if restore.visible {
             vdisp_rows.push(opt_rich(
                 tr("恢复虚拟屏", "Restore Virtual Displays"),
@@ -581,6 +593,25 @@ mod tests {
         let rows = displays(&state);
         assert!(!has(&rows, &|a, _, en| matches!(a, Action::Create(..)) && en));
         assert!(!has(&rows, &|a, _, en| matches!(a, Action::Display(i, _) if *i != 0) && en));
+    }
+
+    #[test]
+    fn virtual_display_role_shows_the_state_and_offers_the_other_one() {
+        let mut m = MonitorDesc { id: "vd".into(), is_virtual: true, can_physical_off: true, ..Default::default() };
+        let rows = |m: &MonitorDesc| displays(&DisplayState {
+            host: HostOs::Mac, input: true, current: 0, list: std::slice::from_ref(m), scale: 0, remember: false,
+            vdisp_mem_supported: true, remember_vdisplays: false, remembered_vdisplay_count: 0,
+            privacy: false, privacy_physical: false, can_switch: true, closing: &Default::default(),
+            driver: VDRIVER_INSTALLED, follow: Default::default(),
+            detached: false, detached_ids: &Default::default(), can_popout: false, opening: &[], failed: &[],
+        });
+        for main in [false, true] {
+            m.physical_off = main;
+            assert!(has(&rows(&m), &|a, on, enabled| *a == Action::VirtualMain(main) && on && !enabled));
+            assert!(has(&rows(&m), &|a, on, enabled| *a == Action::VirtualMain(!main) && !on && enabled));
+        }
+        m.can_physical_off = false;
+        assert!(!has(&rows(&m), &|a, _, _| matches!(a, Action::VirtualMain(_))));
     }
 
     #[test]

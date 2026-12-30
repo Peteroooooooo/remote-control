@@ -286,6 +286,12 @@ unsafe extern "C-unwind" fn on_display_reconfig(
     _flags: objc2_core_graphics::CGDisplayChangeSummaryFlags,
     _user_info: *mut c_void,
 ) {
+    display_state_changed();
+}
+
+/// Makes every session look at the displays again, also for a change only the
+/// host knows about (the physical displays' switch).
+pub(crate) fn display_state_changed() {
     DISPLAY_CONFIG_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let wakes: Vec<_> = DISPLAY_RECONFIG_WAKES
         .lock()

@@ -206,6 +206,8 @@ pub(super) fn test_look() -> Look {
                 dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300, dpi_two_step: false,
                 protected: false,
                 is_privacy_auto: false,
+                physical_off: false,
+                can_physical_off: false,
             },
             MonitorDesc {
                 name: "DISPLAY2".into(),
@@ -223,6 +225,8 @@ pub(super) fn test_look() -> Look {
                 dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300, dpi_two_step: false,
                 protected: false,
                 is_privacy_auto: false,
+                physical_off: false,
+                can_physical_off: false,
             },
             MonitorDesc {
                 name: "DISPLAY3".into(),
@@ -240,6 +244,8 @@ pub(super) fn test_look() -> Look {
                 dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300, dpi_two_step: false,
                 protected: false,
                 is_privacy_auto: false,
+                physical_off: false,
+                can_physical_off: false,
             },
         ],
         windows: vec![

@@ -555,6 +555,8 @@ export interface MonitorInfoInit {
   slot?: number;
   dpiPercent?: number;
   dpiSteps?: number[];
+  physicalOff?: boolean;
+  canPhysicalOff?: boolean;
 }
 
 export class MonitorInfo {
@@ -573,6 +575,10 @@ export class MonitorInfo {
   readonly slot: number;
   readonly dpiPercent: number;
   readonly dpiSteps: number[];
+  /** The host's physical displays are off: its virtual ones are the whole desktop. */
+  readonly physicalOff: boolean;
+  /** The host can switch them off for this session. */
+  readonly canPhysicalOff: boolean;
 
   constructor(init: MonitorInfoInit) {
     this.index = init.index;
@@ -590,6 +596,8 @@ export class MonitorInfo {
     this.slot = init.slot !== undefined ? init.slot : 0;
     this.dpiPercent = init.dpiPercent !== undefined ? init.dpiPercent : 0;
     this.dpiSteps = init.dpiSteps !== undefined ? init.dpiSteps.slice() : [];
+    this.physicalOff = init.physicalOff !== undefined ? init.physicalOff : false;
+    this.canPhysicalOff = init.canPhysicalOff !== undefined ? init.canPhysicalOff : false;
   }
 
   get scaleLabel(): string {

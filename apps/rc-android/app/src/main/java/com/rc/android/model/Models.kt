@@ -301,6 +301,10 @@ data class MonitorInfo(
     val slot: Int = 0,
     val dpiPercent: Int = 0,
     val dpiSteps: List<Int> = emptyList(),
+    /** The host's physical displays are off: its virtual ones are the whole desktop. */
+    val physicalOff: Boolean = false,
+    /** The host can switch them off for this session. */
+    val canPhysicalOff: Boolean = false,
 ) {
     val scaleLabel: String get() = if (dpiPercent > 0) " · $dpiPercent%" else ""
 

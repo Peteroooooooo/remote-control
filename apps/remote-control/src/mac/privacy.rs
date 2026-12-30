@@ -537,7 +537,17 @@ fn start_ping(control: &Arc<Mutex<Control>>, epoch: u64, mut stdin: std::process
 
 impl PrivacyController {
     pub fn new(_key_path: PathBuf, _service: bool, vdisplay: Option<VirtualDisplayManager>) -> Self {
-        PrivacyController { op_lock: Arc::default(), vdisplay, original_modes: Arc::default() }
+        let ctrl = PrivacyController { op_lock: Arc::default(), vdisplay, original_modes: Arc::default() };
+        if let Some(vd) = &ctrl.vdisplay {
+            // A display that was off when its controller left kept that one's scale.
+            let (op_lock, original_modes) = (Arc::downgrade(&ctrl.op_lock), Arc::downgrade(&ctrl.original_modes));
+            vd.set_on_physical_back(Arc::new(move || {
+                if let (Some(op_lock), Some(original_modes)) = (op_lock.upgrade(), original_modes.upgrade()) {
+                    PrivacyController { op_lock, vdisplay: None, original_modes }.restore_dpi_if_idle();
+                }
+            }));
+        }
+        ctrl
     }
 
     // The first observer of a dead helper reserves Stopping. Reap outside

@@ -622,6 +622,30 @@
     "zh": "关闭虚拟屏",
     "en": "Close virtual display"
   },
+  "display.vdRole": {
+    "zh": "虚拟屏用作",
+    "en": "Use Virtual Display As"
+  },
+  "display.vdRoleSecond": {
+    "zh": "副屏",
+    "en": "Second Screen"
+  },
+  "display.vdRoleMain": {
+    "zh": "主屏",
+    "en": "Main Screen"
+  },
+  "display.vdRoleSecondHint": {
+    "zh": "对方实体屏照常显示。选「主屏」会关闭实体屏，窗口都移到虚拟屏，断开后自动恢复。",
+    "en": "Remote physical displays stay on. Main Screen turns them off and moves all windows over; they come back when you disconnect."
+  },
+  "display.vdRoleMainHint": {
+    "zh": "对方实体屏已关闭，断开连接后自动恢复。",
+    "en": "Remote physical displays are off. They come back when you disconnect."
+  },
+  "display.vdRoleSwitching": {
+    "zh": "正在切换显示器…",
+    "en": "Switching displays…"
+  },
   "security.privacyScreen": {
     "zh": "隐私屏",
     "en": "Privacy Screen"

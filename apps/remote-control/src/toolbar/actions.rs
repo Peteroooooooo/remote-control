@@ -1408,7 +1408,7 @@ pub(super) enum MonEffect {
     ToggleRememberMonitorDpi, CloseVirtual(String), PullWindow(u64),
     CreateDraft(Option<(u16, u16, u16)>), CreatePreset(Option<(u16, u16, u16)>), InstallDriver,
     DismissErr, TogglePrivacy, ToggleAutoPrivacy, ToggleLockOnDisconnect,
-    SetPrivacyMode(bool), ToggleRememberVdisplays,
+    SetPrivacyMode(bool), ToggleRememberVdisplays, VirtualMain(bool),
     ToggleClipboardSync, ToggleInvertScroll, ToggleSwapCtrlCmd, ToggleLocalPassthrough,
     GameMouse, SendSas, Unlock, Terminal, SendChord(&'static [u16]),
     FilesPick(HWND), FilesOpenDefaultDir, FilesCancel(String), FilesRetry(String),
@@ -1473,6 +1473,7 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
         MonAction::ToggleLockOnDisconnect => return E::ToggleLockOnDisconnect,
         MonAction::SetPrivacyMode(overlay) => return E::SetPrivacyMode(overlay),
         MonAction::ToggleRememberVdisplays => return E::ToggleRememberVdisplays,
+        MonAction::VirtualMain(on) => return E::VirtualMain(on),
         MonAction::OpenNoDisplayCreate => {
             st.no_disp_create_open = true;
             st.mon_field = None;
@@ -1620,6 +1621,7 @@ impl MonEffect {
             Self::ToggleRememberVdisplays => {
                 if window::input() && !window::detached() { window::toggle_remember_vdisplays(); }
             }
+            Self::VirtualMain(on) => viewer_actions::set_virtual_main(on),
             Self::ToggleClipboardSync => { if viewer_actions::toggle_clipboard_sync().is_none() { return false; } }
             Self::ToggleInvertScroll => { if viewer_actions::toggle_invert_scroll().is_none() { return false; } }
             Self::ToggleSwapCtrlCmd => { if viewer_actions::toggle_swap_ctrl_cmd().is_none() { return false; } }
@@ -2142,6 +2144,7 @@ pub(super) fn run_cascade_action(st: &mut State, action: CascadeAction) -> MonEf
             let close_after = matches!(
                 m,
                 MonAction::SetMonitorDpi(..)
+                    | MonAction::VirtualMain(_)
                     | MonAction::InstallDriver
                     | MonAction::MoreGameMouse
                     | MonAction::MoreSendSas

@@ -3769,6 +3769,9 @@ export struct FullscreenScreen {
         onCloseVirtualDisplay: (slot: number): void => {
           this.closeVirtualDisplayBySlot(slot);
         },
+        onSetVirtualMain: (on: boolean): void => {
+          this.store.setVirtualMain(on);
+        },
         onInstallVirtualDriver: (): void => {
           this.store.installVirtualDisplayDriver();
         },
