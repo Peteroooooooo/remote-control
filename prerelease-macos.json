@@ -1,0 +1,24 @@
+{
+  "version": "1.5.7-rc.10",
+  "notes": "",
+  "platforms": {
+    "arm64": {
+      "sha256": "1e7b367c2eea528928c53db1e2bd05bb62e76052d173665ddaee678e1d76229d",
+      "size": 9384924,
+      "urls": [
+        "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/v1.5.7-rc.10/remote-control-macos-arm64.zip",
+        "https://github.com/Peteroooooooo/remote-control/releases/download/v1.5.7-rc.10/remote-control-macos-arm64.zip"
+      ],
+      "sig": "7c9fdc5205d5e3c08aa6e7741fb2b0841238f74ec824d6ebff7060274a4533e9f784cedf718d2e90596de47a9a0c6852c65a1dfb3926262432a4c44198c2870c"
+    },
+    "x86_64": {
+      "sha256": "6931d6ba70abd1d751cb632252e5e6d3e622b1aceb32093295e674e0548ab1ca",
+      "size": 10581168,
+      "urls": [
+        "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/v1.5.7-rc.10/remote-control-macos-x86_64.zip",
+        "https://github.com/Peteroooooooo/remote-control/releases/download/v1.5.7-rc.10/remote-control-macos-x86_64.zip"
+      ],
+      "sig": "9f2b0f9e84456f7563468b4818802bcd2ba34d49c827eab397dd98c251254cb0849b7b411dd6eaa0a3b36b4255179c20196b57341d3b075a8c0b114c5b34bb04"
+    }
+  }
+}

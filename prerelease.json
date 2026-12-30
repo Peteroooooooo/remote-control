@@ -1,0 +1,21 @@
+{
+  "version": "1.5.7-rc.10",
+  "sha256": "973ced4827e94b7bad3606bd335f85e82afdb0e7e5b9357353638e76fc5bf6ac",
+  "notes": "",
+  "urls": [
+    "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/v1.5.7-rc.10/remote-control.exe",
+    "https://github.com/Peteroooooooo/remote-control/releases/download/v1.5.7-rc.10/remote-control.exe"
+  ],
+  "sig": "f7e3d8b47bce2e5b7484bafdfc9dabd5dd37a96199399af97e6dd4f2561e0632ade631eef4bff1c538f0cff0f7ccbfa1b62cf6aeb95b4ee6d0be4643711f4c03",
+  "android": {
+    "version": "1.5.7-rc.10",
+    "notes": "",
+    "code": 100500710,
+    "sha256": "bc8b4990c1644994077812a0cbd994090d7758b82451c35ef277d5221315b299",
+    "size": 7612695,
+    "urls": [
+      "https://cnb.cool/peteroooooooo/remote-control/-/releases/download/v1.5.7-rc.10/remote-control.apk",
+      "https://github.com/Peteroooooooo/remote-control/releases/download/v1.5.7-rc.10/remote-control.apk"
+    ]
+  }
+}
