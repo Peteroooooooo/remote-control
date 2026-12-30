@@ -145,6 +145,13 @@ pub fn node_protocols() -> Vec<Vec<u8>> {
     ]
 }
 
+/// Session route policy. TCP applies to relay traffic only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionRoute {
+    pub relay_only: bool,
+    pub relay_tcp: bool,
+}
+
 /// Which relays an endpoint keeps a connection to (its home is the fastest).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Relays {
@@ -166,7 +173,7 @@ pub struct Relays {
 impl Relays {
     pub fn map(&self) -> Option<RelayMap> {
         rc_relay::tls::learn_all(self.own.iter().chain(&self.theirs));
-        self.map_no_learn()
+        self.map_no_learn(false)
     }
 
     /// The configured entries to which this policy attaches its device proof.
@@ -180,12 +187,12 @@ impl Relays {
         self.token.is_some() && self.configured().next().is_some()
     }
 
-    pub fn map_no_learn(&self) -> Option<RelayMap> {
+    pub fn map_no_learn(&self, relay_tcp: bool) -> Option<RelayMap> {
         let mut v: Vec<RelayConfig> = Vec::new();
         if self.own.is_empty() && self.public {
-            v.extend(public_relays().into_iter().map(RelayConfig::from));
+            v.extend(public_relays().into_iter().map(|url| relay_config_with_tcp(url, false, None, relay_tcp)));
         }
-        v.extend(self.configured().map(|(u, keep)| relay_config(u.clone(), keep, self.token.as_deref())));
+        v.extend(self.configured().map(|(u, keep)| relay_config_with_tcp(u.clone(), keep, self.token.as_deref(), relay_tcp)));
         (!v.is_empty()).then(|| RelayMap::from_iter(v))
     }
 }
@@ -210,7 +217,7 @@ pub async fn endpoint(secret: SecretKey, relays: &Relays, ip: bool) -> Result<En
 
 /// Dial one viewer session without changing the node's pacing, routing or trust.
 pub async fn viewer_endpoint(
-    secret: SecretKey, relays: &Relays, ip: bool, primary_relays: Option<Vec<RelayUrl>>,
+    secret: SecretKey, relays: &Relays, route: SessionRoute, primary_relays: Option<Vec<RelayUrl>>,
 ) -> Result<Endpoint> {
     let ca = rc_relay::tls::ca_with_pins(relays.configured().map(|(url, _)| url));
     let prefer = Prefer::with_classifier(is_public, egress_kind).with_primary_snapshot(primary_relays.unwrap_or_default());
@@ -219,7 +226,7 @@ pub async fn viewer_endpoint(
     let routes = RouteHook(classify.clone());
     let prefer = prefer.with_easytier_transport(move |id, addr| classify(id, addr));
     let b = builder(secret, transport_config(), ca, prefer).await.hooks(routes).alpns(Vec::new());
-    bind(b, relays.map_no_learn(), ip).await
+    bind(b, relays.map_no_learn(route.relay_tcp), !route.relay_only).await
 }
 
 /// Stable listener for paired LAN/VPN peers. UDP 47821 is reserved for discovery.
@@ -1073,10 +1080,28 @@ mod tests {
             let mut policy = Relays { own, theirs, public: allow_public, ..Default::default() };
             for token in [None, Some("device-proof".to_owned())] {
                 policy.token = token;
-                let map = policy.map_no_learn();
+                let map = policy.map_no_learn(false);
                 let actual = map.is_some_and(|m| m.relays::<Vec<_>>().iter().any(|c| c.auth_token.is_some()));
                 assert_eq!(actual, expected && policy.token.is_some());
                 assert_eq!(policy.has_auth_token_relays(), actual);
+            }
+        }
+    }
+
+    #[test]
+    fn forced_tcp_only_changes_relay_transport() {
+        let own: RelayUrl = "https://own.test/".parse().unwrap();
+        let peer: RelayUrl = "https://peer.test/".parse().unwrap();
+        for own in [vec![], vec![own]] {
+            let policy = Relays { own, theirs: vec![peer.clone()], public: true, token: Some("proof".into()), ..Default::default() };
+            let auto = policy.map_no_learn(false).unwrap();
+            let tcp = policy.map_no_learn(true).unwrap();
+            assert_eq!(tcp.urls::<Vec<_>>(), auto.urls::<Vec<_>>());
+            for cfg in tcp.relays::<Vec<_>>() {
+                let before = auto.get(&cfg.url).unwrap();
+                assert!(cfg.prefer_tcp && !before.prefer_tcp);
+                assert_eq!(cfg.auth_token, before.auth_token);
+                assert_eq!(cfg.keep, before.keep);
             }
         }
     }
@@ -1132,8 +1157,11 @@ mod tests {
 
     #[tokio::test]
     async fn isolated_viewer_authenticates_on_loopback_without_relay() {
-        let viewer = viewer_endpoint(SecretKey::generate(), &Relays::default(), true, None).await.unwrap();
-        check_viewer_loopback(viewer).await;
+        for relay_tcp in [false, true] {
+            let route = SessionRoute { relay_only: false, relay_tcp };
+            let viewer = viewer_endpoint(SecretKey::generate(), &Relays::default(), route, None).await.unwrap();
+            check_viewer_loopback(viewer).await;
+        }
     }
 
     #[tokio::test]

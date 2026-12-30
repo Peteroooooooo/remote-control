@@ -69,6 +69,8 @@ pub struct Config<S> {
     /// [`Status::RateLimited`] message when the rate-limited counter first
     /// becomes non-zero.
     pub(crate) rate_limited: Option<watch::Receiver<u64>>,
+    /// This client requested TCP-only relay transport.
+    pub(crate) tcp_only: bool,
 }
 
 impl<S> Config<S> {
@@ -87,6 +89,7 @@ impl<S> Config<S> {
             write_timeout: SERVER_WRITE_TIMEOUT,
             channel_capacity: PER_CLIENT_SEND_QUEUE_DEPTH,
             rate_limited: None,
+            tcp_only: false,
         }
     }
 }
@@ -132,6 +135,7 @@ impl Client {
             channel_capacity,
             protocol_version,
             rate_limited,
+            tcp_only: _,
         } = config;
         let endpoint_id = guard.endpoint_id;
         let connection_id = guard.connection_id;
@@ -209,6 +213,15 @@ impl Client {
     ) -> Result<(), TrySendError<RelayToClientMsg>> {
         self.message_queue
             .try_send(RelayToClientMsg::EndpointGone(key))
+    }
+
+    pub(super) fn try_send_peer_tcp_only(
+        &self,
+        peer: EndpointId,
+        tcp_only: bool,
+    ) -> Result<(), TrySendError<RelayToClientMsg>> {
+        self.message_queue
+            .try_send(RelayToClientMsg::PeerTcpOnly { peer, tcp_only })
     }
 
     pub(super) fn try_send_health(

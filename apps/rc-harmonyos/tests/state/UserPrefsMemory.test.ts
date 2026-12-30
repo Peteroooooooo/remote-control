@@ -24,17 +24,28 @@ const storeClass = source.match(/^export (class RcAppStore\s*\{[\s\S]*?^\})/m);
 assert.ok(storeClass, 'production RcAppStore');
 let nativePrefsRpc: (cmd: Record<string, unknown>) => unknown;
 const roomEffects: unknown[] = [];
+const controlCalls: Record<string, unknown>[] = [];
+const nativePrefs = {
+  loadDeviceQualityPrefs: (_peer: string | null, _hud: boolean) => new QualityPrefs(),
+  loadHostMac: () => false,
+  writeRoomPrefs: async (...args: unknown[]) => { roomEffects.push(['persist', ...args]); },
+};
 const HeadlessRcAppStore = runInNewContext(stripTypeScriptTypes(
   storeClass[1].replace(/^(\s*)@Trace /gm, '$1') + '\nRcAppStore', { mode: 'transform' },
 ), {
   ...models, KBM_DEFAULT_PROFILE_ID, KbmPillPositions, activeTransferNotification,
   mobileRpc: (cmd: Record<string, unknown>) => nativePrefsRpc(cmd),
-  appPrefsStore: { loadDeviceQualityPrefs: () => new QualityPrefs(),
-    writeRoomPrefs: async (...args: unknown[]) => { roomEffects.push(['persist', ...args]); } },
+  appPrefsStore: nativePrefs,
   sealRoomCode: async (json: string) => { roomEffects.push(['seal', json]); return 'vault-envelope'; },
-  dispatchControlResp: (cmd: {op: string, code: string}) => { roomEffects.push([cmd.op, cmd.code]); return {ok: true}; },
+  dispatchControl: (cmd: Record<string, unknown>) => controlCalls.push(structuredClone(cmd)),
+  dispatchControlResp: (cmd: {op: string, code: string}) => {
+    if (cmd.op === 'connect') { controlCalls.push(structuredClone(cmd)); }
+    else { roomEffects.push([cmd.op, cmd.code]); }
+    return {ok: true};
+  },
   readBool: (reply: Record<string, unknown>, key: string) => reply[key] === true,
-  defaultModelName: () => 'test', RcNative: { disconnect() {} },
+  defaultModelName: () => 'test', RcNative: { disconnect() {}, mediaBegin() {} },
+  WATCH_WINDOWS_HUB: 1, HUB_PREVIEW_SHORT: 720, HUB_PREVIEW_FPS: 30, HUB_PREVIEW_KBPS: 2000, clearTimeout,
   hostCursorStore: { reset() {} }, liveStatsStore: { reset() {} },
   SessionService: { STOP_DELAY_MS: 0 }, setTimeout: () => 0,
 });
@@ -124,6 +135,7 @@ describe('state/UserPrefsMemoryTest', () => {
         fpsPreset: 30,
         mbpsPreset: 5,
         relayOnly: true,
+        relayTcp: true,
         showStatsHud: true,
       }),
     });
@@ -141,6 +153,7 @@ describe('state/UserPrefsMemoryTest', () => {
     assert.equal(cleared.quality.fpsPreset, 0);
     assert.equal(cleared.quality.mbpsPreset, 0);
     assert.equal(cleared.quality.relayOnly, false);
+    assert.equal(cleared.quality.relayTcp, false);
   });
 
   it('privacyPermissionAndNoticeNeverCarryOverToAnotherHost', () => {
@@ -167,23 +180,72 @@ describe('state/UserPrefsMemoryTest', () => {
 
   it('restores each frame rate preset and falls back to Auto for unlisted rates', () => {
     for (const fps of [0, 15, 30, 60, 90, 120, 144]) {
-      assert.equal(sanitizeQualityPrefs(720, fps, 5, false, false).fpsPreset, fps);
+      assert.equal(sanitizeQualityPrefs(720, fps, 5, false, false, false).fpsPreset, fps);
     }
-    assert.equal(sanitizeQualityPrefs(720, 24, 5, false, false).fpsPreset, 0);
+    assert.equal(sanitizeQualityPrefs(720, 24, 5, false, false, false).fpsPreset, 0);
   });
 
   it('restores each bitrate cap, including 2 Mbps, and rejects unlisted caps', () => {
     for (const mbps of [0, 2, 5, 10, 20, 40, 80]) {
-      assert.equal(sanitizeQualityPrefs(720, 30, mbps, false, false).mbpsPreset, mbps);
+      assert.equal(sanitizeQualityPrefs(720, 30, mbps, false, false, false).mbpsPreset, mbps);
     }
-    assert.equal(sanitizeQualityPrefs(720, 30, 3, false, false).mbpsPreset, 0);
+    assert.equal(sanitizeQualityPrefs(720, 30, 3, false, false, false).mbpsPreset, 0);
   });
 
-  it('keeps the relay-only and stats HUD switches apart', () => {
-    const relay = sanitizeQualityPrefs(720, 30, 5, true, false);
-    assert.deepEqual([relay.relayOnly, relay.showStatsHud], [true, false]);
-    const hud = sanitizeQualityPrefs(720, 30, 5, false, true);
-    assert.deepEqual([hud.relayOnly, hud.showStatsHud], [false, true]);
+  it('keeps route choice, relay transport and stats HUD independent', () => {
+    for (const relayOnly of [false, true]) {
+      for (const relayTcp of [false, true]) {
+        for (const hud of [false, true]) {
+          const q = sanitizeQualityPrefs(720, 30, 5, relayOnly, relayTcp, hud);
+          assert.deepEqual([q.relayOnly, q.relayTcp, q.showStatsHud], [relayOnly, relayTcp, hud]);
+        }
+      }
+    }
+  });
+
+  it('connects with the selected peer’s relay flags and sends only the selected live change', t => {
+    const prefsSource = readFileSync(new URL('../../entry/src/main/ets/v2/state/AppPrefs.ets', import.meta.url), 'utf8');
+    const loader = prefsSource.match(/^  loadDeviceQualityPrefs\([\s\S]*?^  \}/m);
+    assert.ok(loader);
+    const readQuality = runInNewContext(stripTypeScriptTypes(`({${loader[0]}}).loadDeviceQualityPrefs`, { mode: 'transform' }), {
+      QualityPrefs, mobileRpc: (cmd: Record<string, unknown>) => nativePrefsRpc(cmd),
+    });
+    t.mock.method(nativePrefs, 'loadDeviceQualityPrefs', readQuality);
+
+    const peers: Record<string, Record<string, unknown>> = { A: { relay_only: true, fps: 60 }, B: {} };
+    const writes: unknown[] = [];
+    nativePrefsRpc = cmd => {
+      const peer = String(cmd.peer);
+      switch (cmd.op) {
+        case 'get_mobile_prefs': return { migrated: true, prefs: { device_streams: structuredClone(peers) } };
+        case 'get_mobile_stream': return { ok: true, stream: structuredClone(peers[peer]) };
+        case 'set_mobile_stream':
+          writes.push(structuredClone(cmd));
+          peers[peer] = structuredClone(cmd.overrides as Record<string, unknown>);
+          return { ok: true };
+        default: throw new Error(String(cmd.op));
+      }
+    };
+    const store = new HeadlessRcAppStore();
+    store.initialized = true;
+    controlCalls.length = 0;
+    store.connectDevice({ id: 'A' });
+    store.setRelayTcp(true);
+    store.connectDevice({ id: 'B' });
+    store.connectDevice({ id: 'A' });
+    store.setRelayOnly(false);
+    store.setRelayTcp(false);
+    assert.deepEqual(controlCalls.filter(x => x.op === 'connect').map(x => [x.id, x.relay_only, x.relay_tcp]),
+      [['A', true, false], ['B', false, false], ['A', true, true]]);
+    assert.deepEqual(controlCalls.filter(x => x.op === 'set_relay_only' || x.op === 'set_relay_tcp'), [
+      { op: 'set_relay_tcp', relay_tcp: true }, { op: 'set_relay_only', relay_only: false },
+      { op: 'set_relay_tcp', relay_tcp: false },
+    ]);
+    assert.deepEqual(writes, [
+      { op: 'set_mobile_stream', peer: 'A', overrides: { relay_only: true, fps: 60, relay_tcp: true } },
+      { op: 'set_mobile_stream', peer: 'A', overrides: { relay_only: false, fps: 60, relay_tcp: true } },
+      { op: 'set_mobile_stream', peer: 'A', overrides: { relay_only: false, fps: 60, relay_tcp: false } },
+    ]);
   });
 
   it('deviceQualityPrefixIsStableAndTrimmed', () => {

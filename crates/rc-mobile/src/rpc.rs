@@ -293,6 +293,8 @@ enum Command {
         fit_h: u16,
         fps: u8,
         relay_only: bool,
+        #[serde(default)]
+        relay_tcp: bool,
         screen_w: u16,
         screen_h: u16,
         screen_hz: u16,
@@ -306,6 +308,9 @@ enum Command {
     },
     SetRelayOnly {
         relay_only: bool,
+    },
+    SetRelayTcp {
+        relay_tcp: bool,
     },
     SetWatchWindows {
         mode: u8,
@@ -537,6 +542,7 @@ pub fn dispatch_json(engine: &Engine, req_json: &str) -> String {
             fit_h,
             fps,
             relay_only,
+            relay_tcp,
             screen_w,
             screen_h,
             screen_hz,
@@ -550,6 +556,7 @@ pub fn dispatch_json(engine: &Engine, req_json: &str) -> String {
                 fit_h,
                 fps,
                 relay_only,
+                relay_tcp,
                 screen_w,
                 screen_h,
                 screen_hz,
@@ -563,6 +570,7 @@ pub fn dispatch_json(engine: &Engine, req_json: &str) -> String {
             return json!({"ok": true, "confirmed": confirmed}).to_string();
         }
         Command::SetRelayOnly { relay_only } => engine.set_relay_only(relay_only),
+        Command::SetRelayTcp { relay_tcp } => engine.set_relay_tcp(relay_tcp),
         Command::SetWatchWindows { mode } => engine.set_watch_windows(mode),
         Command::SetQuality {
             fit_w,
@@ -698,7 +706,7 @@ mod tests {
             (&[], json!({"op":"paste_code","text":"rc1..."})),
             (&[], json!({"op":"diagnose_network","net_info_json":"{}","platform":"android"})),
             (
-                &["display_override"],
+                &["display_override", "relay_tcp"],
                 json!({
                     "op":"connect",
                     "id":"a",
@@ -706,6 +714,7 @@ mod tests {
                     "fit_h":1080,
                     "fps":60,
                     "relay_only":false,
+                    "relay_tcp":true,
                     "screen_w":1920,
                     "screen_h":1080,
                     "screen_hz":60,
@@ -716,6 +725,7 @@ mod tests {
             ),
             (&[], json!({"op":"confirm_initial_display","token":7})),
             (&[], json!({"op":"set_relay_only","relay_only":true})),
+            (&[], json!({"op":"set_relay_tcp","relay_tcp":true})),
             (&[], json!({"op":"set_watch_windows","mode":2})),
             (
                 &[],

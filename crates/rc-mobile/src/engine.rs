@@ -1228,6 +1228,7 @@ impl Engine {
         fit_h: u16,
         fps: u8,
         relay_only: bool,
+        relay_tcp: bool,
         screen_w: u16,
         screen_h: u16,
         screen_hz: u16,
@@ -1235,7 +1236,7 @@ impl Engine {
         session_token: u64,
     ) -> Result<()> {
         self.connect_with_initial_display(
-            id_hex, fit_w, fit_h, fps, relay_only, screen_w, screen_h, screen_hz,
+            id_hex, fit_w, fit_h, fps, relay_only, relay_tcp, screen_w, screen_h, screen_hz,
             watch_windows, session_token, None,
         )
     }
@@ -1249,6 +1250,7 @@ impl Engine {
         fit_h: u16,
         fps: u8,
         relay_only: bool,
+        relay_tcp: bool,
         screen_w: u16,
         screen_h: u16,
         screen_hz: u16,
@@ -1478,15 +1480,15 @@ impl Engine {
         let net = NetHook {
             selected_path: Box::new(move |conn| net_util::room_path_sample(&ports, conn)
                 .map_or((PathKind::None, 0.0), |(_, kind, rtt)| (kind, rtt))),
-            create_session_endpoint: Arc::new(move |secret, own, extra, relay_only, public, token| {
+            create_session_endpoint: Arc::new(move |secret, own, extra, relay_only, relay_tcp, public, token| {
                 let owner = session_owner.clone();
                 Box::pin(async move {
                     let (mut changes, ports) = {
                         let inner = owner.upgrade().ok_or_else(|| anyhow!("engine stopped"))?;
                         (inner.relay_changes.subscribe(), inner.et_ports.clone())
                     };
-                    let (ep, routes) = net_util::create_session_endpoint(secret, &own, &extra, relay_only, public, &token, ports).await?;
-                    // A relay-only session has its own endpoint, independent of the lobby rebuild.
+                    let (ep, routes) = net_util::create_session_endpoint(secret, &own, &extra, relay_only, relay_tcp, public, &token, ports).await?;
+                    // A dedicated session endpoint is independent of the lobby rebuild.
                     let prohibited = move |_: &()| owner.upgrade().is_none_or(|inner| {
                         inner.store.lock().unwrap().peer_relays(&routes).len() != routes.len()
                     });
@@ -1518,6 +1520,7 @@ impl Engine {
             fit_h,
             fps,
             relay_only,
+            relay_tcp,
             self.inner.hevc_supported.load(Ordering::Relaxed),
             lobby,
             vdisplay,
@@ -1582,6 +1585,12 @@ impl Engine {
                 true
             });
             s.set_relay_only(relay_only);
+        }
+    }
+
+    pub fn set_relay_tcp(&self, relay_tcp: bool) {
+        if let Some(s) = self.inner.session.lock().unwrap().as_ref() {
+            s.set_relay_tcp(relay_tcp);
         }
     }
 
@@ -2454,7 +2463,7 @@ mod keep_tests {
                 sync_room_peers(&inner, &active, false);
             };
             poll("self_hosted_relay");
-            engine.connect_with_watch_windows_token(&target.to_string(), 0, 0, 60, false, 640, 480, 60, 0, 7).unwrap();
+            engine.connect_with_watch_windows_token(&target.to_string(), 0, 0, 60, false, false, 640, 480, 60, 0, 7).unwrap();
             tokio::time::timeout(Duration::from_secs(10), async {
                 let conn = host.accept().await.unwrap().await.unwrap();
                 let (mut send, mut recv) = conn.accept_bi().await.unwrap();

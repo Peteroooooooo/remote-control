@@ -589,6 +589,9 @@ fn picture_line(f: &[&str]) -> bool {
         (Some("route"), _, _) if matches!(f.get(1).copied(), Some("auto" | "relay")) => {
             quality::choose(|c| c.relay_only = f[1] == "relay")
         }
+        (Some("relay-mode"), _, _) if matches!(f.get(1).copied(), Some("auto" | "tcp")) => {
+            quality::choose(|c| c.relay_tcp = f[1] == "tcp")
+        }
         _ => return false,
     }
     true

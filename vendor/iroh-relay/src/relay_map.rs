@@ -248,6 +248,9 @@ pub struct RelayConfig {
     /// traffic, so other devices can reach this endpoint through it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep: bool,
+    /// Prefer the WebSocket TCP path over the UDP fast path.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefer_tcp: bool,
 }
 
 impl RelayConfig {
@@ -258,7 +261,14 @@ impl RelayConfig {
             quic,
             auth_token: None,
             keep: false,
+            prefer_tcp: false,
         }
+    }
+
+    /// Prefers the WebSocket TCP path for this relay connection.
+    pub fn prefer_tcp(mut self) -> Self {
+        self.prefer_tcp = true;
+        self
     }
 
     /// Keeps a connection to this relay open at all times (see [`RelayConfig::keep`]).
@@ -288,6 +298,7 @@ impl From<RelayUrl> for RelayConfig {
             quic: quic_config(),
             auth_token: None,
             keep: false,
+            prefer_tcp: false,
         }
     }
 }

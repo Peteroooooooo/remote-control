@@ -161,6 +161,8 @@ pub struct ClientBuilder {
     dns_resolver: DnsResolver,
     /// Cache for public keys of remote endpoints.
     key_cache: KeyCache,
+    /// Prefer the WebSocket TCP path over the UDP fast path.
+    prefer_tcp: bool,
 }
 
 impl ClientBuilder {
@@ -180,6 +182,7 @@ impl ClientBuilder {
             dns_resolver,
             key_cache: KeyCache::new(128),
             auth_token: None,
+            prefer_tcp: false,
         }
     }
 
@@ -246,6 +249,12 @@ impl ClientBuilder {
         self
     }
 
+    /// Prefer the WebSocket TCP path, bypassing UDP relay advertisement.
+    pub fn prefer_tcp(mut self, prefer_tcp: bool) -> Self {
+        self.prefer_tcp = prefer_tcp;
+        self
+    }
+
     /// Set the capacity of the cache for public keys.
     pub fn key_cache_capacity(mut self, capacity: usize) -> Self {
         self.key_cache = KeyCache::new(capacity);
@@ -255,7 +264,7 @@ impl ClientBuilder {
     /// Establishes a new connection to the relay server.
     #[cfg(not(wasm_browser))]
     pub async fn connect(&self) -> Result<Client, ConnectError> {
-        use http::header::{AUTHORIZATION, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
+        use http::header::{AUTHORIZATION, HeaderName, HeaderValue, SEC_WEBSOCKET_PROTOCOL};
         use n0_error::StdResultExt;
         use tls::MaybeTlsStreamBuilder;
 
@@ -326,6 +335,12 @@ impl ClientBuilder {
                 .expect("valid header name");
         }
 
+        if self.prefer_tcp {
+            builder = builder
+                .add_header(HeaderName::from_static("x-rc-prefer-tcp"), HeaderValue::from_static("1"))
+                .expect("valid header name");
+        }
+
         if let Some(client_auth) = KeyMaterialClientAuth::new(&self.secret_key, &stream) {
             debug!("Using TLS key export for relay client authentication");
             builder = builder
@@ -355,13 +370,17 @@ impl ClientBuilder {
                 })
             })?;
 
-        let udp_relay = direct_peer_addr.and_then(|peer| {
-            response
-                .headers()
-                .get(crate::udp_relay::UDP_RELAY_HEADER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| crate::udp_relay::parse_header_value(s, peer.ip()))
-        });
+        let udp_relay = if self.prefer_tcp {
+            None
+        } else {
+            direct_peer_addr.and_then(|peer| {
+                response
+                    .headers()
+                    .get(crate::udp_relay::UDP_RELAY_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| crate::udp_relay::parse_header_value(s, peer.ip()))
+            })
+        };
 
         let conn = Conn::new(
             conn,

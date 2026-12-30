@@ -1840,6 +1840,7 @@ export class RcAppStore {
       'fit_h': 2160,
       'fps': 60,
       'relay_only': quality.relayOnly,
+      'relay_tcp': quality.relayTcp,
       'screen_w': spec.width,
       'screen_h': spec.height,
       'screen_hz': spec.hz,
@@ -2408,6 +2409,11 @@ export class RcAppStore {
   setRelayOnly(relayOnly: boolean): void {
     this.saveStream({ 'relay_only': relayOnly });
     if (this.quality.relayOnly === relayOnly) { dispatchControl({ 'op': 'set_relay_only', 'relay_only': relayOnly }); }
+  }
+
+  setRelayTcp(relayTcp: boolean): void {
+    this.saveStream({ 'relay_tcp': relayTcp });
+    if (this.quality.relayTcp === relayTcp) { dispatchControl({ 'op': 'set_relay_tcp', 'relay_tcp': relayTcp }); }
   }
 
   setShowStatsHud(show: boolean): void { this.setMobilePref('show_stats_hud', show); }

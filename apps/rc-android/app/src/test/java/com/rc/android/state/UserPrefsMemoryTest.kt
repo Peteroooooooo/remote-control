@@ -5,6 +5,7 @@ import com.rc.android.model.QualityPrefs
 import com.rc.android.model.RcUiState
 import com.rc.android.model.SessionPhase
 import com.rc.android.model.TouchMode
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -49,6 +50,7 @@ class UserPrefsMemoryTest {
                 mbpsPreset = 5,
                 yuv444 = true,
                 relayOnly = true,
+                relayTcp = true,
                 showStatsHud = true,
             ),
         )
@@ -66,6 +68,31 @@ class UserPrefsMemoryTest {
         assertEquals(0, cleared.quality.mbpsPreset)
         assertFalse(cleared.quality.yuv444)
         assertFalse(cleared.quality.relayOnly)
+        assertFalse(cleared.quality.relayTcp)
+    }
+
+    @Test
+    fun relayTransportPersistsIndependentlyOfRelayOnly() {
+        for (only in listOf(false, true)) {
+            val stream = JSONObject().put("res", 720).put("fps", 0).put("mbps", 0)
+                .put("yuv444", false).put("relay_only", only)
+            val auto = QualityPrefs.fromStream(stream, false)
+            assertFalse(auto.relayTcp)
+            assertEquals(only, auto.relayOnly)
+            val tcp = auto.copy(relayTcp = true)
+            val overrides = JSONObject().put("res", 720)
+            for ((prev, next) in listOf(auto to tcp, tcp to auto)) {
+                next.updateStreamOverrides(prev, overrides)
+                assertEquals(setOf("res", "relay_tcp"), overrides.keys().asSequence().toSet())
+                assertEquals(720, overrides.getInt("res"))
+                stream.put("relay_tcp", overrides.getBoolean("relay_tcp"))
+                assertEquals(next, QualityPrefs.fromStream(stream, false))
+            }
+            val route = JSONObject().put("relay_tcp", true)
+            tcp.copy(relayOnly = !only).updateStreamOverrides(tcp, route)
+            assertEquals(!only, route.getBoolean("relay_only"))
+            assertTrue(route.getBoolean("relay_tcp"))
+        }
     }
 
     @Test

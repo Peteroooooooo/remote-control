@@ -1658,9 +1658,7 @@ class RcViewModel : ViewModel(), NativeCallback {
         val initFitW = 3840
         val initFitH = 2160
         val showStatsHud = _ui.value.quality.showStatsHud
-        val devQuality = QualityPrefs(resPreset = stream.getInt("res"), fpsPreset = stream.getInt("fps"),
-            mbpsPreset = stream.getInt("mbps"), yuv444 = stream.getBoolean("yuv444"),
-            relayOnly = stream.getBoolean("relay_only"), showStatsHud = showStatsHud)
+        val devQuality = QualityPrefs.fromStream(stream, showStatsHud)
         decoder.setActiveLayer(AppLayer.Hub.ordinal)
         _ui.update {
             it.withoutSession().copy(
@@ -1676,7 +1674,6 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         _liveStats.value = LiveStats()
         _hostCursor.value = HostCursor()
-        val initRelayOnly = devQuality.relayOnly
         sessionCtrlExecutor.execute {
             val supportsHevc = VideoDecoder.supportsHevcDecoding()
             if (sessionGen.get() != gen) return@execute
@@ -1686,7 +1683,8 @@ class RcViewModel : ViewModel(), NativeCallback {
                 initFitW,
                 initFitH,
                 60,
-                initRelayOnly,
+                devQuality.relayOnly,
+                devQuality.relayTcp,
                 screenWidthPx,
                 screenHeightPx,
                 screenHz,
@@ -2004,8 +2002,12 @@ class RcViewModel : ViewModel(), NativeCallback {
             if (!saveStream(id, prev, next)) return
             _ui.update { it.copy(quality = next.copy(showStatsHud = it.quality.showStatsHud)) }
         }
-        if (next.relayOnly != prev.relayOnly) {
-            ioExecutor.execute { RcNative.setRelayOnly(next.relayOnly) }
+        if (next.relayOnly != prev.relayOnly || next.relayTcp != prev.relayTcp) {
+            sessionCtrlExecutor.execute {
+                if (sessionGen.get() != st.sessionToken) return@execute
+                if (next.relayOnly != prev.relayOnly) RcNative.setRelayOnly(next.relayOnly)
+                if (next.relayTcp != prev.relayTcp) RcNative.setRelayTcp(next.relayTcp)
+            }
         }
         if (next.resPreset != prev.resPreset ||
             next.fpsPreset != prev.fpsPreset ||
@@ -2019,11 +2021,7 @@ class RcViewModel : ViewModel(), NativeCallback {
     private fun saveStream(id: String, prev: QualityPrefs, next: QualityPrefs): Boolean {
         val prefs = RcNative.dispatch("get_mobile_prefs").getJSONObject("prefs")
         val overrides = prefs.getJSONObject("device_streams").optJSONObject(id) ?: JSONObject()
-        if (next.resPreset != prev.resPreset) overrides.put("res", next.resPreset)
-        if (next.fpsPreset != prev.fpsPreset) overrides.put("fps", next.fpsPreset)
-        if (next.mbpsPreset != prev.mbpsPreset) overrides.put("mbps", next.mbpsPreset)
-        if (next.yuv444 != prev.yuv444) overrides.put("yuv444", next.yuv444)
-        if (next.relayOnly != prev.relayOnly) overrides.put("relay_only", next.relayOnly)
+        next.updateStreamOverrides(prev, overrides)
         val r = RcNative.dispatch("set_mobile_stream") { put("peer", id); put("overrides", overrides) }
         if (!r.getBoolean("ok")) showToast(r.getString("error"))
         return r.getBoolean("ok")

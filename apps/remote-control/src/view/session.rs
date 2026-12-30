@@ -363,10 +363,9 @@ pub(super) fn run_connected(
         throttle: ThrottleArbiter::new(ctrl_tx.clone()),
         caps,
         active_conn: Mutex::new(conn.clone()),
-        active_ep: Mutex::new(route.lease.clone()),
         file_dial: Mutex::new({
-            let (addrs, via) = route.link.dial_parts(route.relay_only);
-            (addrs, via, route.relay_only)
+            let (addrs, via) = route.link.dial_parts(route.mode.relay_only);
+            (route.lease.clone(), addrs, via, route.mode.relay_only)
         }),
         reconnecting: AtomicBool::new(false),
         quit: AtomicBool::new(false),
@@ -391,8 +390,8 @@ pub(super) fn run_connected(
         rx_events: Mutex::default(),
     });
     let id = a.id.to_string();
-    crate::quality::line_used(route.relay_only, !a.relay_only);
-    let (line_tx, mut line_rx) = mpsc::unbounded_channel::<bool>();
+    crate::quality::line_used(route.mode, !a.relay_only);
+    let (line_tx, mut line_rx) = mpsc::unbounded_channel();
     if !route.link.own().is_empty() {
         crate::quality::connect_line(line_tx);
     }
@@ -746,13 +745,13 @@ pub(super) fn run_connected(
                 let handoff_wait = switch_to.is_err();
                 let mut rejoin: Option<Rejoin> = None;
                 match switch_to {
-                    Ok(want) if want == route.relay_only => continue,
+                    Ok(want) if want == route.mode => continue,
                     Ok(want) => {
                         if let Some(clipboard) = &clipboard { clipboard.disconnect(); }
                         clear_warm_frame();
                         window::game_mouse::connected(false);
                         window::set_remote_lock_state(false, false);
-                        log!("route: {}; connecting again", if want { "relay only" } else { "auto" });
+                        log!("route: {want:?}; connecting again");
                         stop_roster_reader(&read_handle.0, &mut read_handle.1).await;
                         local().popouts.store(false, Ordering::Release);
                         local().private_switch.store(false, Ordering::Release);
@@ -774,7 +773,7 @@ pub(super) fn run_connected(
                         conn.close(0u32.into(), b"route");
                         if let Err(e) = route.switch(want).await {
                             log!("route: {e:#}; back to the one before");
-                            let back = !want;
+                            let back = route.mode;
                             if let Err(e) = route.switch(back).await {
                                 log!("route: {e:#}");
                                 sh.quit.store(true, Ordering::Release);
@@ -889,7 +888,7 @@ pub(super) fn run_connected(
                         attempt_scope = revision;
                         *local().child_grant.lock().unwrap() = grant;
                     }
-                    if route.relay_only && !route.link.testing_relay() && started.elapsed() >= RELAY_TRY {
+                    if route.mode.relay_only && !route.link.testing_relay() && started.elapsed() >= RELAY_TRY {
                         log!("no connection through the relay in {} s: 自动 instead", RELAY_TRY.as_secs());
                         crate::toolbar::update(
                             crate::toolbar::Tone::Fair,
@@ -897,12 +896,12 @@ pub(super) fn run_connected(
                             vec![],
                             true,
                         );
-                        if let Err(e) = route.switch(false).await {
+                        if let Err(e) = route.switch(net::SessionRoute { relay_only: false, ..route.mode }).await {
                             log!("route: {e:#}");
                             break;
                         }
                         sh.sync_route(&route);
-                        crate::quality::line_used(false, true);
+                        crate::quality::line_used(route.mode, true);
                     }
                     // The first try at once after a 线路 change or a lost
                     // connection (then 0.5, 1, 2 s apart); the host handing
@@ -1142,7 +1141,7 @@ pub(super) fn run_connected(
                 sh.reconnecting.store(false, Ordering::SeqCst);
                 sh.paused.report_connected(|line| {
                     status(line);
-                    let done = match (handoff_wait, route.relay_only) {
+                    let done = match (handoff_wait, route.mode.relay_only) {
                         (true, _) => tr("已重连", "Reconnected"),
                         (false, true) => tr("已切到只走中转", "Now relay only"),
                         (false, false) => tr("已切到自动线路", "Now on Auto route"),
@@ -1186,7 +1185,7 @@ pub(super) fn run_connected(
     local().hub.close();
     window::close_all_detached(Duration::from_millis(1500));
     let final_conn = sh.active_conn.lock().unwrap().clone();
-    let final_ep = sh.active_ep.lock().unwrap().clone();
+    let final_ep = sh.file_dial.lock().unwrap().0.clone();
     rt.block_on(async {
         tokio::time::sleep(Duration::from_millis(100)).await;
         if final_conn.close_reason().is_none() {

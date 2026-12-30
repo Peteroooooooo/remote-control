@@ -1727,7 +1727,7 @@ mod tests {
         let key = iroh::SecretKey::generate();
         let plugin = Arc::new(Plugin::new(key.public()));
         let node = net::node_endpoint(key, &net::Relays::default(), &plugin).await.unwrap();
-        let viewer = net::viewer_endpoint(iroh::SecretKey::generate(), &net::Relays::default(), true, None).await.unwrap();
+        let viewer = net::viewer_endpoint(iroh::SecretKey::generate(), &net::Relays::default(), net::SessionRoute::default(), None).await.unwrap();
         let local = |ep: &iroh::Endpoint| SocketAddr::from(([127, 0, 0, 1],
             ep.bound_sockets().iter().find(|s| s.is_ipv4()).unwrap().port()));
         let (forward, inbound) = (local(&node), local(&viewer));

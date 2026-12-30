@@ -323,15 +323,20 @@ fn build_picture_menu() -> Vec<CascadeItem> {
         });
     }
     if line_offered {
-        items.push(CascadeItem::Row {
-            id: "pic_relay".into(),
-            label: tr("只走中转", "Relay Only").into(),
-            subtitle: None,
-            hint: None,
-            icon: Some(ActionIconKind::Route),
-            checked: q.relay_only,
-            disabled: false,
-            action: CascadeAction::Chip(Chip::RelayOnly(!q.relay_only)),
+        let option = |id: &str, label: &str, checked, chip| CascadeItem::Row {
+            id: id.into(), label: label.into(), subtitle: None, hint: None, icon: None,
+            checked, disabled: false, action: CascadeAction::Chip(chip),
+        };
+        items.push(CascadeItem::Submenu {
+            id: "pic_relay".into(), label: tr("中转线路", "Route").into(),
+            subtitle: Some(q.route_label().into()), icon: Some(ActionIconKind::Route), disabled: false,
+            children: vec![
+                option("relay_only", tr("只走中转", "Relay Only"), q.relay_only, Chip::RelayOnly(!q.relay_only)),
+                CascadeItem::Separator,
+                CascadeItem::Section(tr("中转模式", "Relay Mode").into()),
+                option("relay_auto", tr("智能", "Auto"), !q.relay_tcp, Chip::RelayTcp(false)),
+                option("relay_tcp", tr("强制 TCP", "Force TCP"), q.relay_tcp, Chip::RelayTcp(true)),
+            ],
         });
     }
     items.push(CascadeItem::Separator);

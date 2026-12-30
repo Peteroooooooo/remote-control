@@ -299,7 +299,7 @@ export class AppPrefsStore implements EasyTierStorage {
     if (result['ok'] !== true) { throw new Error(String(result['error'])); }
     const s = result['stream'] as RpcObject;
     return new QualityPrefs({ resPreset: s['res'] as number, fpsPreset: s['fps'] as number,
-      mbpsPreset: s['mbps'] as number, relayOnly: s['relay_only'] as boolean, showStatsHud });
+      mbpsPreset: s['mbps'] as number, relayOnly: s['relay_only'] as boolean, relayTcp: s['relay_tcp'] as boolean, showStatsHud });
   }
 
   loadHostMac(deviceId: string): boolean {

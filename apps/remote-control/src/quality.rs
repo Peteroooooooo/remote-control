@@ -2,7 +2,7 @@
 //! 文字清晰 (YUV 4:4:4, offered when both ends can) and 线路 (only through a
 //! self-hosted relay, offered when there is one), kept per device in
 //! `%APPDATA%\remote-control\quality.txt`, one line per device
-//! (`<id>\t<resolution>\t<fps>\t<mbps>\t<sharp 0|1>\t<relay only 0|1>`, 0 for
+//! (`<id>\t<resolution>\t<fps>\t<mbps>\t<sharp 0|1>\t<relay only 0|1>\t<relay tcp 0|1>`, 0 for
 //! 自动); a device without a line gets the defaults (自动 everywhere, off). A
 //! picture choice goes to the host at once (`Msg::Quality`); the host answers
 //! with what it streams now (`Msg::Info`'s `Streaming`), which the menu shows.
@@ -60,11 +60,13 @@ pub struct Choice {
     pub sharp: bool,
     /// 线路 只走中转: no direct path, only self-hosted relays.
     pub relay_only: bool,
+    /// Force TCP on relays without disabling direct paths.
+    pub relay_tcp: bool,
 }
 
 impl Default for Choice {
     fn default() -> Self {
-        Choice { res: Res::Auto, fps: 0, mbps: 0, sharp: false, relay_only: false }
+        Choice { res: Res::Auto, fps: 0, mbps: 0, sharp: false, relay_only: false, relay_tcp: false }
     }
 }
 
@@ -109,7 +111,7 @@ struct State {
     ctrl: Option<UnboundedSender<Msg>>,
     /// Where a 线路 choice goes (the session window's connection), and
     /// whether the menu offers it (a self-hosted relay to go through).
-    line: Option<UnboundedSender<bool>>,
+    line: Option<UnboundedSender<crate::net::SessionRoute>>,
     /// What the host streams now: picture size and the rest.
     streaming: Option<((u32, u32), Streaming)>,
 }
@@ -199,21 +201,36 @@ impl Choice {
         }
     }
 
+    pub fn route_label(&self) -> &'static str {
+        use crate::i18n::tr;
+        match (self.relay_only, self.relay_tcp) {
+            (false, false) => tr("智能择路", "Auto"),
+            (false, true) => tr("智能择路 · TCP", "Auto · TCP"),
+            (true, false) => tr("只走中转 · 智能", "Relay · Auto"),
+            (true, true) => tr("只走中转 · TCP", "Relay · TCP"),
+        }
+    }
+
+    pub fn route(&self) -> crate::net::SessionRoute {
+        crate::net::SessionRoute { relay_only: self.relay_only, relay_tcp: self.relay_tcp }
+    }
+
     fn line(&self, device: &str) -> String {
         let res = match self.res {
             Res::Auto => "auto".to_string(),
             Res::Native => "native".to_string(),
             Res::Short(s) => s.to_string(),
         };
-        format!("{device}\t{res}\t{}\t{}\t{}\t{}", self.fps, self.mbps, self.sharp as u8, self.relay_only as u8)
+        format!("{device}\t{res}\t{}\t{}\t{}\t{}\t{}", self.fps, self.mbps, self.sharp as u8, self.relay_only as u8, self.relay_tcp as u8)
     }
 
     fn parse(line: &str) -> Option<(&str, Choice)> {
         let f: Vec<&str> = line.trim_end().split('\t').collect();
-        let (device, res, fps, mbps, sharp, relay_only) = match f[..] {
-            [d, r, f, m] => (d, r, f, m, "0", "0"),
-            [d, r, f, m, s] => (d, r, f, m, s, "0"),
-            [d, r, f, m, s, o] => (d, r, f, m, s, o),
+        let (device, res, fps, mbps, sharp, relay_only, relay_tcp) = match f[..] {
+            [d, r, f, m] => (d, r, f, m, "0", "0", "0"),
+            [d, r, f, m, s] => (d, r, f, m, s, "0", "0"),
+            [d, r, f, m, s, o] => (d, r, f, m, s, o, "0"),
+            [d, r, f, m, s, o, t] => (d, r, f, m, s, o, t),
             _ => return None,
         };
         let res = match res {
@@ -228,7 +245,7 @@ impl Choice {
         };
         Some((
             device,
-            Choice { res, fps: fps.parse().ok()?, mbps: mbps.parse().ok()?, sharp: flag(sharp)?, relay_only: flag(relay_only)? },
+            Choice { res, fps: fps.parse().ok()?, mbps: mbps.parse().ok()?, sharp: flag(sharp)?, relay_only: flag(relay_only)?, relay_tcp: flag(relay_tcp)? },
         ))
     }
 }
@@ -341,7 +358,7 @@ pub fn connect(ctrl: UnboundedSender<Msg>) {
     current().connect(ctrl)
 }
 
-pub fn connect_line(line: UnboundedSender<bool>) {
+pub fn connect_line(line: UnboundedSender<crate::net::SessionRoute>) {
     current().connect_line(line)
 }
 
@@ -666,8 +683,8 @@ pub fn choose(f: impl FnOnce(&mut Choice)) {
     current().choose(f)
 }
 
-pub fn line_used(relay_only: bool, save: bool) {
-    current().line_used(relay_only, save)
+pub fn line_used(route: crate::net::SessionRoute, save: bool) {
+    current().line_used(route, save)
 }
 
 fn send(s: &State) {
@@ -794,7 +811,7 @@ impl QualitySession {
     }
 
     /// The menu offers 线路; its choices go to `line`.
-    pub fn connect_line(&self, line: UnboundedSender<bool>) {
+    pub fn connect_line(&self, line: UnboundedSender<crate::net::SessionRoute>) {
         if let Some(s) = self.state.lock().unwrap().as_mut() {
             s.line = Some(line);
         }
@@ -890,9 +907,9 @@ impl QualitySession {
         {
             log!("picture choice not saved: {e}");
         }
-        if s.choice.relay_only != before.relay_only {
+        if s.choice.route() != before.route() {
             if let Some(l) = &s.line {
-                let _ = l.send(s.choice.relay_only);
+                let _ = l.send(s.choice.route());
             }
         } else {
             send(s);
@@ -902,13 +919,14 @@ impl QualitySession {
     /// The 线路 the connection uses, when not the one chosen: the relay did not
     /// answer (saved, so the menu and the next session show what is in use), or
     /// the command line's (`save` false, for tests).
-    pub fn line_used(&self, relay_only: bool, save: bool) {
+    pub fn line_used(&self, route: crate::net::SessionRoute, save: bool) {
         let mut g = self.state.lock().unwrap();
         let Some(s) = g.as_mut() else { return };
-        if s.choice.relay_only == relay_only {
+        if s.choice.route() == route {
             return;
         }
-        s.choice.relay_only = relay_only;
+        s.choice.relay_only = route.relay_only;
+        s.choice.relay_tcp = route.relay_tcp;
         if save
             && s.save
             && let Err(e) = store(&self.prefs, &s.device, &s.choice)
@@ -1140,12 +1158,39 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "preview"))]
+    fn route_menu_persists_and_notifies_both_independent_switches() {
+        use crate::net::SessionRoute;
+        let dir = std::env::temp_dir().join(format!("rc-route-{}", iroh::SecretKey::generate().public()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("quality.txt");
+        let q = QualitySession::at(path.clone(), "peer", None, None);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        q.connect_line(tx);
+        for (relay_only, relay_tcp) in [(false, true), (true, true), (true, false), (false, false)] {
+            let route = SessionRoute { relay_only, relay_tcp };
+            q.choose(|c| { c.relay_only = relay_only; c.relay_tcp = relay_tcp; });
+            assert_eq!(rx.try_recv().unwrap(), route);
+            assert_eq!(load(&path, "peer").unwrap_or_default().route(), route);
+            assert_eq!(load(&path, "other"), None);
+        }
+        let recovered = SessionRoute { relay_only: false, relay_tcp: true };
+        q.line_used(recovered, true);
+        assert_eq!(q.choice().route(), recovered);
+        assert!(rx.try_recv().is_err(), "restoring an active route must not request another dial");
+        assert_eq!(load(&path, "peer").unwrap().route(), recovered);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn lines_round_trip() {
         for c in [
             Choice::default(),
             Choice { fps: 15, ..Choice::default() },
-            Choice { res: Res::Native, fps: 144, mbps: 80, sharp: true, relay_only: false },
-            Choice { res: Res::Short(1080), fps: 30, mbps: 5, sharp: false, relay_only: true },
+            Choice { relay_tcp: true, ..Choice::default() },
+            Choice { relay_only: true, ..Choice::default() },
+            Choice { res: Res::Native, fps: 144, mbps: 80, sharp: true, relay_only: false, relay_tcp: false },
+            Choice { res: Res::Short(1080), fps: 30, mbps: 5, sharp: false, relay_only: true, relay_tcp: true },
         ] {
             let line = c.line("abc");
             assert_eq!(Choice::parse(&line), Some(("abc", c)), "{line}");
@@ -1159,13 +1204,16 @@ mod tests {
         let before_line = Choice { sharp: true, ..before_sharp };
         assert_eq!(Choice::parse("abc\t720\t30\t5\t1"), Some(("abc", before_line)));
         assert_eq!(Choice::parse("abc\t720\t30\t5\t1\t2"), None);
+        assert_eq!(Choice::parse("abc\t720\t30\t5\t1\t1"), Some(("abc", Choice { relay_only: true, ..before_line })));
+        assert_eq!(Choice::parse("abc\t720\t30\t5\t1\t0\t2"), None);
     }
 
     #[test]
     fn a_picture_from_another_window_leaves_the_route_alone() {
-        let mine = Choice { res: Res::Short(1080), fps: 60, mbps: 20, sharp: true, relay_only: true };
+        let mine = Choice { res: Res::Short(1080), fps: 60, mbps: 20, sharp: true, relay_only: true, relay_tcp: true };
         assert!(!takes(&mine, &mine));
         assert!(!takes(&mine, &Choice { relay_only: false, ..mine }), "线路 is each window's own");
+        assert!(!takes(&mine, &Choice { relay_tcp: false, ..mine }));
         assert!(takes(&mine, &Choice { fps: 30, ..mine }));
         assert!(takes(&mine, &Choice { sharp: false, ..mine }));
         assert!(takes(&mine, &Choice { res: Res::Native, ..mine }));
@@ -1179,7 +1227,7 @@ mod tests {
         assert_eq!((q.fit_w, q.fit_h, q.short, q.fps, q.kbps, q.yuv444, q.auto_fps), (2560, 1440, 0, 144, 0, false, true));
         let q = Choice { fps: 15, ..Choice::default() }.quality(screen);
         assert_eq!((q.fps, q.auto_fps), (15, false));
-        let q = Choice { res: Res::Short(720), fps: 30, mbps: 10, sharp: true, relay_only: false }.quality(screen);
+        let q = Choice { res: Res::Short(720), fps: 30, mbps: 10, sharp: true, relay_only: false, relay_tcp: false }.quality(screen);
         assert_eq!((q.fit_w, q.fit_h, q.short, q.fps, q.kbps, q.yuv444, q.auto_fps), (0, 0, 720, 30, 10_000, true, false));
         let q = Choice { res: Res::Native, fps: 120, ..Choice::default() }.quality(screen);
         assert_eq!((q.fit_w, q.fit_h, q.short, q.auto_fps), (0, 0, 0, false));

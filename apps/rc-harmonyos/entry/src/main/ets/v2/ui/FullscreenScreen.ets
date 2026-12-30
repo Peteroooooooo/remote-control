@@ -3778,6 +3778,9 @@ export struct FullscreenScreen {
         onSetRelayOnly: (relayOnly: boolean): void => {
           this.store.setRelayOnly(relayOnly);
         },
+        onSetRelayTcp: (relayTcp: boolean): void => {
+          this.store.setRelayTcp(relayTcp);
+        },
         onSetShowStatsHud: (show: boolean): void => {
           this.store.setShowStatsHud(show);
         },

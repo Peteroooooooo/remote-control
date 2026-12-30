@@ -83,6 +83,13 @@ pub enum RelayToClientMsg {
     EndpointGone(EndpointId),
     /// A one-way message from relay to client, declaring the connection health state.
     Status(Status),
+    /// Declares whether datagrams to a peer must use the WebSocket TCP path.
+    PeerTcpOnly {
+        /// The endpoint whose packets are being delivered.
+        peer: EndpointId,
+        /// Whether the peer is currently TCP-only.
+        tcp_only: bool,
+    },
     /// A one-way message from relay to client, advertising that the relay is restarting.
     Restarting {
         /// An advisory duration that the client should wait before attempting to reconnect.
@@ -318,6 +325,7 @@ impl RelayToClientMsg {
             Self::Ping { .. } => FrameType::Ping,
             Self::Pong { .. } => FrameType::Pong,
             Self::Status { .. } => FrameType::Status,
+            Self::PeerTcpOnly { .. } => FrameType::PeerTcpOnly,
             Self::Restarting { .. } => FrameType::Restarting,
             Self::Health { .. } => FrameType::Health,
         }
@@ -364,6 +372,10 @@ impl RelayToClientMsg {
             Self::Status(status) => {
                 dst = status.write_to(dst);
             }
+            Self::PeerTcpOnly { peer, tcp_only } => {
+                dst.put(peer.as_ref());
+                dst.put_u8(u8::from(*tcp_only));
+            }
         }
         dst
     }
@@ -378,6 +390,7 @@ impl RelayToClientMsg {
             Self::EndpointGone(_) => 32,
             Self::Ping(_) | Self::Pong(_) => 8,
             Self::Status(status) => status.encoded_len(),
+            Self::PeerTcpOnly { .. } => EndpointId::LENGTH + 1,
             Self::Restarting { .. } => {
                 4 // u32
                 + 4 // u32
@@ -470,6 +483,16 @@ impl RelayToClientMsg {
                 );
                 let status = Status::from_bytes(content)?;
                 Self::Status(status)
+            }
+            FrameType::PeerTcpOnly => {
+                ensure!(content.len() == EndpointId::LENGTH + 1, Error::InvalidFrame);
+                let peer = cache.key_from_slice(&content[..EndpointId::LENGTH])?;
+                let tcp_only = match content[EndpointId::LENGTH] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(e!(Error::InvalidFrame)),
+                };
+                Self::PeerTcpOnly { peer, tcp_only }
             }
             _ => {
                 return Err(e!(Error::InvalidFrameType { frame_type }));
@@ -623,6 +646,16 @@ mod tests {
                 "08 19 7f 6b 23 e1 6c 85 32 c6 ab c8 38 fa cd 5e
                 a7 89 be 0c 76 b2 92 03 34 03 9b fa 8b 3d 36 8d
                 61",
+            ),
+            (
+                RelayToClientMsg::PeerTcpOnly {
+                    peer: client_key.public(),
+                    tcp_only: true,
+                }
+                .write_to(Vec::new()),
+                "0e 19 7f 6b 23 e1 6c 85 32 c6 ab c8 38 fa cd 5e
+                a7 89 be 0c 76 b2 92 03 34 03 9b fa 8b 3d 36 8d
+                61 01",
             ),
             (
                 RelayToClientMsg::Ping([42u8; 8]).write_to(Vec::new()),

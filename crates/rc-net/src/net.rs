@@ -104,8 +104,19 @@ pub fn self_hosted_relays(own: &[RelayUrl], extra: &[RelayUrl]) -> Vec<RelayUrl>
 
 /// Builds a [`RelayConfig`] with optional persistent connection and auth token.
 pub fn relay_config(url: RelayUrl, keep: bool, token: Option<&str>) -> RelayConfig {
+    relay_config_with_tcp(url, keep, token, false)
+}
+
+/// Builds a relay config and optionally forces its WebSocket TCP path.
+pub fn relay_config_with_tcp(
+    url: RelayUrl,
+    keep: bool,
+    token: Option<&str>,
+    prefer_tcp: bool,
+) -> RelayConfig {
     let c = RelayConfig::from(url);
     let c = if keep { c.keep_connected() } else { c };
+    let c = if prefer_tcp { c.prefer_tcp() } else { c };
     match token {
         Some(t) => c.with_auth_token(t.to_string()),
         None => c,
@@ -145,9 +156,33 @@ pub fn build_session_relay_map_no_learn(
     public_relays_enabled: bool,
     token: &str,
 ) -> RelayMap {
+    build_session_relay_map_with_tcp(
+        own,
+        extra,
+        relay_only,
+        false,
+        public_relays_enabled,
+        token,
+    )
+}
+
+/// Builds a session relay map with optional TCP-only relay transport.
+pub fn build_session_relay_map_with_tcp(
+    own: &[RelayUrl],
+    extra: &[RelayUrl],
+    relay_only: bool,
+    relay_tcp: bool,
+    public_relays_enabled: bool,
+    token: &str,
+) -> RelayMap {
     let add = |configs: &mut Vec<RelayConfig>, u: &RelayUrl| {
         if !configs.iter().any(|c| same_relay(&c.url, u)) {
-            configs.push(relay_config(u.clone(), false, Some(token)));
+            configs.push(relay_config_with_tcp(
+                u.clone(),
+                false,
+                Some(token),
+                relay_tcp,
+            ));
         }
     };
     let mut configs = Vec::new();
@@ -157,7 +192,9 @@ pub fn build_session_relay_map_no_learn(
         }
     } else {
         if own.is_empty() && public_relays_enabled {
-            configs.extend(public_relays().into_iter().map(RelayConfig::from));
+            configs.extend(public_relays().into_iter().map(|u| {
+                relay_config_with_tcp(u, false, None, relay_tcp)
+            }));
         }
         for u in own.iter().chain(extra.iter().filter(|u| public_index(u).is_none())) {
             add(&mut configs, u);

@@ -791,6 +791,7 @@ export interface QualityPrefsInit {
   fpsPreset?: number;
   mbpsPreset?: number;
   relayOnly?: boolean;
+  relayTcp?: boolean;
   showStatsHud?: boolean;
 }
 
@@ -803,6 +804,7 @@ export class QualityPrefs {
   readonly mbpsPreset: number;
   /** false = 自动(优先直连), true = 只走自建中转 */
   readonly relayOnly: boolean;
+  readonly relayTcp: boolean;
   /** 全屏界面常驻显示实时帧率与延迟角标 */
   readonly showStatsHud: boolean;
 
@@ -811,6 +813,7 @@ export class QualityPrefs {
     this.fpsPreset = init !== undefined && init.fpsPreset !== undefined ? init.fpsPreset : 0;
     this.mbpsPreset = init !== undefined && init.mbpsPreset !== undefined ? init.mbpsPreset : 0;
     this.relayOnly = init !== undefined && init.relayOnly !== undefined ? init.relayOnly : false;
+    this.relayTcp = init?.relayTcp ?? false;
     this.showStatsHud = init !== undefined && init.showStatsHud !== undefined ? init.showStatsHud : false;
   }
 }

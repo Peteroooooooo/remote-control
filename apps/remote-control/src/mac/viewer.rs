@@ -2034,6 +2034,7 @@ fn choose_session(action: &Action, window_baseline: Option<u64>) {
         Rate(v) => quality::choose(|c| c.mbps = *v),
         Sharp(on) if quality::streaming().is_some_and(|(_, s)| s.can444) => quality::choose(|c| c.sharp = *on),
         Relay(on) if quality::line_offered() => quality::choose(|c| c.relay_only = *on),
+        RelayTcp(tcp) if quality::line_offered() => quality::choose(|c| c.relay_tcp = *tcp),
         Sound(on) => audio::choose(|c| c.enabled = *on),
         Lossless(on) => audio::choose(|c| c.lossless = *on),
         Channels(n) => audio::choose(|c| c.channels = *n),

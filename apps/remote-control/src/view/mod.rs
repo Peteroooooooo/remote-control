@@ -518,10 +518,8 @@ struct Shared {
     pub(super) throttle: ThrottleArbiter,
     caps: watch::Sender<u8>,
     active_conn: Mutex<Connection>,
-    /// Its endpoint (another one after a 线路 change).
-    active_ep: Mutex<connection::ActiveEndpoint>,
-    /// Live dial candidates (direct addrs, relays, relay_only) synced from `Route` for file transfers.
-    file_dial: Mutex<(Vec<std::net::SocketAddr>, Vec<iroh::RelayUrl>, bool)>,
+    /// One route generation: its endpoint already carries the session's relay TCP policy.
+    file_dial: Mutex<(connection::ActiveEndpoint, Vec<std::net::SocketAddr>, Vec<iroh::RelayUrl>, bool)>,
     reconnecting: AtomicBool,
     quit: AtomicBool,
     user_exit: AtomicBool,
@@ -557,9 +555,8 @@ struct Shared {
 
 impl Shared {
     pub(super) fn sync_route(&self, route: &connection::Route) {
-        *self.active_ep.lock().unwrap() = route.lease.clone();
-        let (addrs, via) = route.link.dial_parts(route.relay_only);
-        *self.file_dial.lock().unwrap() = (addrs, via, route.relay_only);
+        let (addrs, via) = route.link.dial_parts(route.mode.relay_only);
+        *self.file_dial.lock().unwrap() = (route.lease.clone(), addrs, via, route.mode.relay_only);
     }
 
     fn leaving_voluntarily(&self, state: &WindowState) -> bool {

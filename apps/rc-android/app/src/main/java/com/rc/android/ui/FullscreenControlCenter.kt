@@ -3276,6 +3276,18 @@ private fun ControlCenterQualityPage(
                         P2MenuSep(verticalPadding = 0.dp)
                     }
 
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        P2SectionLabel(if (zh) "中转模式" else "Relay mode")
+                        P2SegmentedBar(
+                            options = remember(zh) {
+                                listOf(0 to (if (zh) "智能" else "Auto"), 1 to (if (zh) "强制 TCP" else "Force TCP"))
+                            },
+                            selectedValue = if (q.relayTcp) 1 else 0,
+                            onSelect = { v -> onUpdateQuality { it.copy(relayTcp = v == 1) } },
+                        )
+                    }
+                    P2MenuSep(verticalPadding = 0.dp)
+
                     P2ToggleRow(
                         title = MobileUiStrings.sessionFsShowStatsHudTitle(zh),
                         subtitle = if (!zh) {

@@ -656,6 +656,11 @@ impl RelayServiceWithNotify {
                     details: "header value is not ascii".to_string()
                 })
             })?;
+        let prefer_tcp = req
+            .headers()
+            .get("x-rc-prefer-tcp")
+            .is_some_and(|value| value.as_bytes() == b"1");
+
         let protocol_version = subprotocols
             .split(",")
             .map(|s| s.trim())
@@ -668,12 +673,9 @@ impl RelayServiceWithNotify {
                 })
             })?;
 
-        let udp_issued = self
-            .service
-            .0
-            .clients
-            .udp_hub()
-            .map(|hub| hub.issue_token());
+        let udp_issued = (!prefer_tcp)
+            .then(|| self.service.0.clients.udp_hub().map(|hub| hub.issue_token()))
+            .flatten();
         let udp_token = udp_issued.as_ref().map(|(tok, _)| *tok);
 
         // Setup a future that will eventually receive the upgraded
@@ -692,7 +694,13 @@ impl RelayServiceWithNotify {
                         if let Err(err) = this
                             .service
                             .0
-                            .relay_connection_handler(upgraded, parts, protocol_version, udp_token)
+                            .relay_connection_handler(
+                                upgraded,
+                                parts,
+                                protocol_version,
+                                prefer_tcp,
+                                udp_token,
+                            )
                             .await
                         {
                             warn!("error accepting upgraded connection: {err:#}",);
@@ -883,6 +891,7 @@ impl Inner {
         upgraded: Upgraded,
         request_parts: http::request::Parts,
         protocol_version: ProtocolVersion,
+        prefer_tcp: bool,
         udp_token: Option<[u8; crate::udp_relay::TOKEN_LEN]>,
     ) -> Result<(), ConnectionHandlerError> {
         debug!("relay_connection upgraded");
@@ -891,7 +900,7 @@ impl Inner {
             return Err(e!(ConnectionHandlerError::BufferNotEmpty { buf: read_buf }));
         }
 
-        self.accept(io, request_parts, protocol_version, udp_token)
+        self.accept(io, request_parts, protocol_version, prefer_tcp, udp_token)
             .await?;
         Ok(())
     }
@@ -911,6 +920,7 @@ impl Inner {
         io: MaybeTlsStream,
         request_parts: http::request::Parts,
         protocol_version: ProtocolVersion,
+        prefer_tcp: bool,
         udp_token: Option<[u8; crate::udp_relay::TOKEN_LEN]>,
     ) -> Result<(), AcceptError> {
         trace!("accept: start");
@@ -954,6 +964,7 @@ impl Inner {
         let mut client_conn_builder = Config::new(guard, io, protocol_version);
         client_conn_builder.write_timeout = self.write_timeout;
         client_conn_builder.rate_limited = Some(limited_watcher);
+        client_conn_builder.tcp_only = prefer_tcp;
         trace!(endpoint_id = %request.endpoint_id().fmt_short(), "create client");
 
         // Activate the connection's UDP session token right before registering the client
@@ -1574,6 +1585,7 @@ mod tests {
                 MaybeTlsStream::Test(rw_a),
                 Request::new(()).into_parts().0,
                 Default::default(),
+                false,
                 None,
             )
             .await
@@ -1591,6 +1603,7 @@ mod tests {
                 MaybeTlsStream::Test(rw_b),
                 Request::new(()).into_parts().0,
                 Default::default(),
+                false,
                 None,
             )
             .await
@@ -1688,6 +1701,7 @@ mod tests {
                 MaybeTlsStream::Test(rw_a),
                 Request::new(()).into_parts().0,
                 Default::default(),
+                false,
                 None,
             )
             .await
@@ -1705,6 +1719,7 @@ mod tests {
                 MaybeTlsStream::Test(rw_b),
                 Request::new(()).into_parts().0,
                 Default::default(),
+                false,
                 None,
             )
             .await
@@ -1762,6 +1777,7 @@ mod tests {
                 MaybeTlsStream::Test(new_rw_b),
                 Request::new(()).into_parts().0,
                 Default::default(),
+                false,
                 None,
             )
             .await

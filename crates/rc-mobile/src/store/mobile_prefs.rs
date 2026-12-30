@@ -29,6 +29,7 @@ pub struct StreamOverrides {
     pub mbps: Option<i64>,
     pub yuv444: Option<bool>,
     pub relay_only: Option<bool>,
+    pub relay_tcp: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +39,8 @@ pub struct StreamSettings {
     pub mbps: i64,
     pub yuv444: bool,
     pub relay_only: bool,
+    #[serde(default)]
+    pub relay_tcp: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +109,7 @@ impl MobilePrefs {
             mbps: preset(local.mbps.or(global.mbps), &[2, 5, 10, 20, 40, 80]),
             yuv444: local.yuv444.or(global.yuv444).unwrap_or(false),
             relay_only: local.relay_only.or(global.relay_only).unwrap_or(false),
+            relay_tcp: local.relay_tcp.or(global.relay_tcp).unwrap_or(false),
         }
     }
 
@@ -136,7 +140,7 @@ impl MobilePrefs {
                 None => String::new(),
             };
             let field = |name: &str| {
-                let q = if ios && name != "relay_only" { "quality_" } else { "" };
+                let q = if ios && !matches!(name, "relay_only" | "relay_tcp") { "quality_" } else { "" };
                 read(quality, &format!("{prefix}{q}{name}"))
             };
             let number = |name| field(name).and_then(|v| v.as_i64());
@@ -144,6 +148,7 @@ impl MobilePrefs {
                 res: number("res"), fps: number("fps"), mbps: number("mbps"),
                 yuv444: if harmony || ios { None } else { flag(field("yuv444")) },
                 relay_only: flag(field("relay_only")),
+                relay_tcp: flag(field("relay_tcp")),
             }
         };
         if ios { prefs.stream_defaults = stream(None); }
@@ -229,9 +234,9 @@ mod tests {
         assert!(store.data.mobile_prefs.is_none());
         let native = json!({
             "quality_res":1080, "quality_fps":90, "quality_mbps":20, "quality_yuv444":true,
-            "relay_only":true, "touch_mode":"direct", "clipboard_sync_enabled":false,
+            "relay_only":true, "relay_tcp":true, "touch_mode":"direct", "clipboard_sync_enabled":false,
             format!("device.{a}.quality_res"):0, format!("device.{a}.quality_yuv444"):true,
-            format!("device.{a}.relay_only"):false,
+            format!("device.{a}.relay_only"):false, format!("device.{b}.relay_tcp"):false,
             format!("device.{b}.quality_mbps"):999, "app_language":"en",
         });
         store.import_mobile_prefs(|| Ok(MobilePrefs::from_native(NativePrefSource::Ios, &[a,b], |bucket,key| {
@@ -246,8 +251,8 @@ mod tests {
         assert!(!prefs.clipboard_sync_enabled);
         assert_eq!(prefs.stream_defaults.yuv444, None);
         assert_eq!(prefs.device_streams[&a].yuv444, None);
-        assert_eq!(prefs.stream(Some(&a)), StreamSettings {res:0, fps:90, mbps:20, yuv444:false, relay_only:false});
-        assert_eq!(prefs.stream(Some(&b)), StreamSettings {res:1080, fps:90, mbps:0, yuv444:false, relay_only:true});
+        assert_eq!(prefs.stream(Some(&a)), StreamSettings {res:0, fps:90, mbps:20, yuv444:false, relay_only:false, relay_tcp:true});
+        assert_eq!(prefs.stream(Some(&b)), StreamSettings {res:1080, fps:90, mbps:0, yuv444:false, relay_only:true, relay_tcp:false});
         prefs.stream_defaults.fps = Some(120);
         prefs.device_streams.get_mut(&a).unwrap().fps = Some(30);
         store.save_mobile_prefs(prefs).unwrap();
@@ -286,7 +291,7 @@ mod tests {
                       "fullscreenOrientation":"portrait", "nativeMultiTouch":true, "native_multi_touch":true,
                       "showStatsHud":true, "language":"en"},
                 "rc_quality_prefs": { format!("dev_{peer}_res"):1440, format!("dev_{peer}_fps"):144,
-                    format!("dev_{peer}_mbps"):80, format!("dev_{peer}_relay_only"):true,
+                    format!("dev_{peer}_mbps"):80, format!("dev_{peer}_relay_only"):true, format!("dev_{peer}_relay_tcp"):true,
                     format!("dev_{peer}_yuv444"):true, "show_stats_hud":true },
                 "rc_onboarding_v2": {"seen_fs_touch_v2":true, "hub_fling_v2":true, "force_replay":true}
             });
@@ -299,7 +304,7 @@ mod tests {
             let mut store = Store::load(&dir).unwrap().1;
             let mut prefs = store.data.mobile_prefs.clone().unwrap();
             assert_eq!(prefs.stream(None), StreamSettings::default());
-            assert_eq!(prefs.stream(Some(&peer)), StreamSettings {res:1440,fps:144,mbps:80,yuv444:!harmony,relay_only:true});
+            assert_eq!(prefs.stream(Some(&peer)), StreamSettings {res:1440,fps:144,mbps:80,yuv444:!harmony,relay_only:true,relay_tcp:true});
             assert_eq!(prefs.touch_mode, TouchMode::Direct);
             assert_eq!(prefs.fullscreen_orientation, ScreenOrientation::Portrait);
             assert!(prefs.native_multi_touch && prefs.show_stats_hud && prefs.clipboard_sync_enabled);

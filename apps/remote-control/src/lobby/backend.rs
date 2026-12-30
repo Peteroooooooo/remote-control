@@ -670,16 +670,15 @@ pub(crate) struct ViewerSource {
     device: EndpointId,
 }
 
-#[cfg(windows)]
-fn viewer_cacheable(confirmed: bool, relay_only: bool) -> bool {
-    confirmed && !relay_only
+fn viewer_cacheable(confirmed: bool, route: net::SessionRoute) -> bool {
+    confirmed && route == net::SessionRoute::default()
 }
 
 #[cfg(windows)]
 impl ViewerSource {
-    pub(crate) async fn open(&self, policy: net::Relays, primary: Vec<iroh::RelayUrl>, relay_only: bool, confirmed: bool) -> Result<OutboundEndpoint> {
+    pub(crate) async fn open(&self, policy: net::Relays, primary: Vec<iroh::RelayUrl>, route: net::SessionRoute, confirmed: bool) -> Result<OutboundEndpoint> {
         let key = WarmKey { device: self.device, policy, primary };
-        self.sh.outbound(key, !relay_only, viewer_cacheable(confirmed, relay_only)).await
+        self.sh.outbound(key, route, viewer_cacheable(confirmed, route)).await
     }
 
     pub(crate) async fn plan(&self, peer: EndpointId) -> Result<crate::view::DialPlan> {
@@ -1118,10 +1117,13 @@ mod admin_reply_tests {
         assert!(!plan.cacheable());
         plan.via = vec!["https://peer.example.invalid/".parse()?];
         assert!(plan.cacheable()); // peer-only self-hosted relay
-        for (confirmed, relay_only) in [(false, false), (true, true)] {
-            assert!(!viewer_cacheable(confirmed, relay_only));
+        for relay_only in [false, true] {
+            for relay_tcp in [false, true] {
+                let route = net::SessionRoute { relay_only, relay_tcp };
+                assert!(!viewer_cacheable(false, route));
+                assert_eq!(viewer_cacheable(true, route), !relay_only && !relay_tcp);
+            }
         }
-        assert!(viewer_cacheable(true, false));
         Ok(())
     }
 
@@ -1276,20 +1278,20 @@ impl Sh {
     }
 
     // The cache owns the bind runtime. A viewer runtime is free to stop at window close.
-    async fn resolve_link(self: &Arc<Self>, cache: &mut Option<WarmClientEndpoint>, key: WarmKey, ip: bool, reusable: bool) -> Result<OutboundEndpoint> {
+    async fn resolve_link(self: &Arc<Self>, cache: &mut Option<WarmClientEndpoint>, key: WarmKey, route: net::SessionRoute, reusable: bool) -> Result<OutboundEndpoint> {
         let sign = |id| self.request_async(format!("proof\t{id}"));
         let bind = |secret, signed, primary| async move {
             self.rt.spawn(crate::session_log::task(async move {
-                net::viewer_endpoint(secret, &signed, ip, Some(primary)).await
+                net::viewer_endpoint(secret, &signed, route, Some(primary)).await
             })).await?
         };
         resolve_outbound(cache, key, reusable, Instant::now(), sign, bind).await
     }
 
-    async fn outbound(self: &Arc<Self>, key: WarmKey, ip: bool, reusable: bool) -> Result<OutboundEndpoint> {
-        if !reusable { return self.resolve_link(&mut None, key, ip, false).await; }
+    async fn outbound(self: &Arc<Self>, key: WarmKey, route: net::SessionRoute, reusable: bool) -> Result<OutboundEndpoint> {
+        if !reusable { return self.resolve_link(&mut None, key, route, false).await; }
         let mut cache = self.warm.lock().await;
-        let link = self.resolve_link(&mut cache, key, ip, true).await?;
+        let link = self.resolve_link(&mut cache, key, route, true).await?;
         if let Some(warm) = cache.as_mut() { warm.last_lease = Some(Instant::now()); }
         Ok(link)
     }
@@ -1317,7 +1319,7 @@ impl Sh {
             // already be gone. A speculative bind must not replace its cache.
             if cache.is_some() || !sh.visible.load(Ordering::SeqCst) || shown != sh.shown.load(Ordering::SeqCst)
                 || sh.snap.lock().unwrap().host_only { return; }
-            if let Err(e) = sh.resolve_link(&mut cache, key, true, true).await {
+            if let Err(e) = sh.resolve_link(&mut cache, key, net::SessionRoute::default(), true).await {
                 log!("lobby: warm outbound pre-warm skipped: {e:#}");
             }
         });
@@ -1349,10 +1351,12 @@ impl Sh {
             (snap.me.parse().context("missing service identity")?, snap_primary_relays(&snap))
         };
         let plan = self.request_async(format!("dial\t{peer}")).await?;
-        let plan = crate::view::DialPlan::from_node(&plan)?;
+        let mut plan = crate::view::DialPlan::from_node(&plan)?;
+        let mut route = crate::quality::saved(&peer.to_string()).route();
+        plan.restrict_file_route(&primary, &mut route);
+        let reusable = viewer_cacheable(self.confirms(&plan, device), route);
         let key = WarmKey { device, policy: plan.policy(), primary };
-        let reusable = self.confirms(&plan, device);
-        let link = self.outbound(key, true, reusable).await?;
+        let link = self.outbound(key, route, reusable).await?;
         let result = net::connect_with_fallback(
             &link.endpoint, peer, &plan.addrs, &plan.via, &[], rc_proto::files::FILES_ALPN, Duration::from_secs(15), || None,
         ).await;

@@ -388,10 +388,28 @@ data class QualityPrefs(
     val yuv444: Boolean = false,
     /** false = 自动(优先直连), true = 只走自建中转 */
     val relayOnly: Boolean = false,
+    /** 仅决定中转的传输方式，不影响直连。 */
+    val relayTcp: Boolean = false,
     /** 全屏界面常驻显示实时帧率与延迟角标 */
     val showStatsHud: Boolean = false,
 ) {
+    internal fun updateStreamOverrides(prev: QualityPrefs, overrides: JSONObject) {
+        if (resPreset != prev.resPreset) overrides.put("res", resPreset)
+        if (fpsPreset != prev.fpsPreset) overrides.put("fps", fpsPreset)
+        if (mbpsPreset != prev.mbpsPreset) overrides.put("mbps", mbpsPreset)
+        if (yuv444 != prev.yuv444) overrides.put("yuv444", yuv444)
+        if (relayOnly != prev.relayOnly) overrides.put("relay_only", relayOnly)
+        if (relayTcp != prev.relayTcp) overrides.put("relay_tcp", relayTcp)
+    }
+
     companion object {
+        internal fun fromStream(stream: JSONObject, showStatsHud: Boolean) = QualityPrefs(
+            resPreset = stream.getInt("res"), fpsPreset = stream.getInt("fps"),
+            mbpsPreset = stream.getInt("mbps"), yuv444 = stream.getBoolean("yuv444"),
+            relayOnly = stream.getBoolean("relay_only"), relayTcp = stream.optBoolean("relay_tcp"),
+            showStatsHud = showStatsHud,
+        )
+
         internal val bitrateCapsMbps = listOf(0, 2, 5, 10, 20, 40, 80)
 
         internal fun storedBitrateCapMbps(mbps: Int): Int = if (mbps in bitrateCapsMbps) mbps else 0

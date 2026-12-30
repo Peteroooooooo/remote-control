@@ -58,6 +58,19 @@ impl DialPlan {
             public: self.public, keep: false, token: None }
     }
 
+    /// Signed auxiliary file sessions follow the same relay-only candidate policy as a viewer.
+    pub(crate) fn restrict_file_route(&mut self, primary: &[RelayUrl], mode: &mut net::SessionRoute) {
+        if mode.relay_only {
+            let own = offered_relays(&self.via, primary);
+            mode.relay_only = !own.is_empty();
+            if mode.relay_only {
+                self.via = own;
+                self.addrs.clear();
+                self.public = false;
+            }
+        }
+    }
+
     pub(crate) fn cacheable(&self) -> bool {
         if self.via.is_empty() { return !self.public; }
         let offers_public = self.via.iter().any(|u| net::public_index(u).is_some());
@@ -76,6 +89,12 @@ pub(crate) fn primary_snapshot(key: &std::path::Path) -> Result<Vec<RelayUrl>> {
 
 pub(super) fn parse_dial_reply(reply: &str) -> Option<DialPlan> {
     DialPlan::from_node(reply.strip_prefix("ok\t")?).ok()
+}
+
+fn offered_relays(via: &[RelayUrl], primary: &[RelayUrl]) -> Vec<RelayUrl> {
+    let own: Vec<_> = via.iter().filter(|u| net::public_index(u).is_none()).cloned().collect();
+    let only: Vec<_> = own.iter().filter(|u| primary.iter().any(|p| rc_net::select::same_relay(p, u))).cloned().collect();
+    if only.is_empty() { own } else { only }
 }
 
 /// How this window reaches the host, on either 线路.
@@ -140,21 +159,17 @@ impl Link {
         })
     }
 
-    fn own_with_primary(&self, primary: &[RelayUrl]) -> Vec<RelayUrl> {
-        let own: Vec<RelayUrl> = self.via.iter().filter(|u| net::public_index(u).is_none()).cloned().collect();
-        let only: Vec<RelayUrl> = own.iter().filter(|u| primary.iter().any(|p| rc_net::select::same_relay(p, u))).cloned().collect();
-        if only.is_empty() { own } else { only }
-    }
+
 
     /// The self-hosted relays to the host: what 只走中转 goes through (a
     /// public relay carries no session, see `rc_net::select`). With a
     /// primary relay set and offered by the host, only that one.
     pub(super) fn own(&self) -> Vec<RelayUrl> {
-        self.own_with_primary(&self.primary)
+        offered_relays(&self.via, &self.primary)
     }
 
     fn dial_parts_with_primary(&self, relay_only: bool, primary: &[RelayUrl]) -> (Vec<SocketAddr>, Vec<RelayUrl>) {
-        let own = self.own_with_primary(primary);
+        let own = offered_relays(&self.via, primary);
         match (relay_only, own.is_empty()) {
             (false, _) => (self.addrs.clone(), self.via.clone()),
             (true, true) if self.from_lobby || !self.relays.public => (Vec::new(), Vec::new()),
@@ -243,22 +258,28 @@ impl Link {
         }
     }
 
+    fn initial_route(&self, a: &ViewArgs) -> net::SessionRoute {
+        let mut route = crate::quality::saved(&a.id.to_string()).route();
+        route.relay_only = a.relay_only || (route.relay_only && !self.own().is_empty());
+        route
+    }
+
     /// A new endpoint and the host's address. An endpoint with IP transports
     /// always finds the direct paths and one without never does, so another
     /// 线路 is another endpoint.
-    async fn open(&mut self, relay_only: bool) -> Result<crate::lobby::OutboundEndpoint> {
+    async fn open(&mut self, route: net::SessionRoute) -> Result<crate::lobby::OutboundEndpoint> {
         #[cfg_attr(not(windows), allow(unused_mut))]
-        let mut policy = self.endpoint_relays(relay_only);
+        let mut policy = self.endpoint_relays(route.relay_only);
         #[cfg(windows)]
         if let Some(source) = &self.source {
             policy.token = None;
             policy.theirs.retain(|url| net::public_index(url).is_none());
-            let endpoint = source.open(policy, self.primary.clone(), relay_only, self.confirmed).await?;
+            let endpoint = source.open(policy, self.primary.clone(), route, self.confirmed).await?;
             self.relays.token = Some(endpoint.proof.clone());
             return Ok(endpoint);
         }
         let key = self.secret.as_ref().expect("standalone viewer owns its key").clone();
-        let endpoint = net::viewer_endpoint(key, &policy, !relay_only, Some(self.primary.clone())).await?;
+        let endpoint = net::viewer_endpoint(key, &policy, route, Some(self.primary.clone())).await?;
         Ok(crate::lobby::OutboundEndpoint { endpoint, proof: self.proof(), borrowed: false, reused: false })
     }
 
@@ -304,11 +325,10 @@ impl Link {
                     if sh.quit.load(Ordering::Acquire) {
                         return Err(rc_files::DialError::Fatal("viewer closed".into()).into());
                     }
-                    let active_ep = sh.active_ep.lock().unwrap().clone();
+                    let (active_ep, mut addrs, via, relay_only) = sh.file_dial.lock().unwrap().clone();
                     let Some(lease) = active_ep.acquire_file_lease() else {
                         return Err(rc_files::DialError::Transient("viewer route switching".into()).into());
                     };
-                    let (mut addrs, via, relay_only) = sh.file_dial.lock().unwrap().clone();
                     if from_lobby && !relay_only
                         && let Some(reply) = local_node_reply(format!("dial-live-direct\t{id}")).await
                         && let Some((_, forward)) = parse_direct_fields(&reply, net::is_physical_on_link)
@@ -484,7 +504,7 @@ pub(super) struct UnixEarlyWindow {
 struct EarlyDialDone {
     link: Link,
     lease: crate::lobby::OutboundEndpoint,
-    relay_only: bool,
+    mode: net::SessionRoute,
     init_addrs: Vec<SocketAddr>,
     dial_start: Instant,
     first: net::DialResult,
@@ -516,8 +536,8 @@ pub(super) fn run_windows(a: &ViewArgs, launch: Option<LobbyLaunch>) -> Result<(
         && plan.public == early_link.relays.public;
     early_link.forward = plan.forward;
     early_link.source = Some(source.clone());
-    let early_relay_only = a.relay_only || (!early_link.own().is_empty() && crate::quality::saved(&id).relay_only);
-    let early_limit = if early_relay_only && !a.relay_only && !early_link.testing_relay() {
+    let mode = early_link.initial_route(a);
+    let early_limit = if mode.relay_only && !a.relay_only && !early_link.testing_relay() {
         RELAY_TRY
     } else {
         Duration::from_secs(15)
@@ -525,22 +545,22 @@ pub(super) fn run_windows(a: &ViewArgs, launch: Option<LobbyLaunch>) -> Result<(
     let early_dial = EarlyDial {
         task: source.runtime().spawn(crate::session_log::task(async move {
             let bind_start = Instant::now();
-            let lease = early_link.open(early_relay_only).await?;
+            let lease = early_link.open(mode).await?;
             let ep = lease.endpoint.clone();
             log!("viewer startup: endpoint creation {} ms", bind_start.elapsed().as_millis());
-            let init_parts = early_link.dial_parts(early_relay_only);
+            let init_parts = early_link.dial_parts(mode.relay_only);
             log!(
                 "initial dial ({}): {} direct addr(s), {} relay(s)",
-                if early_relay_only { "relay-only" } else { "auto" },
+                if mode.relay_only { "relay-only" } else { "auto" },
                 init_parts.0.len(),
                 init_parts.1.len()
             );
             let dial_start = Instant::now();
-            let (first, funnel) = dial_link(&ep, &mut early_link, early_relay_only, early_limit).await;
+            let (first, funnel) = dial_link(&ep, &mut early_link, mode.relay_only, early_limit).await;
             Ok(EarlyDialDone {
                 link: early_link,
                 lease,
-                relay_only: early_relay_only,
+                mode,
                 init_addrs: init_parts.0,
                 dial_start,
                 first,
@@ -741,17 +761,18 @@ fn run_core(
         render::hevc_caps()
     }));
     #[cfg(windows)]
-    let (mut link, mut lease, mut relay_only, init_addrs, dial_start, mut first, mut funnel) = if let Some(mut ed) = early_dial {
+    let (mut link, mut lease, mut mode, init_addrs, dial_start, mut first, mut funnel) = if let Some(mut ed) = early_dial {
         drop(source);
         let done = rt
             .block_on(while_open(None, &mut ed.task))?
             .map_err(|e| anyhow!("initial dial task failed: {e}"))??;
-        (done.link, done.lease, done.relay_only, done.init_addrs, done.dial_start, done.first, done.funnel)
+        (done.link, done.lease, done.mode, done.init_addrs, done.dial_start, done.first, done.funnel)
     } else {
         let mut link = Link::new(a, secret, proof, from_lobby, source.as_ref().map(|s| s.primary_relays()))?;
-        let relay_only = a.relay_only || (!link.own().is_empty() && crate::quality::saved(&a.id.to_string()).relay_only);
+        let mode = link.initial_route(a);
+        let relay_only = mode.relay_only;
         let bind_start = Instant::now();
-        let lease = rt.block_on(while_open(None, crate::session_log::task(link.open(relay_only))))??;
+        let lease = rt.block_on(while_open(None, crate::session_log::task(link.open(mode))))??;
         let ep = lease.endpoint.clone();
         log!("viewer startup: setup {} ms, endpoint creation {} ms",
             bind_start.duration_since(auth_ready).as_millis(), bind_start.elapsed().as_millis());
@@ -765,14 +786,15 @@ fn run_core(
         );
         let dial_start = Instant::now();
         let (first, funnel) = rt.block_on(while_open(None, dial_link(&ep, &mut link, relay_only, first_limit)))?;
-        (link, lease, relay_only, init_parts.0, dial_start, first, funnel)
+        (link, lease, mode, init_parts.0, dial_start, first, funnel)
     };
     #[cfg(not(windows))]
-    let (mut link, mut lease, mut relay_only, init_addrs, dial_start, mut first, mut funnel) = {
+    let (mut link, mut lease, mut mode, init_addrs, dial_start, mut first, mut funnel) = {
         let mut link = Link::new(a, secret, proof, from_lobby, None)?;
-        let relay_only = a.relay_only || (!link.own().is_empty() && crate::quality::saved(&a.id.to_string()).relay_only);
+        let mode = link.initial_route(a);
+        let relay_only = mode.relay_only;
         let bind_start = Instant::now();
-        let lease = rt.block_on(while_open(None, crate::session_log::task(link.open(relay_only))))??;
+        let lease = rt.block_on(while_open(None, crate::session_log::task(link.open(mode))))??;
         let ep = lease.endpoint.clone();
         log!("viewer startup: setup {} ms, endpoint creation {} ms",
             bind_start.duration_since(auth_ready).as_millis(), bind_start.elapsed().as_millis());
@@ -786,21 +808,21 @@ fn run_core(
         );
         let dial_start = Instant::now();
         let (first, funnel) = rt.block_on(while_open(None, dial_link(&ep, &mut link, relay_only, first_limit)))?;
-        (link, lease, relay_only, init_parts.0, dial_start, first, funnel)
+        (link, lease, mode, init_parts.0, dial_start, first, funnel)
     };
     let r = (|| -> Result<()> {
     let mut ep = lease.endpoint.clone();
     let mut retried = false;
 
-    if relay_only && !a.relay_only && !link.testing_relay() && !matches!(first, net::DialResult::Connected(_)) {
+    if mode.relay_only && !a.relay_only && !link.testing_relay() && !matches!(first, net::DialResult::Connected(_)) {
         log!("no connection through the relay in {} s: 自动 instead", RELAY_TRY.as_secs());
         rt.block_on(lease.close_owned());
-        relay_only = false;
+        mode.relay_only = false;
         retried = true;
-        lease = rt.block_on(while_open(None, link.open(false)))??;
+        lease = rt.block_on(while_open(None, link.open(mode)))??;
         ep = lease.endpoint.clone();
         (first, funnel) = rt.block_on(while_open(None, dial_link(&ep, &mut link, false, Duration::from_secs(15))))?;
-    } else if !relay_only && link.from_lobby && !matches!(first, net::DialResult::Connected(_)) {
+    } else if !mode.relay_only && link.from_lobby && !matches!(first, net::DialResult::Connected(_)) {
         // Cold-start recovery: if the first attempt raced relay/QAD startup or
         // hit a stale direct address, refresh candidates from the local node,
         // clear inactive IP paths in memory, and perform one fast retry.
@@ -811,7 +833,7 @@ fn run_core(
             ep.clear_ip_addrs(link.id).await;
             if refresh_link_from_node(&mut link).await? {
                 lease.close_owned().await;
-                lease = link.open(false).await?;
+                lease = link.open(mode).await?;
                 ep = lease.endpoint.clone();
             }
             let (_, relays) = link.dial_parts(false);
@@ -914,7 +936,7 @@ fn run_core(
         run_connected(
             rt,
             a,
-            Route { link, ep: ep.clone(), lease: ActiveEndpoint::new(lease.clone()), relay_only },
+            Route { link, ep: ep.clone(), lease: ActiveEndpoint::new(lease.clone()), mode },
             &conn,
             initial_dial,
             first_stream,
@@ -1037,38 +1059,38 @@ pub(super) struct Route {
     pub(super) link: Link,
     pub(super) ep: Endpoint,
     pub(super) lease: ActiveEndpoint,
-    pub(super) relay_only: bool,
+    pub(super) mode: net::SessionRoute,
 }
 
 impl Route {
     /// Manual CLI and an explicitly relay-only route must not initiate direct probes.
     pub(super) fn public_pause_route(&self, conn: &Connection) -> Option<(Endpoint, Connection)> {
-        (self.link.from_lobby && !self.relay_only && self.link.relays.public)
+        (self.link.from_lobby && !self.mode.relay_only && self.link.relays.public)
             .then(|| (self.ep.clone(), conn.clone()))
     }
 
     /// Eligible for seamless physical-LAN hot migration (lobby sessions that allow direct IP).
     pub(super) fn lan_upgrade_route(&self, conn: &Connection) -> Option<(Endpoint, Connection)> {
-        (self.link.from_lobby && !self.relay_only)
+        (self.link.from_lobby && !self.mode.relay_only)
             .then(|| (self.ep.clone(), conn.clone()))
     }
 
     /// Over to `relay_only`: the old endpoint goes first, so the relays never
     /// see this session key twice.
-    pub(super) async fn switch(&mut self, relay_only: bool) -> Result<()> {
+    pub(super) async fn switch(&mut self, mode: net::SessionRoute) -> Result<()> {
         if self.link.reuses_secret_key() {
             self.lease.close_sync().await;
         } else {
             self.lease.close_or_defer().await;
         }
-        self.lease = ActiveEndpoint::new(self.link.open(relay_only).await?);
+        self.lease = ActiveEndpoint::new(self.link.open(mode).await?);
         self.ep = self.lease.outbound.endpoint.clone();
-        self.relay_only = relay_only;
+        self.mode = mode;
         Ok(())
     }
 
     pub(super) async fn dial(&mut self, limit: Duration) -> net::DialResult {
-        let (res, _) = dial_link(&self.ep, &mut self.link, self.relay_only, limit).await;
+        let (res, _) = dial_link(&self.ep, &mut self.link, self.mode.relay_only, limit).await;
         res
     }
 
@@ -1077,7 +1099,7 @@ impl Route {
     /// bounded so a stalled/absent pipe never blocks reconnect.
     pub(super) async fn refresh_from_node(&mut self) -> Result<()> {
         let changed = refresh_link_from_node(&mut self.link).await?;
-        if changed || self.lease.outbound.borrowed { self.switch(self.relay_only).await?; }
+        if changed || self.lease.outbound.borrowed { self.switch(self.mode).await?; }
         Ok(())
     }
 }
@@ -1472,6 +1494,27 @@ mod tests {
         assert_eq!(link.addrs,want);
         link.merge_dial(parse_dial_reply("ok\t\t\t\t0").unwrap());
         assert_eq!(link.addrs,ordinary);
+    }
+
+    #[test]
+    fn file_route_keeps_direct_independent_of_relay_transport() {
+        let primary: RelayUrl = "https://primary.test/".parse().unwrap();
+        let other: RelayUrl = "https://other.test/".parse().unwrap();
+        let ip: SocketAddr = "127.0.0.1:9999".parse().unwrap();
+        for relay_only in [false, true] {
+            for relay_tcp in [false, true] {
+                let mode = net::SessionRoute { relay_only, relay_tcp };
+                let mut selected = mode;
+                let mut plan = DialPlan::from_node(&format!("{ip}\t{other},{primary}\t\t1")).unwrap();
+                plan.restrict_file_route(std::slice::from_ref(&primary), &mut selected);
+                assert_eq!(selected, mode);
+                assert_eq!(plan.addrs.is_empty(), relay_only);
+                assert_eq!(plan.public, !relay_only);
+                assert_eq!(plan.via, if relay_only { vec![primary.clone()] } else { vec![other.clone(), primary.clone()] });
+                let map = plan.policy().map_no_learn(selected.relay_tcp).unwrap();
+                assert!(map.relays::<Vec<_>>().iter().all(|r| r.prefer_tcp == relay_tcp));
+            }
+        }
     }
 
     #[test]

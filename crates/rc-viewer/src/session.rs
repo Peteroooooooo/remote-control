@@ -128,12 +128,13 @@ pub struct AudioHook {
 }
 
 /// Creates a session endpoint from its key, active own relays, allowed peer relays,
-/// relay-only mode, public-relay setting and session proof.
+/// relay-only mode, TCP relay preference, public-relay setting and session proof.
 pub type SessionEndpointFactory = Arc<
     dyn Fn(
             SecretKey,
             Vec<RelayUrl>,
             Vec<RelayUrl>,
+            bool,
             bool,
             bool,
             String,
@@ -248,12 +249,12 @@ pub struct ActiveSession {
     ctrl_tx: mpsc::UnboundedSender<Msg>,
     input_tx: mpsc::UnboundedSender<StampedMsg>,
     clip_tx: mpsc::UnboundedSender<ClipRequest>,
-    route_tx: mpsc::UnboundedSender<bool>,
+    route_tx: mpsc::UnboundedSender<RouteChange>,
     can_hevc: watch::Sender<bool>,
     view_state: Arc<Mutex<SessionViewState>>,
     cancel: Arc<AtomicBool>,
     conn: Arc<Mutex<Option<Connection>>>,
-    /// The session's own endpoint (只走中转 only; 自动 uses the lobby's).
+    /// The session's dedicated endpoint, if it is not using the lobby.
     ep: Arc<Mutex<Option<Endpoint>>>,
     /// Network changed: a redial waiting out its backoff tries at once.
     net_change: Arc<tokio::sync::Notify>,
@@ -282,6 +283,7 @@ impl ActiveSession {
         fit_h: u16,
         fps: u8,
         relay_only: bool,
+        relay_tcp: bool,
         can_hevc: bool,
         lobby: LobbyEndpoint,
         vdisplay: VdisplayHook,
@@ -298,7 +300,7 @@ impl ActiveSession {
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Msg>();
         let (input_tx, input_rx) = mpsc::unbounded_channel::<StampedMsg>();
         let (clip_tx, clip_rx) = mpsc::unbounded_channel::<ClipRequest>();
-        let (route_tx, route_rx) = mpsc::unbounded_channel::<bool>();
+        let (route_tx, route_rx) = mpsc::unbounded_channel();
         let (can_hevc, hevc_rx) = watch::channel(can_hevc);
         let target_fps = if fps == 0 { 60 } else { fps };
         let view_state = Arc::new(Mutex::new(SessionViewState {
@@ -347,7 +349,7 @@ impl ActiveSession {
                 away: away.clone(),
             },
             initial_display.clone(),
-            relay_only,
+            Route { relay_only, relay_tcp },
             ctrl_tx.clone(),
             ctrl_rx,
             input_rx,
@@ -446,7 +448,11 @@ impl ActiveSession {
     }
 
     pub fn set_relay_only(&self, relay_only: bool) {
-        let _ = self.route_tx.send(relay_only);
+        let _ = self.route_tx.send(RouteChange::RelayOnly(relay_only));
+    }
+
+    pub fn set_relay_tcp(&self, relay_tcp: bool) {
+        let _ = self.route_tx.send(RouteChange::RelayTcp(relay_tcp));
     }
 
     pub fn send_clipboard(&self, format: u8, data: Vec<u8>) {
@@ -628,18 +634,25 @@ struct Peer {
 /// The lobby's endpoint as it is now (it is rebuilt now and then).
 pub type LobbyEndpoint = Arc<dyn Fn() -> Option<Endpoint> + Send + Sync>;
 
-/// The endpoint for one 线路. 自动 runs on the lobby's endpoint (`shared`, the
-/// device key, no proof): its relays are up and its paths to the computer
-/// already punched, so a session starts and redials without a relay login or
-/// hole punching of its own. 只走中转 needs an endpoint without IP transports,
-/// so it gets its own, with the session key and a `proof` for the relays and
-/// the host (the lobby's key cannot be online twice).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Route {
+    relay_only: bool,
+    relay_tcp: bool,
+}
+
+enum RouteChange {
+    RelayOnly(bool),
+    RelayTcp(bool),
+}
+
+/// Only the default route can reuse the lobby's endpoint, already logged in and
+/// punched. Dedicated endpoints use the session key and its proof for the host and relays.
 struct Line {
     ep: Endpoint,
     shared: bool,
     proof: String,
     proof_expires: u64,
-    relay_only: bool,
+    route: Route,
 }
 
 impl Line {
@@ -659,14 +672,14 @@ impl Line {
         }
     }
 
-    async fn prepare_redial(&mut self, peer: &Peer, relay_only: bool, slot: &Mutex<Option<Endpoint>>) -> Result<(), String> {
+    async fn prepare_redial(&mut self, peer: &Peer, route: Route, slot: &Mutex<Option<Endpoint>>) -> Result<(), String> {
         // The same proof is installed in the endpoint's relay map and sent in
         // Hello. Replace both before it can expire during this rejoin.
-        if relay_only != self.relay_only
+        if route != self.route
             || (!self.shared && (self.ep.is_closed() || self.proof_expires <= unix_now() + REJOIN_FOR.as_secs()))
         {
             self.close().await;
-            *self = peer.open(relay_only).await?;
+            *self = peer.open(route).await?;
             *slot.lock().unwrap() = self.own_ep();
         } else {
             self.refresh(peer);
@@ -742,21 +755,25 @@ impl Peer {
         has_self_hosted_relay(&own, &extra)
     }
 
-    fn should_switch(&self, current: bool, want: bool, cb: &dyn Callback, token: u64) -> bool {
-        if want == current {
-            return false;
+    fn requested_route(&self, current: Route, first: Option<RouteChange>, rx: &mut mpsc::UnboundedReceiver<RouteChange>, cb: &dyn Callback, token: u64) -> Option<Route> {
+        let mut want = current;
+        for change in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+            match change {
+                RouteChange::RelayOnly(v) => want.relay_only = v,
+                RouteChange::RelayTcp(v) => want.relay_tcp = v,
+            }
         }
-        if want && !self.can_relay_only() {
+        if want.relay_only && !current.relay_only && !self.can_relay_only() {
             cb.on_route_changed(token, false);
             cb.on_notice(token, tr("当前没有可用的自建中转服务器", "No self-hosted relay is available."));
-            return false;
+            want.relay_only = false;
         }
-        true
+        (want != current).then_some(want)
     }
 
-    async fn open(&self, relay_only: bool) -> Result<Line, String> {
-        if !relay_only && let Some(ep) = (self.lobby)() {
-            return Ok(Line { ep, shared: true, proof: String::new(), proof_expires: 0, relay_only });
+    async fn open(&self, route: Route) -> Result<Line, String> {
+        if !route.relay_only && !route.relay_tcp && let Some(ep) = (self.lobby)() {
+            return Ok(Line { ep, shared: true, proof: String::new(), proof_expires: 0, route });
         }
         let (_, own_relays, extra_relays, public_relays_enabled) = (self.candidates)();
         let proof_expires = unix_now() + 86_400;
@@ -765,20 +782,21 @@ impl Peer {
             self.session_key.clone(),
             own_relays,
             extra_relays,
-            relay_only,
+            route.relay_only,
+            route.relay_tcp,
             public_relays_enabled,
             proof.clone(),
         )
         .await
         .map_err(|e| format!("{}: {e:#}", tr("初始化线路失败", "Could not initialize the route")))?;
-        Ok(Line { ep, shared: false, proof, proof_expires, relay_only })
+        Ok(Line { ep, shared: false, proof, proof_expires, route })
     }
 
     /// A new 线路 and the host dialed over it. The endpoint is closed (not
     /// just dropped) on failure: the next one has the same key.
-    async fn connect(&mut self, relay_only: bool, display_override: Option<&str>, rejoin: bool) -> Result<(Line, Connection, SendStream, RecvStream), DialErr> {
-        let mut line = self.open(relay_only).await.map_err(DialErr::Retry)?;
-        let limit = if relay_only {
+    async fn connect(&mut self, route: Route, display_override: Option<&str>, rejoin: bool) -> Result<(Line, Connection, SendStream, RecvStream), DialErr> {
+        let mut line = self.open(route).await.map_err(DialErr::Retry)?;
+        let limit = if route.relay_only {
             Duration::from_secs(10)
         } else {
             Duration::from_secs(12)
@@ -807,7 +825,7 @@ impl Peer {
     /// Dials the host over `line` and sends the hello; `line` stays open on failure.
     async fn dial(&mut self, line: &Line, limit: Duration, display_override: Option<&str>, rejoin: bool) -> Result<(Connection, SendStream, RecvStream), DialErr> {
         let (addrs, own_relays, extra_relays, public_relays_enabled) = (self.candidates)();
-        let (dial_addrs, dial_relays) = if line.relay_only {
+        let (dial_addrs, dial_relays) = if line.route.relay_only {
             (Vec::new(), self_hosted_relays(&own_relays, &extra_relays))
         } else {
             (addrs, auto_dial_relays(&own_relays, &extra_relays, public_relays_enabled))
@@ -850,7 +868,7 @@ impl Peer {
                 return Err(DialErr::stream_failure(reason, format!("{}: {e:#}", tr("连接失败", "Connection failed"))));
             }
             rc_net::net::DialResult::TimedOut => {
-                return Err(DialErr::Retry(if line.relay_only {
+                return Err(DialErr::Retry(if line.route.relay_only {
                     tr(
                         "自建中转连接超时，请确认电脑在线、双方可访问该中转且已获授权",
                         "Relay connection timed out. Check that the computer is online and both devices can access and use this relay.",
@@ -1073,7 +1091,7 @@ async fn rejoin(
     peer: &mut Peer,
     line: &mut Line,
     why: Rejoin,
-    mut switch_route: Option<bool>,
+    mut switch_route: Option<Route>,
     deadline: Instant,
     cancel: &AtomicBool,
     ep_slot: &Mutex<Option<Endpoint>>,
@@ -1103,12 +1121,15 @@ async fn rejoin(
             return Err(tr("重连超时，连接已断开", "Reconnection timed out. Disconnected.").into());
         }
         let requested = switch_route.take();
-        let route = attempts.relay_only(line.relay_only, requested, testing_relay(), Instant::now());
-        let fallback = requested.is_none() && line.relay_only && !route;
-        let changed = route != line.relay_only;
+        let route = requested.unwrap_or_else(|| Route {
+            relay_only: attempts.relay_only(line.route.relay_only, None, testing_relay(), Instant::now()),
+            ..line.route
+        });
+        let fallback = requested.is_none() && line.route.relay_only && !route.relay_only;
+        let changed = route.relay_only != line.route.relay_only;
         line.prepare_redial(peer, route, ep_slot).await?;
         if changed {
-            cb.on_route_changed(token, route);
+            cb.on_route_changed(token, route.relay_only);
             if fallback {
                 cb.on_notice(token, tr("中转连不上，已改回自动线路", "Relay unreachable. Switched back to automatic routing."));
             }
@@ -1561,12 +1582,12 @@ fn spawn_conn_tasks(
 async fn run_session(
     mut peer: Peer,
     initial_display: DisplaySelection,
-    initial_relay_only: bool,
+    mut initial_route: Route,
     _ctrl_tx: mpsc::UnboundedSender<Msg>,
     mut ctrl_rx: mpsc::UnboundedReceiver<Msg>,
     input_rx: mpsc::UnboundedReceiver<StampedMsg>,
     mut clip_rx: mpsc::UnboundedReceiver<ClipRequest>,
-    mut route_rx: mpsc::UnboundedReceiver<bool>,
+    mut route_rx: mpsc::UnboundedReceiver<RouteChange>,
     cancel: Arc<AtomicBool>,
     conn_slot: Arc<Mutex<Option<Connection>>>,
     ep_slot: Arc<Mutex<Option<Endpoint>>>,
@@ -1576,24 +1597,24 @@ async fn run_session(
 ) {
     cb.on_session_state(token, "connecting", tr("正在连接电脑…", "Connecting to the computer…"));
 
-    let cur_relay_only = initial_relay_only && peer.can_relay_only();
-    if initial_relay_only && !cur_relay_only {
+    if initial_route.relay_only && !peer.can_relay_only() {
+        initial_route.relay_only = false;
         cb.on_route_changed(token, false);
     }
 
     // The explicit target applies to this first connection (including its dial fallback),
     // not to normal route changes or redials after the picture is confirmed.
     let display_override = initial_display.lock().unwrap().as_ref().map(|d| d.id.clone());
-    let first = peer.connect(cur_relay_only, display_override.as_deref(), false).await;
+    let first = peer.connect(initial_route, display_override.as_deref(), false).await;
 
     let (mut line, mut conn, send, recv) = match first {
         Ok(parts) => parts,
-        Err(DialErr::Retry(_)) if cur_relay_only && !testing_relay() => {
+        Err(DialErr::Retry(_)) if initial_route.relay_only && !testing_relay() => {
             // Just like Windows viewer (`RELAY_TRY`): if saved relay-only fails at initial connect,
             // fall back automatically to Auto route so the user is never locked out.
             cb.on_route_changed(token, false);
             cb.on_notice(token, tr("中转连接失败，已自动切回自动线路", "Relay connection failed. Switched back to automatic routing."));
-            match peer.connect(false, display_override.as_deref(), false).await {
+            match peer.connect(Route { relay_only: false, ..initial_route }, display_override.as_deref(), false).await {
                 Ok(parts) => parts,
                 Err(err2) => {
                     if !cancel.load(Ordering::Relaxed) {
@@ -1713,7 +1734,7 @@ async fn run_session(
             Aux(Msg),
             Outbound(Option<Msg>),
             Clipboard(Option<ClipRequest>),
-            SwitchRoute(Option<bool>),
+            SwitchRoute(Option<RouteChange>),
             CodecFallback,
             Watch,
         }
@@ -1803,13 +1824,9 @@ async fn run_session(
                     silence.as_mut().reset(last_heard + silence_limit(live, consent));
                 }
             }
-            LoopEvent::SwitchRoute(Some(mut want)) => {
-                while let Ok(v) = route_rx.try_recv() {
-                    want = v;
-                }
-                if !peer.should_switch(line.relay_only, want, cb.as_ref(), token) {
-                    continue;
-                }
+            LoopEvent::SwitchRoute(Some(change)) => {
+                let Some(want) = peer.requested_route(line.route, Some(change), &mut route_rx, cb.as_ref(), token) else { continue };
+                let only_changed = want.relay_only != line.route.relay_only;
                 if fail_pending_display(&initial_display) {
                     tasks.abort_all();
                     conn.close(CLOSE_DISPLAY_UNAVAILABLE.into(), b"");
@@ -1817,7 +1834,9 @@ async fn run_session(
                     line.close().await;
                     return;
                 }
-                cb.on_notice(token, if want {
+                cb.on_notice(token, if !only_changed {
+                    tr("正在切换中转模式…", "Switching relay transport…")
+                } else if want.relay_only {
                     tr("正在切换到只走中转…", "Switching to relay only…")
                 } else {
                     tr("正在切换到自动线路…", "Switching to automatic routing…")
@@ -1837,8 +1856,10 @@ async fn run_session(
 
                 let parts = match peer.connect(want, None, true).await {
                     Ok(parts) => {
-                        cb.on_route_changed(token, want);
-                        cb.on_notice(token, if want {
+                        if only_changed { cb.on_route_changed(token, want.relay_only); }
+                        cb.on_notice(token, if !only_changed {
+                            tr("已切换中转模式", "Relay transport switched.")
+                        } else if want.relay_only {
                             tr("已切到只走中转", "Switched to relay only.")
                         } else {
                             tr("已切到自动线路", "Switched to automatic routing.")
@@ -1846,19 +1867,20 @@ async fn run_session(
                         Ok(parts)
                     }
                     Err(err @ DialErr::Fatal(_)) => Err(err),
-                    Err(err1) if want && testing_relay() => {
+                    Err(err1) if want.relay_only && testing_relay() => {
                         // Primary relay + 只走中转 is an explicit test of that relay:
                         // never fall back to direct/auto (matching Windows `view.rs`).
                         cb.on_route_changed(token, true);
                         cb.on_notice(token, tr("首选自建中转连接失败，未回退直连", "The preferred relay failed. No direct connection was attempted."));
                         Err(err1)
                     }
-                    Err(_) => {
-                        let fallback = !want;
-                        cb.on_route_changed(token, fallback);
+                    Err(_) if only_changed => {
+                        let fallback = Route { relay_only: line.route.relay_only, ..want };
+                        cb.on_route_changed(token, fallback.relay_only);
                         cb.on_notice(token, tr("切换线路失败，正在恢复原线路…", "Route switch failed. Restoring the previous route…"));
                         peer.connect(fallback, None, true).await
                     }
+                    Err(err) => Err(err),
                 };
                 match parts {
                     Ok((new_line, new_conn, new_send, new_recv)) => {
@@ -2167,10 +2189,7 @@ async fn run_session(
             reset_takeover_ui(cb.as_ref(), token, &mut hint);
             // Either select branch can win when the route request and close
             // are both ready. Only a recoverable close reaches this point.
-            while let Ok(want) = route_rx.try_recv() {
-                pending_route = Some(want);
-            }
-            let switch_route = pending_route.filter(|&want| peer.should_switch(line.relay_only, want, cb.as_ref(), token));
+            let switch_route = peer.requested_route(line.route, pending_route, &mut route_rx, cb.as_ref(), token);
             let deadline = since + REJOIN_FOR;
             let rejoined = tokio::time::timeout_at(deadline.into(), rejoin(
                 &mut peer, &mut line, why, switch_route, deadline, &cancel, &ep_slot, &net_change, &cb, token,
@@ -2385,7 +2404,7 @@ mod tests {
 
     fn test_net_hook() -> NetHook {
         NetHook {
-            create_session_endpoint: Arc::new(|secret, _own, _extra, relay_only, _public, _proof| {
+            create_session_endpoint: Arc::new(|secret, _own, _extra, relay_only, _relay_tcp, _public, _proof| {
                 Box::pin(async move {
                     let mut b = Endpoint::builder(iroh::endpoint::presets::Minimal)
                         .secret_key(secret)
@@ -2499,7 +2518,7 @@ mod tests {
         let peer = test_peer(lobby);
         let first = lobby_slot.lock().unwrap().clone().unwrap();
 
-        let mut line = peer.open(false).await.unwrap();
+        let mut line = peer.open(Route::default()).await.unwrap();
         assert!(line.shared && line.proof.is_empty() && line.own_ep().is_none());
         assert_eq!(line.ep.id(), first.id());
         line.close().await;
@@ -2511,7 +2530,7 @@ mod tests {
         line.refresh(&peer);
         assert_eq!(line.ep.id(), rebuilt.id());
 
-        let own = peer.open(true).await.unwrap();
+        let own = peer.open(Route { relay_only: true, ..Route::default() }).await.unwrap();
         assert!(!own.shared && !own.proof.is_empty() && own.own_ep().is_some());
         assert_eq!(own.ep.id(), peer.session_key.public());
         own.close().await;
@@ -2555,7 +2574,7 @@ mod tests {
         peer.clipboard_sync.store(false, Ordering::Relaxed);
         peer.throttle.store(THROTTLE_AWAY, Ordering::Relaxed);
         let (dial, (_host_conn, mut recv)) = tokio::time::timeout(Duration::from_secs(12), async {
-            tokio::join!(peer.connect(false, Some("screen-B"), false), read_initial)
+            tokio::join!(peer.connect(Route::default(), Some("screen-B"), false), read_initial)
         }).await.unwrap();
         let (_line, _conn, mut send, _recv) = dial.unwrap();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
@@ -2902,15 +2921,20 @@ mod tests {
             (vec![], vec![], extra, false)
         });
         let cb = RecordingCb::default();
-        assert!(!peer.should_switch(false, true, &cb, 1));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let auto = Route::default();
+        let tcp = Route { relay_tcp: true, ..auto };
+        tx.send(RouteChange::RelayOnly(true)).unwrap();
+        assert_eq!(peer.requested_route(auto, Some(RouteChange::RelayTcp(true)), &mut rx, &cb, 1), Some(tcp));
         available.store(true, Ordering::Relaxed);
-        assert!(peer.should_switch(false, true, &cb, 1));
-        let mut line = peer.open(true).await.unwrap();
+        tx.send(RouteChange::RelayTcp(true)).unwrap();
+        assert_eq!(peer.requested_route(auto, Some(RouteChange::RelayOnly(true)), &mut rx, &cb, 1), Some(Route { relay_only: true, ..tcp }));
+        let mut line = peer.open(Route { relay_only: true, ..Route::default() }).await.unwrap();
         let old = line.ep.clone();
         let slot = Mutex::new(line.own_ep());
         line.proof_expires = unix_now() - 1;
         line.proof = DeviceProof::issue(&peer.device_secret, old.id(), line.proof_expires).encode();
-        line.prepare_redial(&peer, true, &slot).await.unwrap();
+        line.prepare_redial(&peer, line.route, &slot).await.unwrap();
         assert!(old.is_closed());
         assert!(!slot.lock().unwrap().as_ref().unwrap().is_closed());
         let proof = DeviceProof::check(&line.proof, &line.ep.id(), unix_now()).unwrap();
@@ -2919,14 +2943,14 @@ mod tests {
         assert_eq!(line.ep.id(), old.id());
         line.close().await;
         available.store(false, Ordering::Relaxed);
-        assert!(!peer.should_switch(false, true, &cb, 1));
+        assert_eq!(peer.requested_route(auto, Some(RouteChange::RelayOnly(true)), &mut rx, &cb, 1), None);
     }
 
     #[tokio::test]
     async fn cancelling_an_unpublished_dial_closes_its_endpoint() {
         let mut peer = test_peer(Arc::new(|| None));
         let (tx, mut rx) = mpsc::unbounded_channel();
-        peer.net.create_session_endpoint = Arc::new(move |secret, _, _, _, _, _| {
+        peer.net.create_session_endpoint = Arc::new(move |secret, _, _, _, _, _, _| {
             let tx = tx.clone();
             Box::pin(async move {
                 let ep = Endpoint::builder(iroh::endpoint::presets::Minimal)
@@ -2935,7 +2959,7 @@ mod tests {
                 Ok(ep)
             })
         });
-        let task = tokio::spawn(async move { peer.connect(false, None, false).await });
+        let task = tokio::spawn(async move { peer.connect(Route::default(), None, false).await });
         let ep = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
         task.abort();
         assert!(task.await.err().unwrap().is_cancelled());
@@ -2947,7 +2971,7 @@ mod tests {
         let lobby = local_ep().await;
         let mut peer = test_peer(Arc::new(move || Some(lobby.clone())));
         peer.candidates = Arc::new(|| panic!("must not dial after the deadline"));
-        let mut line = peer.open(false).await.unwrap();
+        let mut line = peer.open(Route::default()).await.unwrap();
         let cb: Arc<dyn Callback> = Arc::new(RecordingCb::default());
         let result = rejoin(&mut peer, &mut line, Rejoin::Handoff, None, Instant::now() + Duration::from_millis(20),
             &AtomicBool::new(false), &Mutex::new(None), &tokio::sync::Notify::new(), &cb, 1).await;
@@ -2967,7 +2991,7 @@ mod tests {
         peer.target = host.id();
         peer.candidates = Arc::new(move || (vec![addr], vec![], vec![], false));
         let cb: Arc<dyn Callback> = Arc::new(RecordingCb::default());
-        let mut line = peer.open(true).await.unwrap();
+        let mut line = peer.open(Route { relay_only: true, ..Route::default() }).await.unwrap();
         let slot = Mutex::new(line.own_ep());
         tokio::time::timeout(Duration::from_secs(8), async {
             let accept = async {
@@ -2977,12 +3001,12 @@ mod tests {
             };
             let cancel = AtomicBool::new(false);
             let wake = tokio::sync::Notify::new();
-            let redial = rejoin(&mut peer, &mut line, Rejoin::Lost, Some(false),
+            let redial = rejoin(&mut peer, &mut line, Rejoin::Lost, Some(Route::default()),
                 Instant::now() + REJOIN_FOR, &cancel, &slot, &wake, &cb, 1);
             let (dial, (remote, mut control, mut host_recv)) = tokio::join!(redial, accept);
             assert!(matches!(read_msg(&mut host_recv).await.unwrap(), Msg::Hello { vdisplay, .. } if vdisplay.rejoin));
             let (conn, send, recv) = dial.unwrap();
-            assert!(line.shared && !line.relay_only && slot.lock().unwrap().is_none());
+            assert!(line.shared && !line.route.relay_only && slot.lock().unwrap().is_none());
             let (writer_tx, _writer_rx) = mpsc::unbounded_channel();
             let (audio, _audio_rx) = std::sync::mpsc::sync_channel(32);
             let mut tasks = spawn_conn_tasks(&conn, send, recv, &writer_tx, &Arc::new(FrameQueue::new()), &audio, &peer.audio.runtime, &peer.away, &cb, 1);
@@ -3021,7 +3045,7 @@ mod tests {
             let (ready, ready_rx) = tokio::sync::oneshot::channel();
             let session = ActiveSession::start(
                 peer.device_secret, host.id(), Arc::new(move || (vec![addr], vec![], vec![], false)),
-                peer.on_poisoned_addrs, 0, 0, 60, false, supported, peer.lobby, peer.vdisplay,
+                peer.on_poisoned_addrs, 0, 0, 60, false, false, supported, peer.lobby, peer.vdisplay,
                 peer.audio, peer.net, Arc::new(RecordingCb::default()), WIN_WATCH_FULL,
                 99, 1, None, || {}, ready_rx,
             );
@@ -3067,6 +3091,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tcp_preference_keeps_direct_dial_and_switches_endpoints_live() {
+        let host = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .clear_ip_transports().bind_addr("127.0.0.1:0").unwrap()
+            .alpns(vec![ALPN.to_vec()]).bind().await.unwrap();
+        let addr = host.bound_sockets()[0];
+        let lobby = local_ep().await;
+        let lobby_id = lobby.id();
+        let peer = test_peer(Arc::new(move || Some(lobby.clone())));
+        let factory = peer.net.create_session_endpoint.clone();
+        let net = NetHook {
+            create_session_endpoint: Arc::new(move |secret, own, extra, only, tcp, public, proof| {
+                assert!(!only && tcp, "only the TCP preference needs a dedicated endpoint here");
+                factory(secret, own, extra, only, tcp, public, proof)
+            }),
+            ..peer.net
+        };
+        let (ready, ready_rx) = tokio::sync::oneshot::channel();
+        let session = ActiveSession::start(
+            peer.device_secret, host.id(), Arc::new(move || (vec![addr], vec![], vec![], false)),
+            peer.on_poisoned_addrs, 0, 0, 60, true, true, false, peer.lobby, peer.vdisplay,
+            peer.audio, net, Arc::new(RecordingCb::default()), WIN_WATCH_FULL, 99, 1, None, || {}, ready_rx,
+        );
+        ready.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(12), async {
+            // No self-hosted relay: initial relay-only falls back, not the TCP preference.
+            for (attempt, tcp) in [true, false, true].into_iter().enumerate() {
+                let conn = host.accept().await.unwrap().await.unwrap();
+                let (_send, mut recv) = conn.accept_bi().await.unwrap();
+                let Msg::Hello { proof, vdisplay, .. } = read_msg(&mut recv).await.unwrap() else { panic!("expected Hello") };
+                assert_eq!(conn.remote_id() != lobby_id, tcp);
+                assert_eq!(!proof.is_empty(), tcp);
+                assert_eq!(vdisplay.rejoin, attempt != 0);
+                if attempt < 2 {
+                    session.set_relay_tcp(!tcp);
+                    conn.closed().await;
+                } else {
+                    conn.close(CLOSE_NOT_MET.into(), b"done");
+                }
+            }
+        }).await.unwrap();
+        session.close();
+        host.close().await;
+    }
+
+    #[tokio::test]
     async fn focus_window_is_sent_on_click_but_not_replayed_on_redial() {
         let host = Endpoint::builder(iroh::endpoint::presets::Minimal)
             .relay_mode(iroh::RelayMode::Disabled)
@@ -3078,7 +3148,7 @@ mod tests {
         let (ready, ready_rx) = tokio::sync::oneshot::channel();
         let session = ActiveSession::start(
             peer.device_secret, host.id(), Arc::new(move || (vec![addr], vec![], vec![], false)),
-            peer.on_poisoned_addrs, 0, 0, 60, false, false, peer.lobby, peer.vdisplay,
+            peer.on_poisoned_addrs, 0, 0, 60, false, false, false, peer.lobby, peer.vdisplay,
             peer.audio, peer.net, Arc::new(RecordingCb::default()), WIN_WATCH_FULL,
             99, 1, None, || {}, ready_rx,
         );
@@ -3125,7 +3195,7 @@ mod tests {
         let (_input_tx, input_rx) = mpsc::unbounded_channel();
         let (_clip_tx, clip_rx) = mpsc::unbounded_channel();
         let (_route_tx, route_rx) = mpsc::unbounded_channel();
-        let session = run_session(peer, Default::default(), false, ctrl_tx, ctrl_rx, input_rx, clip_rx,
+        let session = run_session(peer, Default::default(), Route::default(), ctrl_tx, ctrl_rx, input_rx, clip_rx,
             route_rx, Default::default(), Default::default(), Default::default(), Default::default(), cb.clone(), 99);
         tokio::time::timeout(Duration::from_secs(8), async {
             tokio::join!(session, async {

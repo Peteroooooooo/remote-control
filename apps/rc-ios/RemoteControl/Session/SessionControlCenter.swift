@@ -1339,6 +1339,19 @@ struct SessionControlCenter: View {
                                 title: model.tr("只走中转", "Relay Only"),
                                 isOn: Binding(get: { model.relayOnly }, set: { model.setRelayOnly($0) })
                             )
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(model.tr("中转模式", "Relay Mode"))
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Theme.ControlCenter.textSecondary)
+                                glassSegmented(
+                                    options: [
+                                        (0, model.tr("智能", "Auto")),
+                                        (1, model.tr("强制 TCP", "Force TCP")),
+                                    ],
+                                    selection: model.relayTcp ? 1 : 0,
+                                    onSelect: { model.setRelayTcp($0 == 1) }
+                                )
+                            }
                         }
                         glassSwitchRow(
                             title: model.tr("显示帧率与延迟", "Show FPS & Latency HUD"),

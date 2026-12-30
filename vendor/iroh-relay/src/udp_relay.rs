@@ -738,6 +738,7 @@ pub(crate) mod hub {
                                 }
 
                                 // Transparent fallback: UDP -> TCP WebSocket queue.
+                                clients.notify_tcp_only_peers(src, dst);
                                 let datagrams = Datagrams {
                                     ecn: None,
                                     segment_size,

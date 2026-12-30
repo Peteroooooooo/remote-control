@@ -62,6 +62,9 @@ pub enum FrameType {
     ///
     /// [`Status`]: super::relay::Status
     Status = 13,
+    /// Declares that a peer must be reached over the WebSocket TCP path.
+    /// Payload is a 32-byte endpoint id and a one-byte boolean.
+    PeerTcpOnly = 14,
 }
 
 #[stack_error(derive, add_meta)]

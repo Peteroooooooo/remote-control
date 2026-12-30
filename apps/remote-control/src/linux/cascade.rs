@@ -39,6 +39,7 @@ pub(super) enum CascadeAction {
     SetMbps(u16),
     ToggleSharp(bool),
     ToggleRelay(bool),
+    SetRelayTcp(bool),
     SetAudioEnabled(bool),
     SetAudioLossless(bool),
     SetAudioChannels(u8),
@@ -818,7 +819,13 @@ fn build_picture_menu() -> Vec<CascadeItem> {
         items.push(CascadeItem::check(tr("文字清晰 (4:4:4)", "Sharp Text (4:4:4)"), q.sharp, CascadeAction::ToggleSharp(!q.sharp)));
     }
     if line_offered {
-        items.push(CascadeItem::check(tr("只走中转", "Relay Only"), q.relay_only, CascadeAction::ToggleRelay(!q.relay_only)));
+        items.push(CascadeItem::submenu("pic_relay", tr("中转线路", "Route"), vec![
+            CascadeItem::check(tr("只走中转", "Relay Only"), q.relay_only, CascadeAction::ToggleRelay(!q.relay_only)),
+            CascadeItem::Separator,
+            CascadeItem::Section(tr("中转模式", "Relay Mode").into()),
+            CascadeItem::check(tr("智能", "Auto"), !q.relay_tcp, CascadeAction::SetRelayTcp(false)),
+            CascadeItem::check(tr("强制 TCP", "Force TCP"), q.relay_tcp, CascadeAction::SetRelayTcp(true)),
+        ]).sub_str(q.route_label()));
     }
     items.push(CascadeItem::Separator);
     items.push(CascadeItem::note(viewer_menu::picture_footer(streaming)));
@@ -1288,6 +1295,7 @@ pub(super) fn execute_action(
         CascadeAction::SetMbps(v) => quality::choose(|c| c.mbps = v),
         CascadeAction::ToggleSharp(on) => quality::choose(|c| c.sharp = on),
         CascadeAction::ToggleRelay(on) => quality::choose(|c| c.relay_only = on),
+        CascadeAction::SetRelayTcp(tcp) => quality::choose(|c| c.relay_tcp = tcp),
         CascadeAction::SetAudioEnabled(on) => audio::choose(|c| c.enabled = on),
         CascadeAction::SetAudioLossless(on) => audio::choose(|c| c.lossless = on),
         CascadeAction::SetAudioChannels(ch) => audio::choose(|c| c.channels = ch),

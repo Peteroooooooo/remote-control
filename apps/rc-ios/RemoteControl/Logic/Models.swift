@@ -275,6 +275,8 @@ struct QualityPrefs: Equatable {
     var fpsPreset = 0
     /// 0 自动, else the cap in Mbps (2 / 5 / 10 / 20 / 40 / 80).
     var mbpsPreset = 0
+    /// Only controls the transport used by relay paths; direct connections are unchanged.
+    var relayTcp = false
 
     struct Option: Identifiable {
         let value: Int
@@ -354,7 +356,7 @@ struct QualityPrefs: Equatable {
 /// Only migrated scalar keys may cross the bridge. Keychain and unrelated defaults stay native.
 enum LegacyMobilePrefs {
     static func request(_ defaults: UserDefaults) -> [String: Any] {
-        let streamKeys = ["quality_res", "quality_fps", "quality_mbps", "relay_only"]
+        let streamKeys = ["quality_res", "quality_fps", "quality_mbps", "relay_only", "relay_tcp"]
         let globals = Set(streamKeys + ["touch_mode", "native_multi_touch", "fullscreen_orientation", "show_stats_hud", "clipboard_sync_enabled"])
         var peers = Set<String>(), values: [String: Any] = [:]
         for key in defaults.dictionaryRepresentation().keys {

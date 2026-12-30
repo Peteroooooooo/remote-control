@@ -1491,6 +1491,7 @@ export struct FullscreenControlCenter {
   @Event onInstallVirtualDriver: () => void = () => {};
   @Event onUpdateQuality: (next: QualityPrefs) => void = () => {};
   @Event onSetRelayOnly: (relayOnly: boolean) => void = () => {};
+  @Event onSetRelayTcp: (relayTcp: boolean) => void = () => {};
   @Event onSetShowStatsHud: (show: boolean) => void = () => {};
   @Event onToggleAudioEnabled: () => void = () => {};
   @Param sessionToken: number = 0;
@@ -1821,6 +1822,7 @@ export struct FullscreenControlCenter {
         fpsPreset: fpsPreset !== undefined ? fpsPreset : this.quality.fpsPreset,
         mbpsPreset: mbpsPreset !== undefined ? mbpsPreset : this.quality.mbpsPreset,
         relayOnly: this.quality.relayOnly,
+        relayTcp: this.quality.relayTcp,
         showStatsHud: this.quality.showStatsHud,
       }),
     );
@@ -3000,6 +3002,17 @@ export struct FullscreenControlCenter {
           })
           HairlineDivider({ darkOverlay: true })
         }
+
+        CcSectionLabel({ text: this.env.isChinese ? '中转模式' : 'Relay Mode' })
+        CcSegmentedBar({
+          options: [
+            { key: 'auto', label: this.env.isChinese ? '智能' : 'Auto' },
+            { key: 'tcp', label: this.env.isChinese ? '强制 TCP' : 'Force TCP' },
+          ],
+          selectedKey: this.quality.relayTcp ? 'tcp' : 'auto',
+          onSelect: (key: string) => this.onSetRelayTcp(key === 'tcp'),
+          onHaptic: () => this.onHaptic(),
+        })
 
         CcToggleRow({
           title: Texts.sessionFsShowStatsHudTitle(this.env.isChinese),

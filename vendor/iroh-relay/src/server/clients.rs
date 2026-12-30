@@ -38,6 +38,10 @@ struct Inner {
     clients: DashMap<EndpointId, ClientState>,
     /// Map of which client has sent where
     sent_to: DashMap<EndpointId, HashSet<EndpointId>>,
+    /// Peers for which a TCP-only hint was sent to each client.
+    tcp_notified: DashMap<EndpointId, HashSet<EndpointId>>,
+    /// Endpoints that requested TCP-only relay transport.
+    tcp_only_endpoints: DashMap<EndpointId, ()>,
     /// Optional UDP forwarding hub shared with the HTTP relay server.
     udp_hub: OnceLock<UdpRelayHub>,
 }
@@ -82,6 +86,12 @@ impl Clients {
         S: BytesStreamSink + Send + 'static,
     {
         let endpoint_id = client_config.guard.endpoint_id;
+        if client_config.tcp_only {
+            self.0.tcp_only_endpoints.insert(endpoint_id, ());
+        } else {
+            self.0.tcp_only_endpoints.remove(&endpoint_id);
+        }
+        self.0.tcp_notified.remove(&endpoint_id);
         trace!(remote_endpoint = %endpoint_id.fmt_short(), "registering client");
 
         // Hold the endpoint entry before spawning: even immediate EOF cannot
@@ -146,6 +156,8 @@ impl Clients {
             }
             if state.active.is_none() && state.inactive.is_empty() {
                 notify_peers = self.0.sent_to.remove(&endpoint_id).map(|(_, peers)| peers);
+                self.0.tcp_only_endpoints.remove(&endpoint_id);
+                self.0.tcp_notified.remove(&endpoint_id);
                 return true;
             }
             false
@@ -262,6 +274,40 @@ impl Clients {
     }
 
     /// Records that `src` has forwarded data to `dst` (for `EndpointGone` notifications).
+    fn is_tcp_only(&self, endpoint_id: &EndpointId) -> bool {
+        self.0.tcp_only_endpoints.contains_key(endpoint_id)
+    }
+
+    fn notify_tcp_only_peer(&self, dst: EndpointId, peer: EndpointId) {
+        let Some(client) = self.0.clients.get(&dst) else {
+            return;
+        };
+        let Some(active) = &client.active else {
+            return;
+        };
+        // Reserve the peer before enqueueing so concurrent forwarding tasks cannot
+        // duplicate a hint for the same active client connection.
+        let mut notified = self.0.tcp_notified.entry(dst).or_default();
+        if !notified.insert(peer) {
+            return;
+        }
+        drop(notified);
+        if active.try_send_peer_tcp_only(peer, true).is_err()
+            && let Some(mut notified) = self.0.tcp_notified.get_mut(&dst)
+        {
+            notified.remove(&peer);
+        }
+    }
+
+    pub(crate) fn notify_tcp_only_peers(&self, src: EndpointId, dst: EndpointId) {
+        if self.is_tcp_only(&src) {
+            self.notify_tcp_only_peer(dst, src);
+        }
+        if self.is_tcp_only(&dst) {
+            self.notify_tcp_only_peer(src, dst);
+        }
+    }
+
     pub(crate) fn record_sent_to(&self, src: EndpointId, dst: EndpointId) {
         if self
             .0
@@ -285,7 +331,10 @@ impl Clients {
         src: EndpointId,
         metrics: &Metrics,
     ) -> Result<(), ForwardPacketError> {
-        if let Some(hub) = self.0.udp_hub.get()
+        self.notify_tcp_only_peers(src, dst);
+        if !self.is_tcp_only(&src)
+            && !self.is_tcp_only(&dst)
+            && let Some(hub) = self.0.udp_hub.get()
             && self.is_connected(&dst)
             && hub.try_send_datagrams(dst, src, &data)
         {

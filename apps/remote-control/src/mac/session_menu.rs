@@ -13,6 +13,7 @@ pub(super) enum Action {
     Rate(u16),
     Sharp(bool),
     Relay(bool),
+    RelayTcp(bool),
     Sound(bool),
     Lossless(bool),
     Channels(u8),
@@ -139,13 +140,17 @@ pub(super) fn picture(c: Choice, sharp: bool, route: bool, live: Option<((u32, u
         ));
     }
     if route {
-        rows.push(opt_rich(
-            tr("只走中转", "Relay Only"),
-            None,
+        rows.push(group_rich(
+            tr("中转线路", "Route"),
+            Some(c.route_label().into()),
             Some("arrow.triangle.branch"),
-            Relay(!c.relay_only),
-            c.relay_only,
-            true,
+            [
+                opt(tr("只走中转", "Relay Only"), Relay(!c.relay_only), c.relay_only, true),
+                Row::Separator,
+                Row::Section(tr("中转模式", "Relay Mode").into()),
+                opt(tr("智能", "Auto"), RelayTcp(false), !c.relay_tcp, true),
+                opt(tr("强制 TCP", "Force TCP"), RelayTcp(true), c.relay_tcp, true),
+            ],
         ));
     }
     rows.push(Row::Separator);
@@ -468,10 +473,17 @@ mod tests {
         let items = picture(c, false, false, None);
         assert!(has(&items, &|a, on, _| *a == Action::Fps(120) && on));
         assert!(has(&items, &|a, on, enabled| *a == Action::Rate(2) && on && enabled));
-        assert!(!has(&items, &|a, _, _| matches!(a, Action::Sharp(_) | Action::Relay(_))));
+        assert!(!has(&items, &|a, _, _| matches!(a, Action::Sharp(_) | Action::Relay(_) | Action::RelayTcp(_))));
         let yes = picture(c, true, true, None);
         assert!(has(&yes, &|a, _, _| matches!(a, Action::Sharp(true))));
         assert!(has(&yes, &|a, _, _| matches!(a, Action::Relay(true))));
+        for (relay_only, relay_tcp) in [(false, false), (true, false), (false, true), (true, true)] {
+            let rows = picture(Choice { relay_only, relay_tcp, ..c }, false, true, None);
+            assert!(has(&rows, &|a, on, enabled| *a == Action::Relay(!relay_only) && on == relay_only && enabled));
+            for tcp in [true, false] {
+                assert!(has(&rows, &|a, on, enabled| *a == Action::RelayTcp(tcp) && on == (tcp == relay_tcp) && enabled));
+            }
+        }
         let live = Some(((1920, 1080), Streaming { fps: 60, max_kbps: 20_000, yuv444: true, can444: true, ..Default::default() }));
         let live_rows = picture(Choice { sharp: false, ..c }, true, false, live);
         assert!(has(&live_rows, &|a, on, _| matches!(a, Action::Sharp(true)) && !on));

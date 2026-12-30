@@ -135,6 +135,7 @@ final class AppModel: ObservableObject {
     @Published var initError: String?
     @Published var customName = ""
     @Published var relayOnly = false
+    @Published var relayTcp = false
     /// Built-in EasyTier mesh room configuration (no external plugin install required on iOS).
     @Published private(set) var easyTierEnabled = false
     @Published private(set) var easyTierRoomUnavailable = false
@@ -1185,6 +1186,7 @@ final class AppModel: ObservableObject {
         hostCursor.update(nil)
         UIApplication.shared.isIdleTimerDisabled = true
         let relay = relayOnly && (ownRelayCount > 0 || device.hasSelfHostedRelay)
+        let relayTcpMode = relayTcp
         let displayOverride = initialDisplay?.displayID
         if initialDisplay != nil { armMonitorSwitchTimeout(seconds: 45) }
         let spec = Self.controllerScreenSpec()
@@ -1192,7 +1194,7 @@ final class AppModel: ObservableObject {
         io.async {
             // Native resolution up to 4K, with automatic step-down on weak connections.
             if let err = self.bridge.connect(
-                id: device.id, fitW: 3840, fitH: 2160, fps: 60, relayOnly: relay,
+                id: device.id, fitW: 3840, fitH: 2160, fps: 60, relayOnly: relay, relayTcp: relayTcpMode,
                 screenW: spec.width, screenH: spec.height, screenHz: spec.hz,
                 watchWindows: watchMode.rawValue, sessionToken: generation, displayOverride: displayOverride
             ) {
@@ -1561,6 +1563,20 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func setRelayTcp(_ on: Bool) {
+        guard !monitorSwitch.isPending, on != relayTcp else { return }
+        let peer = activeDevice?.id, token = sessionGeneration
+        io.async {
+            guard self.bridge.saveStream(peer: peer, changes: ["relay_tcp": on]) else { return }
+            DispatchQueue.main.async {
+                guard self.sessionGeneration == token, self.activeDevice?.id == peer else { return }
+                self.relayTcp = on
+                self.quality.relayTcp = on
+            }
+            if self.bridge.currentSessionToken() == token && peer != nil { self.bridge.setRelayTcp(on) }
+        }
+    }
+
     func setAudioEnabled(_ on: Bool) {
         guard on != audioEnabled else { return }
         audioEnabled = on
@@ -1803,6 +1819,7 @@ final class AppModel: ObservableObject {
         guard let stream = bridge.effectiveStream(peer) else { return }
         if quality != stream.quality { quality = stream.quality }
         if relayOnly != stream.relayOnly { relayOnly = stream.relayOnly }
+        if relayTcp != stream.quality.relayTcp { relayTcp = stream.quality.relayTcp }
     }
 
     func setQuality(_ key: String, _ value: Any) {

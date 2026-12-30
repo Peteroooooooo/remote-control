@@ -27,7 +27,7 @@
 #[cfg(test)]
 use std::net::SocketAddr;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     future::Future,
     net::IpAddr,
     pin::Pin,
@@ -162,6 +162,10 @@ struct ActiveRelayActor {
     url: RelayUrl,
     /// Builder which can repeatedly build a relay client.
     relay_client_builder: relay::client::ClientBuilder,
+    /// Prefer the WebSocket TCP path for all peers on this relay.
+    prefer_tcp: bool,
+    /// Peers that the relay instructed us to reach over TCP.
+    tcp_only_peers: HashSet<EndpointId>,
     /// Whether or not this is the home relay server.
     ///
     /// The home relay server needs to maintain it's connection to the relay server, even if
@@ -336,13 +340,17 @@ impl ActiveRelayActor {
         } = opts;
         #[cfg(not(wasm_browser))]
         let dns_resolver = connection_opts.dns_resolver.clone();
-        let relay_client_builder = Self::create_relay_builder(url.clone(), connection_opts);
+        let prefer_tcp = relay_map.get(&url).is_some_and(|config| config.prefer_tcp);
+        let relay_client_builder =
+            Self::create_relay_builder(url.clone(), connection_opts, prefer_tcp);
         ActiveRelayActor {
             inbox,
             relay_datagrams_recv,
             relay_datagrams_send,
             url,
             relay_client_builder,
+            prefer_tcp,
+            tcp_only_peers: HashSet::new(),
             is_home_relay: false,
             inactive_timeout: Box::pin(time::sleep(RELAY_INACTIVE_CLEANUP_TIME)),
             stop_token,
@@ -365,6 +373,7 @@ impl ActiveRelayActor {
     fn create_relay_builder(
         url: RelayUrl,
         opts: RelayConnectionOptions,
+        prefer_tcp: bool,
     ) -> relay::client::ClientBuilder {
         let RelayConnectionOptions {
             secret_key,
@@ -383,7 +392,8 @@ impl ActiveRelayActor {
             dns_resolver,
         )
         .tls_client_config(tls_config)
-        .address_family_selector(move || prefer_ipv6.load(Ordering::Relaxed));
+        .address_family_selector(move || prefer_ipv6.load(Ordering::Relaxed))
+        .prefer_tcp(prefer_tcp);
         if let Some(proxy_url) = proxy_url {
             builder = builder.proxy_url(proxy_url);
         }
@@ -739,6 +749,7 @@ impl ActiveRelayActor {
         client: iroh_relay::client::Client,
     ) -> Result<(), RelayConnectionError> {
         trace!("Actor loop: connected to relay");
+        self.tcp_only_peers.clear();
         event!(
             target: "iroh::_events::relay::connected",
             Level::DEBUG,
@@ -1051,10 +1062,24 @@ impl ActiveRelayActor {
                     // cannot carry (probing, expired, unready, over MAX_UDP_PAYLOAD, WouldBlock,
                     // or send error) stay in the buffer and transparently fall back to WebSocket.
                     #[cfg(not(wasm_browser))]
-                    if self.udp.as_ref().is_some_and(|u| u.is_active())
-                        && self.send_udp_batch(&mut send_datagrams_buf) == 0
-                    {
-                        continue;
+                    if !self.prefer_tcp {
+                        // Keep TCP-only peers out of the UDP batch while allowing unrelated
+                        // peers in the same receive batch to retain the fast path.
+                        let mut tcp_only_items = Vec::new();
+                        send_datagrams_buf.retain(|item| {
+                            if self.tcp_only_peers.contains(&item.remote_endpoint) {
+                                tcp_only_items.push(item.clone());
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        let udp_drained = self.udp.as_ref().is_some_and(|u| u.is_active())
+                            && self.send_udp_batch(&mut send_datagrams_buf) == 0;
+                        send_datagrams_buf.extend(tcp_only_items);
+                        if udp_drained && send_datagrams_buf.is_empty() {
+                            continue;
+                        }
                     }
                     let batch = send_datagrams_buf
                         .drain(..)
@@ -1119,7 +1144,9 @@ impl ActiveRelayActor {
                     }
                 }
             }
-            RelayToClientMsg::EndpointGone(_) => {}
+            RelayToClientMsg::EndpointGone(peer) => {
+                self.tcp_only_peers.remove(&peer);
+            }
             RelayToClientMsg::Ping(data) => state.pong_pending = Some(data),
             RelayToClientMsg::Pong(data) => {
                 #[cfg(test)]
@@ -1134,6 +1161,13 @@ impl ActiveRelayActor {
                 }
                 state.ping_tracker.pong_received(data);
                 state.established = true;
+            }
+            RelayToClientMsg::PeerTcpOnly { peer, tcp_only } => {
+                if tcp_only {
+                    self.tcp_only_peers.insert(peer);
+                } else {
+                    self.tcp_only_peers.remove(&peer);
+                }
             }
             RelayToClientMsg::Status(status) => match status {
                 Status::Healthy => info!("Relay server reports: {status}"),

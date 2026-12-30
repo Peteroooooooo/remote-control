@@ -32,6 +32,7 @@ export function sanitizeQualityPrefs(
   rawFps: number,
   rawMbps: number,
   relayOnly: boolean,
+  relayTcp: boolean,
   showStatsHud: boolean,
 ): QualityPrefs {
   const resPreset: number = VALID_RES_PRESETS.indexOf(rawRes) >= 0 ? rawRes : 0;
@@ -42,6 +43,7 @@ export function sanitizeQualityPrefs(
     fpsPreset,
     mbpsPreset,
     relayOnly,
+    relayTcp,
     showStatsHud,
   });
 }

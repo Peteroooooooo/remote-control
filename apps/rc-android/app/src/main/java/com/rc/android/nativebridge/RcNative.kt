@@ -182,6 +182,7 @@ object RcNative {
         fitH: Int,
         fps: Int,
         relayOnly: Boolean,
+        relayTcp: Boolean,
         screenW: Int,
         screenH: Int,
         screenHz: Int,
@@ -193,6 +194,7 @@ object RcNative {
             put("fit_h", fitH.coerceIn(0, 65535))
             put("fps", fps.coerceIn(0, 120))
             put("relay_only", relayOnly)
+            put("relay_tcp", relayTcp)
             put("screen_w", screenW.coerceIn(0, 65535))
             put("screen_h", screenH.coerceIn(0, 65535))
             put("screen_hz", screenHz.coerceIn(0, 65535))
@@ -202,6 +204,7 @@ object RcNative {
         return if (reply.optBoolean("ok", false)) "" else reply.optString("error", "connect failed")
     }
     fun setRelayOnly(relayOnly: Boolean) = command("set_relay_only") { put("relay_only", relayOnly) }
+    fun setRelayTcp(relayTcp: Boolean) = command("set_relay_tcp") { put("relay_tcp", relayTcp) }
     fun disconnect() = command("disconnect")
     fun selectMonitor(index: Int) = command("select_monitor") { put("index", index.coerceIn(0, 255)) }
     fun setMonitorDpi(monitorId: String, dpiPercent: Int) = command("set_monitor_dpi") {

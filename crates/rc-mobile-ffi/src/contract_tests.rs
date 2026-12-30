@@ -1155,7 +1155,7 @@ fn wave4_c_dispatch_and_patch_contract() {
     const B: &str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
     fn connect(token:u64, id:&str) -> Value {
         dispatch(&json!({"op":"connect","token":token,"id":id,"fit_w":800,"fit_h":600,"fps":30,
-            "relay_only":false,"screen_w":800,"screen_h":600,"screen_hz":60,"watch_windows":0}).to_string())
+            "relay_only":false,"relay_tcp":true,"screen_w":800,"screen_h":600,"screen_hz":60,"watch_windows":0}).to_string())
     }
     fn session(token:u64, event:Value)->Value {
         dispatch(&json!({"op":"ui_session","token":token,"event":event}).to_string())
@@ -1276,7 +1276,8 @@ fn wave4_c_dispatch_and_patch_contract() {
     assert_eq!(call(migrate.clone()),json!({"ok":true}));
     assert_eq!(call(json!({"op":"set_mobile_pref","setting":{"show_stats_hud":true}})),json!({"ok":true}));
     assert_eq!(call(json!({"op":"set_mobile_pref","setting":{"scroll_speed_pct":70}})),json!({"ok":true}));
-    assert_eq!(call(json!({"op":"set_mobile_stream","peer":B,"overrides":{"fps":60}})),json!({"ok":true}));
+    assert_eq!(call(json!({"op":"set_mobile_stream","peer":B,"overrides":{"fps":60,"relay_only":false,"relay_tcp":true}})),json!({"ok":true}));
+    assert_eq!(call(json!({"op":"set_relay_tcp","relay_tcp":true})),json!({"ok":true}));
     assert_eq!(call(json!({"op":"get_mobile_stream","peer":B}))["stream"]["fps"],60);
     let guide=||call(json!({"op":"guide_decision","guide":"fullscreen_touch","legacy_settings":true}));
     assert_eq!(guide()["decision"],"mark_seen");
@@ -1394,6 +1395,10 @@ fn wave4_c_dispatch_and_patch_contract() {
     assert!(logs().contains(&(RC_DOMAIN_UI,json!({"op":"mobile_prefs","prefs":prefs["prefs"],"migrated":true}))));
     assert_eq!(call(json!({"op":"get_mobile_prefs"})),prefs);
     assert_eq!(guide()["decision"],"already_seen");
+    let stream = call(json!({"op":"get_mobile_stream","peer":B}));
+    assert_eq!(stream["stream"]["relay_tcp"], true);
+    assert_eq!(stream["stream"]["relay_only"], false);
+    assert_eq!(call(json!({"op":"get_mobile_stream","peer":A}))["stream"]["relay_tcp"], false);
     assert_eq!(call(json!({"op":"set_mobile_stream","peer":B,"overrides":null}))["ok"],true);
     assert_eq!(call(json!({"op":"get_mobile_stream","peer":B}))["stream"]["fps"],0);
     assert_eq!(call(json!({"op":"clear_mobile_prefs"}))["ok"],true);

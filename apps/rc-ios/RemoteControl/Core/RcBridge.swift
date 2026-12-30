@@ -193,7 +193,7 @@ final class RcBridge {
     }
 
     /// Returns an error text, or nil on success.
-    func connect(id: String, fitW: Int, fitH: Int, fps: Int, relayOnly: Bool,
+    func connect(id: String, fitW: Int, fitH: Int, fps: Int, relayOnly: Bool, relayTcp: Bool,
                  screenW: Int = 1920, screenH: Int = 1080, screenHz: Int = 60,
                  watchWindows: Int = 2, sessionToken: UInt64 = 0, displayOverride: String? = nil) -> String? {
         var req: [String: Any] = [
@@ -203,6 +203,7 @@ final class RcBridge {
             "fit_h": Self.clampU16(fitH),
             "fps": min(max(fps, 0), 120),
             "relay_only": relayOnly,
+            "relay_tcp": relayTcp,
             "screen_w": Self.clampU16(screenW),
             "screen_h": Self.clampU16(screenH),
             "screen_hz": Self.clampU16(screenHz),
@@ -229,6 +230,7 @@ final class RcBridge {
     }
 
     func setRelayOnly(_ on: Bool) { dispatch(["op": "set_relay_only", "relay_only": on]) }
+    func setRelayTcp(_ on: Bool) { dispatch(["op": "set_relay_tcp", "relay_tcp": on]) }
     func disconnect(_ token: UInt64) { dispatch(["op": "ui_disconnect", "token": token]) }
 
     func ui(_ token: UInt64, _ event: [String: Any]) -> [String: Any]? {
@@ -239,7 +241,8 @@ final class RcBridge {
         guard let s = dispatchResponse(["op": "get_mobile_stream", "peer": (peer as Any?) ?? NSNull()])?["stream"] as? [String: Any],
               let res = s["res"] as? Int, let fps = s["fps"] as? Int, let mbps = s["mbps"] as? Int,
               let relay = s["relay_only"] as? Bool else { return nil }
-        return (QualityPrefs(resPreset: res, fpsPreset: fps, mbpsPreset: mbps), relay)
+        let relayTcp = (s["relay_tcp"] as? Bool) ?? false
+        return (QualityPrefs(resPreset: res, fpsPreset: fps, mbpsPreset: mbps, relayTcp: relayTcp), relay)
     }
 
     func saveStream(peer: String?, changes: [String: Any]) -> Bool {

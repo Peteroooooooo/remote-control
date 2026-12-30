@@ -47,11 +47,12 @@ pub fn build_session_relay_map(
     own: &[RelayUrl],
     extra: &[RelayUrl],
     relay_only: bool,
+    relay_tcp: bool,
     public: bool,
     token: &str,
 ) -> RelayMap {
     rc_relay::tls::learn_all(own.iter().chain(extra));
-    build_session_relay_map_no_learn(own, extra, relay_only, public, token)
+    build_session_relay_map_with_tcp(own, extra, relay_only, relay_tcp, public, token)
 }
 
 /// The address this phone's traffic toward `probe` leaves from (no packet is sent).
@@ -324,11 +325,12 @@ pub async fn create_session_endpoint(
     own_relays: &[RelayUrl],
     extra_relays: &[RelayUrl],
     relay_only: bool,
+    relay_tcp: bool,
     public: bool,
     token: &str,
     ports: SharedRoomPorts,
 ) -> Result<(Endpoint, Vec<RelayUrl>)> {
-    let map = build_session_relay_map(own_relays, extra_relays, relay_only, public, token);
+    let map = build_session_relay_map(own_relays, extra_relays, relay_only, relay_tcp, public, token);
     let routes = map.urls();
     let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(secret)
@@ -376,10 +378,14 @@ mod tests {
         );
         assert_ne!(own[0], own[1]); // Distinct URL keys, but the same relay.
         for relay_only in [false, true] {
-            let map = super::build_session_relay_map(&own, &extra, relay_only, true, "session");
-            assert_eq!(map.len(), 2);
-            for url in [&own[0], &extra[1]] {
-                assert_eq!(map.get(url).unwrap().auth_token.as_deref(), Some("session"));
+            for relay_tcp in [false, true] {
+                let map = super::build_session_relay_map(&own, &extra, relay_only, relay_tcp, true, "session");
+                assert_eq!(map.len(), 2);
+                for url in [&own[0], &extra[1]] {
+                    let config = map.get(url).unwrap();
+                    assert_eq!(config.auth_token.as_deref(), Some("session"));
+                    assert_eq!(config.prefer_tcp, relay_tcp);
+                }
             }
         }
     }
