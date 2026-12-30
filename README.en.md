@@ -82,6 +82,7 @@ Values show **effective content FPS / freeze ratio** (30 s per stage, measured v
   - `Stage 2`: 6 Mbps, 10% burst loss (`burst=2`), 40 ms delay, 150 ms queue
   - `Stage 3`: 6 Mbps, 5% loss, 150 ms delay, 180 ms queue
   - `Stage 4`: 10 s (12M / 30ms / 0%) → 2 s 100% blackout → 18 s (12M / 30ms / 2%)
+- **Reproduce**: Full benchmark harness, WinDivert network shaper, optical decoder, and raw results are open-sourced at [remote-desktop-arena](https://github.com/Peteroooooooo/remote-desktop-arena).
 
 </details>
 

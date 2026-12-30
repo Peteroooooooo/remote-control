@@ -82,6 +82,7 @@
   - `Stage 2`：6 Mbps，10% 突发丢包（`burst=2`），40 ms 延迟，150 ms 队列
   - `Stage 3`：6 Mbps，5% 随机丢包，150 ms 延迟，180 ms 队列
   - `Stage 4`：10 s（12M / 30ms / 0%）→ 2 s 100% 断网 → 18 s（12M / 30ms / 2%）
+- **开源复现**：完整测试框架、WinDivert 弱网引擎、光学解码脚本与原始实测数据见 [remote-desktop-arena](https://github.com/Peteroooooooo/remote-desktop-arena)。
 
 </details>
 
