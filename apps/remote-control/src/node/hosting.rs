@@ -655,6 +655,8 @@ async fn admit_files(sh: &Shared, conn: &Connection, peer: EndpointId, preview: 
         let (access, mut st) = file_access(sh, peer).await?;
         let name = sh.shown_name(&st, &peer);
         if access != FileAccess::Ask { return Ok((access, name)); }
+        #[cfg(win_mac_desktop)]
+        if !consent_desktop_shown() { return Err(net::CLOSE_LOCKED); }
         st.reserve_access_prompt(&name)?;
         name
     };
@@ -662,6 +664,8 @@ async fn admit_files(sh: &Shared, conn: &Connection, peer: EndpointId, preview: 
     let approved = ask_files(sh, conn, peer, &name, preview).await;
     sh.st.lock().unwrap().asking = None;
     sh.changed();
+    #[cfg(win_mac_desktop)]
+    if !consent_desktop_shown() { return Err(net::CLOSE_LOCKED); }
     approved?;
     Ok((FileAccess::Ask, name))
 }
@@ -1380,7 +1384,15 @@ impl Access {
 #[cfg(win_mac_desktop)]
 pub(super) fn desktop_unlocked() -> bool {
     #[cfg(windows)]
-    { desktop::user_desktop_shown() && !desktop::lock_screen_shown() }
+    { desktop::DesktopState::current().is_unlocked() }
+    #[cfg(target_os = "macos")]
+    { desktop::unlocked_for_access() }
+}
+
+#[cfg(win_mac_desktop)]
+fn consent_desktop_shown() -> bool {
+    #[cfg(windows)]
+    { desktop::user_desktop_shown() }
     #[cfg(target_os = "macos")]
     { desktop::unlocked_for_access() }
 }
@@ -1616,7 +1628,7 @@ async fn admit_inner(
         }
         #[cfg(win_mac_desktop)]
         {
-            if !desktop_shown() {
+            if !consent_desktop_shown() {
                 return Err(net::CLOSE_LOCKED);
             }
             let is_term = matches!(access, Access::Shell | Access::Command);
@@ -1750,7 +1762,7 @@ async fn admit_inner(
         st.asking = None;
         #[cfg(win_mac_desktop)]
         check_update_handoff(&sh.pending_update)?;
-        if !desktop_shown() { return Err(net::CLOSE_LOCKED); }
+        if !consent_desktop_shown() { return Err(net::CLOSE_LOCKED); }
         match answer {
             Answer::Deny => return Err(net::CLOSE_DENIED),
             Answer::NoAnswer | Answer::Cancelled => return Err(net::CLOSE_NO_ANSWER),

@@ -132,29 +132,78 @@ fn follow_input(max_age: Duration, touch_only: bool) -> Result<Option<String>> {
     Ok(Some(name))
 }
 
-fn is_user_desktop_active(session_locked: Option<bool>, input_desktop: Option<&str>) -> bool {
-    session_locked != Some(true)
-        && input_desktop.is_some_and(|name| name.eq_ignore_ascii_case("Default"))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopState {
+    User,
+    Uac,
+    Locked,
+}
+
+pub(crate) fn classify(
+    session_locked: Option<bool>,
+    input_desktop: Option<&str>,
+    uac_running: bool,
+) -> DesktopState {
+    match (session_locked, input_desktop) {
+        (Some(false), Some(name)) if name.eq_ignore_ascii_case("Default") => DesktopState::User,
+        (Some(false), name)
+            if uac_running && name.is_none_or(|n| n.eq_ignore_ascii_case("Winlogon")) =>
+        {
+            DesktopState::Uac
+        }
+        _ => DesktopState::Locked,
+    }
+}
+
+impl DesktopState {
+    pub fn current() -> Self {
+        let locked = session_locked(enabled());
+        if locked != Some(false) {
+            return Self::Locked;
+        }
+        let name = match open_input(false) {
+            Ok((d, name)) => {
+                unsafe {
+                    let _ = CloseDesktop(d);
+                }
+                Some(name)
+            }
+            Err(_) => None,
+        };
+        let uac_running = name
+            .as_deref()
+            .is_none_or(|n| n.eq_ignore_ascii_case("Winlogon"))
+            && process_running("consent.exe");
+        classify(locked, name.as_deref(), uac_running)
+    }
+
+    pub fn is_user(self) -> bool {
+        matches!(self, Self::User)
+    }
+
+    pub fn is_unlocked(self) -> bool {
+        matches!(self, Self::User | Self::Uac)
+    }
+
+    pub fn is_locked(self) -> bool {
+        matches!(self, Self::Locked)
+    }
+
+    pub fn hint(self, service: bool, capture_waiting: bool) -> u8 {
+        use crate::proto::{HINT_LOCKED, HINT_NONE, HINT_UAC};
+        match self {
+            Self::User => HINT_NONE,
+            Self::Uac => if !service || capture_waiting { HINT_UAC } else { HINT_NONE },
+            Self::Locked => if !service || capture_waiting { HINT_LOCKED } else { HINT_NONE },
+        }
+    }
 }
 
 /// Whether the user's own desktop is the one on screen (not the lock, login,
 /// UAC or Ctrl+Alt+Del screen). A process that is not SYSTEM may not open
 /// the Winlogon desktop at all, which reads as no.
 pub fn user_desktop_shown() -> bool {
-    let locked = session_locked(enabled());
-    if locked == Some(true) {
-        return false;
-    }
-    let name = match open_input(false) {
-        Ok((d, name)) => {
-            unsafe {
-                let _ = CloseDesktop(d);
-            }
-            Some(name)
-        }
-        Err(_) => None,
-    };
-    is_user_desktop_active(locked, Option::as_deref(&name))
+    DesktopState::current().is_user()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,25 +234,11 @@ fn touch_desktop_state(input: &str, follow: bool, current: Option<&str>) -> Touc
     }
 }
 
-fn is_lock_screen_active(session_locked: Option<bool>, winlogon_desktop: bool, uac_running: bool) -> bool {
-    match session_locked {
-        Some(true) => true,
-        Some(false) => winlogon_desktop && !uac_running,
-        None => winlogon_desktop,
-    }
-}
-
 /// Whether the lock/login screen is currently active (either via WTS session lock —
 /// including Windows 11's LockApp on the Default desktop — or on the Winlogon desktop,
 /// excluding UAC prompts while the session is unlocked).
 pub fn lock_screen_shown() -> bool {
-    let locked = session_locked(enabled());
-    if locked == Some(true) {
-        return true;
-    }
-    let winlogon = is_winlogon_desktop();
-    let uac = locked == Some(false) && winlogon && process_running("consent.exe");
-    is_lock_screen_active(locked, winlogon, uac)
+    DesktopState::current().is_locked()
 }
 
 /// Whether the current input desktop is strictly `Winlogon`.
@@ -425,18 +460,6 @@ pub fn allow_rdp_pipe_session(
     }
 }
 
-/// Without the service, why the screen cannot be captured now: a UAC
-/// prompt (consent.exe is running) or the lock screen (or another secure
-/// screen), both on the Winlogon desktop, which only SYSTEM may capture.
-/// `HINT_NONE` when the user's desktop is shown or the service follows it.
-pub fn secure_screen_hint() -> u8 {
-    use crate::proto::{HINT_LOCKED, HINT_NONE, HINT_UAC};
-    if enabled() || user_desktop_shown() {
-        return HINT_NONE;
-    }
-    if process_running("consent.exe") { HINT_UAC } else { HINT_LOCKED }
-}
-
 /// Whether a process with this exe name (any case) runs.
 fn process_running(exe: &str) -> bool {
     use windows::Win32::{
@@ -577,26 +600,56 @@ pub fn foreground_elevated() -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn user_desktop_active_rejects_wts_locked_default_desktop() {
-        use super::is_user_desktop_active;
-        assert!(is_user_desktop_active(Some(false), Some("Default")));
-        assert!(is_user_desktop_active(None, Some("DEFAULT")));
-        assert!(!is_user_desktop_active(Some(true), Some("Default")));
-        assert!(!is_user_desktop_active(Some(false), Some("Winlogon")));
-        assert!(!is_user_desktop_active(Some(false), None));
+    fn classify_covers_user_uac_lock_and_fail_closed() {
+        use super::{DesktopState::*, classify};
+        // User desktop (unlocked + Default, case-insensitive).
+        assert_eq!(classify(Some(false), Some("Default"), false), User);
+        assert_eq!(classify(Some(false), Some("DEFAULT"), false), User);
+        assert_eq!(classify(Some(false), Some("Default"), true), User);
+        // UAC (unlocked + Winlogon + consent.exe).
+        assert_eq!(classify(Some(false), Some("Winlogon"), true), Uac);
+        assert_eq!(classify(Some(false), Some("WINLOGON"), true), Uac);
+        // Winlogon lock screen.
+        assert_eq!(classify(Some(true), Some("Winlogon"), false), Locked);
+        assert_eq!(classify(Some(true), Some("Winlogon"), true), Locked);
+        // Win11 LockApp on Default desktop.
+        assert_eq!(classify(Some(true), Some("Default"), false), Locked);
+        // SAS (Ctrl+Alt+Del) without consent.exe.
+        assert_eq!(classify(Some(false), Some("Winlogon"), false), Locked);
+        // WTS failure -> fail-closed.
+        assert_eq!(classify(None, Some("Default"), false), Locked);
+        assert_eq!(classify(None, Some("Winlogon"), true), Locked);
+        assert_eq!(classify(None, Some("Winlogon"), false), Locked);
+        // OpenInputDesktop failure: non-service Winlogon UAC vs fail-closed lock.
+        assert_eq!(classify(Some(false), None, false), Locked);
+        assert_eq!(classify(Some(false), None, true), Uac);
+        // Unknown desktop -> fail-closed.
+        assert_eq!(classify(Some(false), Some("Screen-saver"), false), Locked);
+
+        assert!(User.is_user() && User.is_unlocked() && !User.is_locked());
+        assert!(!Uac.is_user() && Uac.is_unlocked() && !Uac.is_locked());
+        assert!(!Locked.is_user() && !Locked.is_unlocked() && Locked.is_locked());
     }
 
     #[test]
-    fn lock_screen_active_excludes_uac_while_unlocked() {
-        use super::is_lock_screen_active;
-        assert!(is_lock_screen_active(Some(true), false, false));
-        assert!(is_lock_screen_active(Some(true), true, true));
-        assert!(!is_lock_screen_active(Some(false), true, true));
-        assert!(is_lock_screen_active(Some(false), true, false));
-        assert!(!is_lock_screen_active(Some(false), false, false));
-        assert!(is_lock_screen_active(None, true, true));
-        assert!(is_lock_screen_active(None, true, false));
-        assert!(!is_lock_screen_active(None, false, false));
+    fn desktop_state_hint_matrix() {
+        use super::DesktopState::*;
+        use crate::proto::{HINT_LOCKED, HINT_NONE, HINT_UAC};
+
+        for service in [false, true] {
+            for capture_waiting in [false, true] {
+                assert_eq!(User.hint(service, capture_waiting), HINT_NONE);
+            }
+        }
+        assert_eq!(Uac.hint(false, false), HINT_UAC);
+        assert_eq!(Uac.hint(false, true), HINT_UAC);
+        assert_eq!(Uac.hint(true, false), HINT_NONE);
+        assert_eq!(Uac.hint(true, true), HINT_UAC);
+
+        assert_eq!(Locked.hint(false, false), HINT_LOCKED);
+        assert_eq!(Locked.hint(false, true), HINT_LOCKED);
+        assert_eq!(Locked.hint(true, false), HINT_NONE);
+        assert_eq!(Locked.hint(true, true), HINT_LOCKED);
     }
 
     #[test]
