@@ -1499,25 +1499,29 @@ impl App {
                                         });
                                     }
                                     ui.add_space(10.0);
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        if Btn::new(tr("导入到草稿", "Import to draft"))
-                                            .look(Look::Primary)
-                                            .height(28.0)
-                                            .show(ui)
-                                            .clicked()
-                                        {
-                                            do_import = true;
-                                        }
-                                        if Btn::new(tr("取消", "Cancel"))
-                                            .look(Look::Ghost)
-                                            .height(28.0)
-                                            .show(ui)
-                                            .clicked()
-                                        {
-                                            do_cancel = true;
-                                        }
-                                    });
+                                    ui.allocate_ui_with_layout(
+                                        vec2(ui.available_width(), 28.0),
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            if Btn::new(tr("导入到草稿", "Import to draft"))
+                                                .look(Look::Primary)
+                                                .height(28.0)
+                                                .show(ui)
+                                                .clicked()
+                                            {
+                                                do_import = true;
+                                            }
+                                            if Btn::new(tr("取消", "Cancel"))
+                                                .look(Look::Ghost)
+                                                .height(28.0)
+                                                .show(ui)
+                                                .clicked()
+                                            {
+                                                do_cancel = true;
+                                            }
+                                        },
+                                    );
                                 });
                             if do_import {
                                 let room = editor.import_preview.take().unwrap();
