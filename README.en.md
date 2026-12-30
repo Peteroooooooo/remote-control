@@ -73,19 +73,32 @@
 
 ## Platform Matrix & Current Limitations
 
-| Capability | Windows | macOS | Linux Desktop | Linux Headless | Android | iOS / iPadOS | HarmonyOS NEXT |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| **Role** | Host + Controller | Host + Controller | Host + Controller | Host / CLI only | Controller only | Controller only | Controller only |
-| **Min OS** | Win10+ | macOS 13+ (`shot` 14+) | Ubuntu 24.04 (X11+Wayland); legacy glibc 2.28 (X11 only) | glibc 2.28 | Android 10+ (API 29, arm64) | iOS 16+ (arm64) | HarmonyOS 5.0+ (API 12, target 23, arm64) |
-| **Encode (host)** | H.264 / HEVC / 4:4:4 (QSV / MF / OpenH264) | H.264 / HEVC / 4:4:4 (Apple Silicon) | H.264 / HEVC | — | — | — | — |
-| **Tabs / Detach** | Yes | Yes | Yes | — | — | — | — |
-| **Virtual Display (up to 4)** | Yes (SudoVDA) | Yes (native virtual display) | No | No | Requestable | Requestable | Requestable |
-| **Privacy Screen** | Overlay / physical off | Privacy cover | Backlight only (`/sys/class/backlight`) | No | Toggleable | Toggleable | Toggleable |
-| **Remote Unlock** | Yes | Unlocked-session lock screen only (rate-limited) | Helper or in-process PAM fallback | — | Triggerable | Triggerable | Triggerable |
-| **Gamepad** | ViGEm (4 slots) + passthrough | Controller passthrough only | No | — | Physical + Virtual | Physical only (up to 4) | Physical + Virtual |
-| **AI GUI Control** | UIA3 (`--bg` / `--vdisplay`) | AX (`shot` 14+, no `--bg`) | AT-SPI2 + Wayland/X11 (no `--bg` / `--vdisplay`) | No | — | — | — |
-| **EasyTier** | Plugin | Plugin | Plugin | Omitted | Plugin (SHA-256) | Bundled | Bundled |
-| **In-App Update** | Yes | Yes (writable `.app`) | Disabled (pkg manager) | Disabled | Yes | No (IPA / AltStore) | No (unsigned HAP) |
+### Desktop (Host + Controller)
+
+| Capability | Windows | macOS | Linux Desktop |
+| --- | --- | --- | --- |
+| **Min OS** | Win10+ | macOS 13+ (`shot` 14+) | Ubuntu 24.04 (X11+Wayland); legacy glibc 2.28 (X11 only) |
+| **Encode (host)** | H.264 / HEVC / 4:4:4 (QSV / MF / OpenH264) | H.264 / HEVC / 4:4:4 (Apple Silicon) | H.264 / HEVC |
+| **Tabs / Detach** | Yes | Yes | Yes |
+| **Virtual Display (up to 4)** | Yes (SudoVDA) | Yes (native virtual display) | No |
+| **Privacy Screen** | Overlay / physical off | Privacy cover | Backlight only (`/sys/class/backlight`) |
+| **Remote Unlock** | Yes | Unlocked-session lock screen only (rate-limited) | Helper or in-process PAM fallback |
+| **Gamepad** | ViGEm (4 slots) + passthrough | Controller passthrough only | No |
+| **AI GUI Control** | UIA3 (`--bg` / `--vdisplay`) | AX (`shot` 14+, no `--bg`) | AT-SPI2 + Wayland/X11 (no `--bg` / `--vdisplay`) |
+| **EasyTier** | Plugin | Plugin | Plugin |
+| **In-App Update** | Yes | Yes (writable `.app`) | Disabled (pkg manager) |
+
+> **Linux Headless**: glibc 2.28+, Host / CLI only (terminal & file transfer); omits GUI, virtual display, privacy screen, AI GUI control, EasyTier, and in-app updates.
+
+### Mobile (Controller Only)
+
+| Capability | Android | iOS / iPadOS | HarmonyOS NEXT |
+| --- | --- | --- | --- |
+| **Min OS** | Android 10+ (API 29, arm64) | iOS 16+ (arm64) | HarmonyOS 5.0+ (API 12, target 23, arm64) |
+| **Virtual Display / Privacy / Unlock** | All supported (request / toggle / trigger) | All supported (request / toggle / trigger) | All supported (request / toggle / trigger) |
+| **Gamepad** | Physical + Virtual | Physical only (up to 4) | Physical + Virtual |
+| **EasyTier** | Plugin (SHA-256) | Bundled | Bundled |
+| **In-App Update** | Yes | No (IPA / AltStore) | No (unsigned HAP) |
 
 - **General limits**: No Windows ARM64, web client, AV1 / VP9 encoding, true HDR, mic passthrough, USB / printer redirection, multi-controller sessions, or Wake-on-LAN; user-mode input may be blocked by strict anti-cheat games.
 - **macOS differences**: No host-side virtual gamepads, FileVault pre-login / logged-out LoginWindow, physical display remote DPI scaling, touch injection, or batch deployment; `shot` needs macOS 14+, Process Tap pre-mute audio needs macOS 14.2+ (13+ falls back to ScreenCaptureKit).

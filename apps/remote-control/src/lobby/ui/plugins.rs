@@ -1345,12 +1345,12 @@ impl App {
 
                 reveal(ui, Id::new("et-advanced"), editor.advanced_open, 0.0, |ui| {
                     drawer_section(ui, Margin { left: 48, right: 16, top: 10, bottom: 14 }, |ui| {
+                        let field_label = |ui: &mut egui::Ui, text: &str| {
+                            ui.label(RichText::new(text).font(font(12.0)).color(c.text2));
+                        };
+
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(tr("公共节点（多选）", "Public peers"))
-                                    .font(font(12.0))
-                                    .color(c.text2),
-                            );
+                            field_label(ui, tr("公共节点", "Public peers"));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if Btn::new(tr("恢复默认", "Reset"))
                                     .look(Look::Ghost)
@@ -1362,7 +1362,7 @@ impl App {
                                 }
                             });
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                             for (i, preset) in crate::plugin_easytier::PUBLIC_PEERS.iter().enumerate() {
@@ -1376,97 +1376,182 @@ impl App {
                                 }
                             }
                         });
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new(tr(
-                                "自定义节点（可选，空格/逗号/分号/换行分隔，支持 tcp/udp/ws/wss/wg/quic）",
-                                "Custom peers (optional, space/comma/semicolon/newline, tcp/udp/ws/wss/wg/quic)",
-                            ))
-                            .font(font(12.0))
-                            .color(c.text2),
-                        );
+
+                        ui.add_space(12.0);
+                        field_label(ui, tr("自定义节点（选填）", "Custom peers (optional)"));
                         ui.add_space(6.0);
                         let peers_edit = TextEdit::singleline(&mut editor.custom_peers)
                             .hint_text("tcp://node.example:11010#pubkey=<base64>");
-                        if set_field(ui, peers_edit, vec2(ui.available_width(), 32.0), 12, font(13.0), true).changed() {
+                        if set_field(ui, peers_edit, vec2(ui.available_width(), 32.0), 12, font(13.0), true)
+                            .on_hover_text(tr(
+                                "空格、逗号、分号或换行分隔，支持 tcp/udp/ws/wss/wg/quic",
+                                "Separate with spaces, commas, semicolons, or newlines; supports tcp/udp/ws/wss/wg/quic",
+                            ))
+                            .changed()
+                        {
                             editor.dirty = true;
                             editor.qr = None;
                             editor.custom_peers_error = None;
                         }
-                        ui.label(tr("自建中转地址（选填；留空仅直连）", "Self-hosted relay (optional; empty for direct only)"));
+
+                        ui.add_space(12.0);
+                        field_label(ui, tr("自建中转地址（选填，留空仅直连）", "Self-hosted relay (optional, empty for direct only)"));
+                        ui.add_space(6.0);
                         let relay = TextEdit::singleline(&mut editor.relay_peer).hint_text("tcp://relay.example:11010");
                         if set_field(ui, relay, vec2(ui.available_width(), 32.0), 12, font(13.0), true).changed() {
                             editor.dirty = true;
                             editor.clear_qr();
                         }
                         if let Some(err) = &editor.custom_peers_error {
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                             ui.label(RichText::new(err).font(font(12.0)).color(c.danger));
                         }
-                        ui.add_space(10.0);
-                        if let Some(room) = editor.import_preview.as_ref() {
-                            ui.label(format!("{}: {}", tr("导入房间", "Import room"), room.name));
-                            ui.label(format!("{}: {}", tr("发现节点", "Discovery peers"),
-                                room.peers.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")));
-                            ui.label(format!("{}: {}", tr("自建中转", "Self-hosted relay"),
-                                room.relay_peer_url().as_deref().unwrap_or(tr("无（仅直连）", "None (direct only)"))));
-                            ui.label(format!("{}: {}", tr("安全模式", "Secure mode"),
-                                if room.secure_mode { tr("开启", "On") } else { tr("关闭", "Off") }));
-                            ui.horizontal(|ui| {
-                                if Btn::new(tr("导入到草稿", "Import to draft")).show(ui).clicked() {
-                                    let room = editor.import_preview.take().unwrap();
-                                    editor.import_draft(room);
-                                } else if Btn::new(tr("取消", "Cancel")).show(ui).clicked() {
-                                    editor.clear_import();
+
+                        ui.add_space(14.0);
+                        let sep_y = ui.cursor().top();
+                        ui.painter().hline(ui.max_rect().x_range(), sep_y, Stroke::new(1.0, c.sep));
+                        ui.add_space(12.0);
+
+                        ui.horizontal(|ui| {
+                            field_label(ui, tr("房间码", "Room code"));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let qr_label = if editor.qr.is_some() {
+                                    tr("隐藏房间二维码", "Hide room QR")
+                                } else {
+                                    tr("显示房间二维码", "Show room QR")
+                                };
+                                if Btn::new(qr_label).look(Look::Ghost).height(24.0).show(ui).clicked() {
+                                    if editor.qr.is_some() {
+                                        editor.qr = None;
+                                    } else if editor.dirty && !super::backend::PREVIEW {
+                                        toast_msg = Some((
+                                            Tone::Warn,
+                                            tr("请先点击「保存并应用」再生成二维码", "Save and apply changes before showing QR").into(),
+                                        ));
+                                    } else if super::backend::PREVIEW {
+                                        editor.sync_peers();
+                                        let preview_room = crate::plugin_easytier::Room {
+                                            enabled: editor.enabled,
+                                            room_name: editor.room_name.clone(),
+                                            room_secret: if editor.new_secret.is_empty() {
+                                                "preview-secret".into()
+                                            } else {
+                                                editor.new_secret.clone()
+                                            },
+                                            peers: editor.peers.clone(),
+                                            relay_peer: editor.relay().map(str::to_owned),
+                                            secure_mode: editor.secure_mode,
+                                            enable_ipv6: editor.enable_ipv6,
+                                        };
+                                        match preview_room.code() {
+                                            Ok(code) => editor.qr = qr::QrCode::encode(&code),
+                                            Err(e) => toast_msg = Some((Tone::Err, e.to_string())),
+                                        }
+                                    } else {
+                                        fetch_qr = true;
+                                    }
                                 }
                             });
-                        } else {
-                            let edit = TextEdit::singleline(&mut editor.import_code).password(true).hint_text("rcet1:");
-                            set_field(ui, edit, vec2(ui.available_width(), 32.0), 12, font(13.0), true);
-                            if Btn::new(tr("预览房间码", "Preview room code")).show(ui).clicked()
-                                && let Err(e) = editor.preview_import() {
-                                toast_msg = Some((Tone::Err, e.to_string()));
-                            }
-                        }
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let qr_label = if editor.qr.is_some() {
-                                tr("隐藏房间二维码", "Hide room QR")
-                            } else {
-                                tr("显示房间二维码", "Show room QR")
-                            };
-                            if Btn::new(qr_label).height(28.0).show(ui).clicked() {
-                                if editor.qr.is_some() {
-                                    editor.qr = None;
-                                } else if editor.dirty && !super::backend::PREVIEW {
-                                    toast_msg = Some((
-                                        Tone::Warn,
-                                        tr("请先点击「保存并应用」再生成二维码", "Save and apply changes before showing QR").into(),
-                                    ));
-                                } else if super::backend::PREVIEW {
-                                    editor.sync_peers();
-                                    let preview_room = crate::plugin_easytier::Room {
-                                        enabled: editor.enabled,
-                                        room_name: editor.room_name.clone(),
-                                        room_secret: if editor.new_secret.is_empty() {
-                                            "preview-secret".into()
-                                        } else {
-                                            editor.new_secret.clone()
-                                        },
-                                        peers: editor.peers.clone(),
-                                        relay_peer: editor.relay().map(str::to_owned),
-                                        secure_mode: editor.secure_mode,
-                                        enable_ipv6: editor.enable_ipv6,
-                                    };
-                                    match preview_room.code() {
-                                        Ok(code) => editor.qr = qr::QrCode::encode(&code),
-                                        Err(e) => toast_msg = Some((Tone::Err, e.to_string())),
-                                    }
-                                } else {
-                                    fetch_qr = true;
-                                }
-                            }
                         });
+                        ui.add_space(6.0);
+
+                        if let Some(room) = editor.import_preview.as_ref() {
+                            let mut do_import = false;
+                            let mut do_cancel = false;
+                            Frame::NONE
+                                .fill(c.fill)
+                                .stroke(Stroke::new(1.0, c.stroke))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let peers_str = if room.peers.is_empty() {
+                                        tr("无", "None").to_string()
+                                    } else {
+                                        room.peers.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+                                    };
+                                    let relay_str = room.relay_peer_url();
+                                    let relay_val = relay_str
+                                        .as_deref()
+                                        .unwrap_or(tr("无（仅直连）", "None (direct only)"));
+                                    let secure_str = if room.secure_mode { tr("开启", "On") } else { tr("关闭", "Off") };
+                                    let rows = [
+                                        (tr("导入房间", "Import room"), room.name.as_str()),
+                                        (tr("发现节点", "Discovery peers"), peers_str.as_str()),
+                                        (tr("自建中转", "Self-hosted relay"), relay_val),
+                                        (tr("安全模式", "Secure mode"), secure_str),
+                                    ];
+                                    let label_w = if is_en() { 104.0 } else { 64.0 };
+                                    for (idx, (k, v)) in rows.iter().enumerate() {
+                                        if idx > 0 {
+                                            ui.add_space(4.0);
+                                        }
+                                        ui.horizontal_top(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            ui.allocate_ui_with_layout(
+                                                vec2(label_w, 18.0),
+                                                Layout::left_to_right(Align::Min),
+                                                |ui| {
+                                                    ui.label(RichText::new(*k).font(font(12.0)).color(c.text2));
+                                                },
+                                            );
+                                            ui.add(egui::Label::new(RichText::new(*v).font(font(12.0)).color(c.text)).wrap());
+                                        });
+                                    }
+                                    ui.add_space(10.0);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(ui.available_width(), 28.0),
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            if Btn::new(tr("导入到草稿", "Import to draft"))
+                                                .look(Look::Primary)
+                                                .height(28.0)
+                                                .show(ui)
+                                                .clicked()
+                                            {
+                                                do_import = true;
+                                            }
+                                            if Btn::new(tr("取消", "Cancel"))
+                                                .look(Look::Ghost)
+                                                .height(28.0)
+                                                .show(ui)
+                                                .clicked()
+                                            {
+                                                do_cancel = true;
+                                            }
+                                        },
+                                    );
+                                });
+                            if do_import {
+                                let room = editor.import_preview.take().unwrap();
+                                editor.import_draft(room);
+                            } else if do_cancel {
+                                editor.clear_import();
+                            }
+                        } else {
+                            ui.allocate_ui_with_layout(
+                                vec2(ui.available_width(), 32.0),
+                                Layout::right_to_left(Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let can_preview = !editor.import_code.trim().is_empty();
+                                    if Btn::new(tr("预览导入", "Preview"))
+                                        .height(32.0)
+                                        .enabled(can_preview)
+                                        .show(ui)
+                                        .clicked()
+                                        && let Err(e) = editor.preview_import()
+                                    {
+                                        toast_msg = Some((Tone::Err, e.to_string()));
+                                    }
+                                    let edit = TextEdit::singleline(&mut editor.import_code)
+                                        .password(true)
+                                        .hint_text(tr("粘贴 rcet1: 房间码导入配置", "Paste rcet1: room code to import"));
+                                    set_field(ui, edit, vec2(ui.available_width().max(120.0), 32.0), 12, font(13.0), true);
+                                },
+                            );
+                        }
 
                         reveal(ui, Id::new("et-qr"), editor.qr.is_some(), 0.0, |ui| {
                             let Some(q) = &editor.qr else { return };
