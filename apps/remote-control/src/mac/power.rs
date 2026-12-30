@@ -310,6 +310,65 @@ pub fn wake_display_now(duration: std::time::Duration) {
     enqueue_wake(duration, WakeKind::Explicit);
 }
 
+/// Lights the displays again if they go dark within `window`. Holding an
+/// assertion is not enough: the lock screen switches them off regardless, so
+/// they have to be woken after that.
+pub(crate) fn relight_displays(window: Duration, asleep: fn() -> bool) {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::AcqRel) { return; }
+    let spawned = std::thread::Builder::new().name("display-relight".into()).spawn(move || {
+        let mut relight = Relight::new(Instant::now(), window);
+        while let Some(wait) = relight.step(Instant::now(), asleep, || {
+            log!("power: the displays went dark after their return; waking them");
+            wake_display_now(Duration::from_secs(20));
+        }) {
+            std::thread::sleep(wait);
+        }
+        RUNNING.store(false, Ordering::Release);
+    });
+    if let Err(e) = spawned {
+        RUNNING.store(false, Ordering::Release);
+        log!("power: display relight unavailable: {e}");
+    }
+}
+
+struct Relight {
+    until: Instant,
+    /// Someone who switches them off on purpose wins after this many times.
+    wakes_left: u8,
+}
+
+impl Relight {
+    fn new(now: Instant, window: Duration) -> Self { Self { until: now + window, wakes_left: 2 } }
+
+    /// How long to wait for the next look, `None` when done.
+    fn step(&mut self, now: Instant, asleep: impl FnOnce() -> bool, wake: impl FnOnce()) -> Option<Duration> {
+        if now >= self.until || self.wakes_left == 0 { return None; }
+        if !asleep() { return Some(Duration::from_millis(500)); }
+        self.wakes_left -= 1;
+        wake();
+        // A display takes a moment to report that it is awake.
+        Some(Duration::from_secs(3))
+    }
+}
+
+#[test]
+fn displays_are_lit_again_a_few_times_and_only_soon_after_their_return() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut relight = Relight::new(start, Duration::from_secs(15));
+    let calm = || panic!("nothing to wake");
+    assert_eq!(relight.step(at(0), || false, calm), Some(Duration::from_millis(500)));
+    let mut woken = 0;
+    assert_eq!(relight.step(at(5000), || true, || woken += 1), Some(Duration::from_secs(3)));
+    assert_eq!(relight.step(at(8000), || false, calm), Some(Duration::from_millis(500)));
+    assert_eq!(relight.step(at(9000), || true, || woken += 1), Some(Duration::from_secs(3)));
+    assert_eq!(woken, 2);
+    assert_eq!(relight.step(at(12000), || panic!("no more looks"), calm), None);
+    let mut late = Relight::new(start, Duration::from_secs(15));
+    assert_eq!(late.step(at(15000), || panic!("no more looks"), calm), None);
+}
+
 /// Coalesce concurrent requests. No IOKit, CG or process calls on the caller.
 fn enqueue_wake(duration: Duration, kind: WakeKind) {
     if duration.is_zero() { return; }

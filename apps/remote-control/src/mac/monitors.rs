@@ -350,6 +350,13 @@ pub fn all_displays_asleep() -> bool {
     sleeping_snapshot(macsys::try_active_displays(), macsys::try_online_displays, asleep)
 }
 
+/// Every physical display is dark. A virtual one does not count: it may never sleep.
+pub(crate) fn physical_displays_asleep() -> bool {
+    let physical = macsys::try_online_displays()
+        .map(|ids| ids.into_iter().filter(|&d| !crate::vdisplay_driver::is_rc_display(d)).collect());
+    sleeping_snapshot(physical, || Ok(Vec::new()), asleep)
+}
+
 fn sleeping_snapshot(active: Result<Vec<CGDirectDisplayID>>, online: impl FnOnce() -> Result<Vec<CGDirectDisplayID>>,
     sleeping: impl FnMut(CGDirectDisplayID) -> bool) -> bool {
     let ids = match active {

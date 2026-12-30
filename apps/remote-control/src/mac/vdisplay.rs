@@ -508,6 +508,10 @@ struct State {
     config: PersistentConfig,
 }
 
+/// How long after their return the physical displays are lit again if they go
+/// dark. The lock screen does that about five seconds after it appears.
+const RELIGHT: Duration = Duration::from_secs(15);
+
 /// The virtual displays are the whole desktop: a helper keeps the physical
 /// ones off for `owner`.
 struct VirtualMain {
@@ -791,6 +795,8 @@ impl VirtualDisplayManager {
     }
 
     fn notify_physical_back(&self) {
+        // Someone at this Mac expects a picture, not a dark screen to be woken by a key.
+        crate::power::relight_displays(RELIGHT, crate::monitors::physical_displays_asleep);
         let back = self.inner.on_physical_back.lock().unwrap().clone();
         if let Some(back) = back { back(); }
     }
