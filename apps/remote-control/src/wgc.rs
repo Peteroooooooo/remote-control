@@ -571,11 +571,8 @@ const RING: usize = 3;
 /// How long the helper waits for the agent's textures.
 const START_WAIT: Duration = Duration::from_secs(2);
 
-/// A restricted capture cannot fall back to DXGI. Let it use the remaining
-/// access budget, never a fresh wait for each retarget or process restart.
-pub(crate) fn start_deadline(now: Instant, deadline: Instant, restricted: bool) -> Instant {
-    let wait = if restricted { Duration::from_secs(5) } else { START_WAIT };
-    deadline.min(now + wait)
+pub(crate) fn start_deadline(now: Instant, deadline: Instant) -> Instant {
+    deadline.min(now + START_WAIT)
 }
 
 /// Agent -> helper, 24 bytes each: kind, slot, two values.
@@ -1298,7 +1295,10 @@ impl Agent {
                     self.pending.borrow_mut().extend_from_slice(&msgs[idx..]);
                     break;
                 }
-                if hr != S_OK { bail!("WGC consumer AcquireSync: {hr:?}"); }
+                if hr != S_OK {
+                    return Err(anyhow::Error::new(windows::core::Error::from_hresult(hr))
+                        .context("WGC consumer AcquireSync"));
+                }
                 if Some(idx) == newest {
                     on_slot(slot);
                     got = Grab::New { present_qpc: m.a as i64 };

@@ -49,6 +49,8 @@ pub struct PipeShared {
     pub monitors: crate::monitors::Selection,
     /// The desktop has no display (a laptop with its lid closed): nothing to capture.
     pub no_display: AtomicBool,
+    /// Waiting on a non-User desktop (UAC / lock screen) without active capture output.
+    pub capture_waiting: AtomicBool,
     /// What the viewer wants the picture to be, and whether that changed
     /// since the capture loop last started.
     pub quality: Mutex<Quality>,
@@ -93,6 +95,7 @@ impl Default for PipeShared {
             display: Mutex::default(),
             monitors: crate::monitors::Selection::default(),
             no_display: AtomicBool::new(false),
+            capture_waiting: AtomicBool::new(false),
             quality: Mutex::new(Quality::default()),
             quality_changed: AtomicBool::new(false),
             codec: Mutex::default(),

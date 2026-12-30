@@ -568,21 +568,28 @@ impl StreamWorkers {
 
 const TEARDOWN_BUDGET: Duration = Duration::from_secs(3);
 
-// Bound teardown so a driver/COM hang cannot hold `primary_desktop_lock` forever.
+// Bound teardown so a driver/COM/input/display hang cannot hold `primary_desktop_lock` forever.
 async fn wait_for_teardown(
     mut audio: Option<tokio::task::JoinHandle<()>>,
     mut workers: tokio::task::JoinHandle<()>,
+    mut display: Option<tokio::task::JoinHandle<Result<()>>>,
+    inject: Option<std::thread::JoinHandle<()>>,
     budget: Duration,
-) -> Result<(), (bool, bool)> {
+) -> Result<(), (bool, bool, bool, bool)> {
+    let mut inject = inject.map(|thread| tokio::task::spawn_blocking(move || { let _ = thread.join(); }));
     let joins = async {
         tokio::join!(
             async { if let Some(task) = audio.as_mut() { let _ = task.await; } },
             async { let _ = (&mut workers).await; },
+            async { if let Some(task) = display.as_mut() { let _ = task.await; } },
+            async { if let Some(task) = inject.as_mut() { let _ = task.await; } },
         );
     };
     tokio::time::timeout(budget, joins).await.map_err(|_| (
         audio.as_ref().is_none_or(tokio::task::JoinHandle::is_finished),
         workers.is_finished(),
+        display.as_ref().is_none_or(tokio::task::JoinHandle::is_finished),
+        inject.as_ref().is_none_or(tokio::task::JoinHandle::is_finished),
     ))
 }
 
@@ -1264,7 +1271,7 @@ async fn stream(
     let audio = audio_host.as_ref().map(|host| &host.control);
     tokio::spawn(watch_path(conn.clone(), tx.clone(), audio.cloned(), sh.clone(), wtx.clone(), away_wake.clone()));
     tokio::spawn(watch_hint(conn.clone(), sh.clone(), wtx.clone(), rdp_active, read_only, can_unlock, no_display_hints));
-    let result = control_loop(
+    let (result, display_worker, inj_thread) = match control_loop(
         &tx,
         recv,
         &sh,
@@ -1290,7 +1297,11 @@ async fn stream(
         &gamepad_install_seen,
         &away_wake,
     )
-    .await;
+    .await
+    {
+        Ok((result, display_worker, inj_thread)) => (result, display_worker, Some(inj_thread)),
+        Err(e) => (Err(e), None, None),
+    };
     // Inspect the peer's close reason BEFORE calling `conn.close()` locally,
     // because calling `conn.close()` first would record `LocallyClosed` and hide
     // a clean viewer disconnect (CLOSE_USER_EXIT).
@@ -1318,8 +1329,13 @@ async fn stream(
     if let Some(task) = restore_task { task.abort(); }
     let audio = audio_host.map(|host| tokio::task::spawn_blocking(move || drop(host)));
     let workers = tokio::task::spawn_blocking(move || workers.join());
-    if let Err((audio_done, workers_done)) = wait_for_teardown(audio, workers, TEARDOWN_BUDGET).await {
-        log!("host teardown timed out after {}s: audio_host_done={audio_done}, workers_done={workers_done}", TEARDOWN_BUDGET.as_secs());
+    if let Err((audio_done, workers_done, display_done, inject_done)) =
+        wait_for_teardown(audio, workers, display_worker, inj_thread, TEARDOWN_BUDGET).await
+    {
+        log!(
+            "host teardown timed out after {}s: audio_host_done={audio_done}, workers_done={workers_done}, display_done={display_done}, inject_done={inject_done}",
+            TEARDOWN_BUDGET.as_secs()
+        );
         #[cfg(windows)]
         if service {
             log!("host teardown wedged in service mode: requesting helper recycle");
@@ -1634,7 +1650,12 @@ async fn watch_hint(
     while conn.close_reason().is_none() {
         tick.tick().await;
         let no_display = sh.no_display.load(Ordering::Relaxed);
+        let capture_waiting = sh.capture_waiting.load(Ordering::Acquire);
         let Ok((hint, locked)) = tokio::task::spawn_blocking(move || {
+            #[cfg(windows)]
+            let state = crate::desktop::DesktopState::current();
+            #[cfg(not(windows))]
+            let _ = capture_waiting;
             #[cfg(target_os = "macos")]
             let mac_lock = crate::desktop::lock_state();
             let hint = if crate::desktop::active_rdp_session() {
@@ -1642,9 +1663,11 @@ async fn watch_hint(
             } else if no_display {
                 HINT_NO_DISPLAY
             } else {
+                #[cfg(windows)]
+                let secure = state.hint(crate::desktop::enabled(), capture_waiting);
                 #[cfg(target_os = "macos")]
                 let secure = crate::desktop::secure_screen_hint_for(mac_lock);
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(win_mac_desktop))]
                 let secure = crate::desktop::secure_screen_hint();
                 if secure != HINT_NONE {
                     secure
@@ -1661,7 +1684,7 @@ async fn watch_hint(
                 }
             };
             #[cfg(windows)]
-            let locked = Some(crate::desktop::lock_screen_shown());
+            let locked = Some(state.is_locked());
             #[cfg(target_os = "macos")]
             let locked = match mac_lock {
                 crate::desktop::LockState::Locked => Some(true),
@@ -2288,7 +2311,7 @@ async fn control_loop(
     supports_vdisplay_memory: bool,
     gamepad_install_seen: &Arc<AtomicBool>,
     away_wake: &Arc<tokio::sync::Notify>,
-) -> Result<()> {
+) -> Result<(Result<()>, Option<tokio::task::JoinHandle<Result<()>>>, std::thread::JoinHandle<()>)> {
     let _session_id = conn.stable_id();
     let init_display = *sh.display.lock().unwrap();
     let (inj_tx, inj_rx) = std::sync::mpsc::channel::<(u64, Option<u64>, InjectCmd)>();
@@ -3119,26 +3142,21 @@ async fn control_loop(
     };
     result
     };
-    let result = tokio::select! {
-        read = reader => {
-            sh.output.close();
-            drop(display_tx);
-            worker.await.map_err(anyhow::Error::from).and_then(|r| r).and(read)
-        }
-        display = &mut worker => {
-            sh.output.close();
-            display.map_err(anyhow::Error::from).and_then(|r| r)
-        }
+    let (result, display_worker) = tokio::select! {
+        read = reader => (read, Some(worker)),
+        display = &mut worker => (display.map_err(anyhow::Error::from).and_then(|r| r), None),
     };
+    sh.output.close();
+    drop(display_tx);
     #[cfg(any(windows, target_os = "macos"))]
     ime_session.close();
     drop(inj_tx);
-    let _ = tokio::task::spawn_blocking(move || inj_thread.join()).await;
     // The viewer closing its window ends the stream; that is a normal exit.
-    match result {
+    let result = match result {
         Err(e) if format!("{e:#}").contains("closed") => Ok(()),
         r => r,
-    }
+    };
+    Ok((result, display_worker, inj_thread))
 }
 
 #[cfg(target_os = "macos")]
@@ -3195,23 +3213,69 @@ mod tests {
     #[tokio::test]
     async fn late_teardown_reports_the_stuck_phase_and_returns_on_budget() {
         use std::{sync::mpsc, time::Duration};
-        for stuck_audio in [false, true] {
+        for stuck in 0..4usize {
             let (release, gate) = mpsc::channel::<()>();
-            let blocked = tokio::task::spawn_blocking(move || { let _ = gate.recv(); });
-            let finished = tokio::task::spawn_blocking(|| {});
-            while !finished.is_finished() { tokio::task::yield_now().await; }
-            let (audio, workers) = if stuck_audio { (blocked, finished) } else { (finished, blocked) };
+            let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+            let block_task = |is_stuck: bool| {
+                let gate = gate.clone();
+                tokio::task::spawn_blocking(move || {
+                    if is_stuck {
+                        let _ = gate.lock().unwrap().recv();
+                    }
+                })
+            };
+            let audio = block_task(stuck == 0);
+            let workers = block_task(stuck == 1);
+            let display = {
+                let gate = gate.clone();
+                let is_stuck = stuck == 2;
+                tokio::task::spawn_blocking(move || {
+                    if is_stuck {
+                        let _ = gate.lock().unwrap().recv();
+                    }
+                    Ok(())
+                })
+            };
+            let inject = {
+                let gate = gate.clone();
+                let is_stuck = stuck == 3;
+                std::thread::spawn(move || {
+                    if is_stuck {
+                        let _ = gate.lock().unwrap().recv();
+                    }
+                })
+            };
+            while (stuck != 0 && !audio.is_finished())
+                || (stuck != 1 && !workers.is_finished())
+                || (stuck != 2 && !display.is_finished())
+                || (stuck != 3 && !inject.is_finished())
+            {
+                tokio::task::yield_now().await;
+            }
             let outcome = tokio::time::timeout(
                 Duration::from_secs(2),
-                super::wait_for_teardown(Some(audio), workers, Duration::from_millis(30)),
+                super::wait_for_teardown(
+                    Some(audio),
+                    workers,
+                    Some(display),
+                    Some(inject),
+                    Duration::from_millis(30),
+                ),
             )
             .await
             .unwrap();
-            assert_eq!(outcome, Err((!stuck_audio, stuck_audio)));
+            assert_eq!(outcome, Err((stuck != 0, stuck != 1, stuck != 2, stuck != 3)));
             drop(release);
         }
         assert_eq!(
-            super::wait_for_teardown(None, tokio::task::spawn_blocking(|| {}), Duration::from_secs(2)).await,
+            super::wait_for_teardown(
+                None,
+                tokio::task::spawn_blocking(|| {}),
+                None,
+                None,
+                Duration::from_secs(2),
+            )
+            .await,
             Ok(()),
         );
     }
