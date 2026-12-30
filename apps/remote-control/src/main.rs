@@ -405,6 +405,18 @@ enum DesktopCmd {
         #[arg(long, default_value = "", allow_hyphen_values = true)]
         name: String,
     },
+    /// macOS: keeps the physical displays off while a virtual one is the whole
+    /// desktop, started by the host (see `physical_off.rs`).
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    PhysicalOff {
+        /// The CoreGraphics id of the virtual display to make the main one.
+        #[arg(long)]
+        main: u32,
+        /// Where to note what has to be switched on again.
+        #[arg(long)]
+        ledger: std::path::PathBuf,
+    },
     /// Started by the helper as the user: capture this display (`\\.\DISPLAY1`)
     /// with the pointer left out, for the helper.
     #[command(hide = true)]
@@ -624,7 +636,7 @@ fn tracing_to_stderr(cmd: Option<&Cmd>) -> bool {
         return match helper {
             DesktopCmd::AudioAgent | DesktopCmd::PrivacyOverlay => true,
             #[cfg(target_os = "macos")]
-            DesktopCmd::PrivacyCover { .. } => true,
+            DesktopCmd::PrivacyCover { .. } | DesktopCmd::PhysicalOff { .. } => true,
             _ => false,
         };
     }
@@ -855,6 +867,8 @@ fn run_desktop(cmd: DesktopCmd) -> Result<()> {
         }
         #[cfg(target_os = "macos")]
         DesktopCmd::PrivacyCover { name } => privacy::run_cover(&name),
+        #[cfg(target_os = "macos")]
+        DesktopCmd::PhysicalOff { main, ledger } => physical_off::run_helper(main, &ledger),
         DesktopCmd::Helper(mut a) => {
             service::set_key(a.key.clone());
             service::redirect_output("helper")?;

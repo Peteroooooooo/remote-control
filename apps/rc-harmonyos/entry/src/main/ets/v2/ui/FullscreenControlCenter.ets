@@ -1488,6 +1488,7 @@ export struct FullscreenControlCenter {
   @Event onSetRememberMonitorDpi: (remember: boolean) => void = () => {};
   @Event onOpenCreateDisplay: () => void = () => {};
   @Event onCloseVirtualDisplay: (slot: number) => void = () => {};
+  @Event onSetVirtualMain: (on: boolean) => void = () => {};
   @Event onInstallVirtualDriver: () => void = () => {};
   @Event onUpdateQuality: (next: QualityPrefs) => void = () => {};
   @Event onSetRelayOnly: (relayOnly: boolean) => void = () => {};
@@ -2819,6 +2820,41 @@ export struct FullscreenControlCenter {
     }
   }
 
+  @Computed
+  get canPhysicalOff(): boolean {
+    return this.monitors.some((mon: MonitorInfo): boolean => mon.canPhysicalOff);
+  }
+
+  @Computed
+  get physicalOff(): boolean {
+    return this.monitors.some((mon: MonitorInfo): boolean => mon.physicalOff);
+  }
+
+  @Builder
+  private buildVirtualRole(): void {
+    CcSectionLabel({ text: Texts.displayVdRole(this.env.isChinese) })
+    CcSegmentedBar({
+      options: [
+        { key: 'second', label: Texts.displayVdRoleSecond(this.env.isChinese) },
+        { key: 'main', label: Texts.displayVdRoleMain(this.env.isChinese) },
+      ],
+      selectedKey: this.physicalOff ? 'main' : 'second',
+      onSelect: (k: string) => {
+        const main: boolean = k === 'main';
+        if (main !== this.physicalOff) {
+          this.onSetVirtualMain(main);
+        }
+      },
+      onHaptic: () => this.onHaptic(),
+    })
+    Text(this.physicalOff ? Texts.displayVdRoleMainHint(this.env.isChinese) : Texts.displayVdRoleSecondHint(this.env.isChinese))
+      .fontSize(11)
+      .lineHeight(15)
+      .fontColor(DARK_OVERLAY_TEXT_MUTED)
+      .width('100%')
+      .padding({ left: 4, right: 4, bottom: 2 })
+  }
+
   @Builder
   private buildDisplayRightCard(): void {
     CcGlassCard({
@@ -2826,6 +2862,11 @@ export struct FullscreenControlCenter {
       strokeWidth: 0.75,
     }) {
       Column({ space: 6 }) {
+        if (this.canPhysicalOff) {
+          this.buildVirtualRole()
+          HairlineDivider({ darkOverlay: true })
+        }
+
         if (this.activeMonitor !== null && this.activeMonitor.dpiSteps.length > 0) {
           MonitorDpiRow({
             monitor: this.activeMonitor,

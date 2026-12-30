@@ -286,6 +286,12 @@ unsafe extern "C-unwind" fn on_display_reconfig(
     _flags: objc2_core_graphics::CGDisplayChangeSummaryFlags,
     _user_info: *mut c_void,
 ) {
+    display_state_changed();
+}
+
+/// Makes every session look at the displays again, also for a change only the
+/// host knows about (the physical displays' switch).
+pub(crate) fn display_state_changed() {
     DISPLAY_CONFIG_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let wakes: Vec<_> = DISPLAY_RECONFIG_WAKES
         .lock()
@@ -352,6 +358,11 @@ unsafe fn mode_spec(mode: CGDisplayModeRef) -> DisplayModeSpec {
             hz: CGDisplayModeGetRefreshRate(mode),
         }
     }
+}
+
+/// Whether `d` is drawn at the points and pixels of `spec`, at any refresh rate.
+pub(crate) fn has_display_mode(d: CGDirectDisplayID, spec: DisplayModeSpec) -> bool {
+    current_display_mode(d).is_some_and(|m| (m.pt_w, m.pt_h, m.px_w, m.px_h) == (spec.pt_w, spec.pt_h, spec.px_w, spec.px_h))
 }
 
 fn current_display_mode(d: CGDirectDisplayID) -> Option<DisplayModeSpec> {

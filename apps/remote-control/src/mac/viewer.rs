@@ -2076,6 +2076,7 @@ fn choose_session(action: &Action, window_baseline: Option<u64>) {
             show_custom_vdisplay_dialog();
         }
         Close(id) => window::request_close_virtual(id),
+        VirtualMain(on) => viewer_actions::set_virtual_main(*on),
         InstallDriver => viewer_actions::install_vdisplay_driver(),
         _ => {}
     }

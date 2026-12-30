@@ -25,7 +25,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    log, macsys, store,
+    log, macsys, physical_off, store,
     vdisplay_driver::{self, VirtualDisplayHandle},
 };
 
@@ -67,6 +67,12 @@ pub use crate::vdisplay_spec::*;
 pub const TEMP_GRACE_DURATION: Duration = Duration::from_secs(120);
 
 const REMOVE_WAIT_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// The physical displays come back this long after their controller is gone,
+/// should its session's own cleanup never say so.
+const OWNER_GONE_GRACE: Duration = Duration::from_secs(15);
+/// How long they then wait for a lock screen that is on its way.
+const LOCK_WAIT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayKind {
@@ -502,6 +508,32 @@ struct State {
     config: PersistentConfig,
 }
 
+/// How long after their return the physical displays are lit again if they go
+/// dark. The lock screen does that about five seconds after it appears.
+const RELIGHT: Duration = Duration::from_secs(15);
+
+/// The virtual displays are the whole desktop: a helper keeps the physical
+/// ones off for `owner`.
+struct VirtualMain {
+    owner: String,
+    helper: physical_off::Helper,
+    leave: Option<Leave>,
+}
+
+/// The owner is gone; the physical displays come back when this is due.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Leave {
+    at: Instant,
+    /// The screen is about to lock: nothing of the desktop lights up before that.
+    lock: bool,
+}
+
+impl Leave {
+    fn due(self, now: Instant, locked: impl FnOnce() -> bool) -> bool {
+        now >= self.at && (!self.lock || now >= self.at + LOCK_WAIT || locked())
+    }
+}
+
 struct ManagerInner {
     host_id: String,
     config_path: PathBuf,
@@ -513,6 +545,17 @@ struct ManagerInner {
     stop: AtomicBool,
     wake: Condvar,
     reaper: Mutex<Option<JoinHandle<()>>>,
+    /// Changed only under `op_lock`, and never locked while holding `state`.
+    virtual_main: Mutex<Option<VirtualMain>>,
+    /// The physical displays are off, or about to be. For readers without a lock.
+    physical_off: AtomicBool,
+    /// There was a physical display to switch off.
+    had_physical: AtomicBool,
+    /// Runs when the physical displays are back after their controller left.
+    on_physical_back: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Controllers whose last word was "virtual display as the main one". They
+    /// get it back when they return to their displays.
+    wants_main: Mutex<std::collections::HashSet<String>>,
     restore_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -541,8 +584,14 @@ impl VirtualDisplayManager {
             stop: AtomicBool::new(false),
             wake: Condvar::new(),
             reaper: Mutex::new(None),
+            virtual_main: Mutex::new(None),
+            physical_off: AtomicBool::new(false),
+            had_physical: AtomicBool::new(false),
+            on_physical_back: Mutex::new(None),
+            wants_main: Mutex::default(),
             restore_thread: Mutex::new(None),
         });
+        physical_off::recover_at_start(physical_off::ledger_path(&inner.config_path));
         let mgr = Self { inner };
         mgr.start_reaper();
         mgr
@@ -567,7 +616,7 @@ impl VirtualDisplayManager {
                 let inner = &mgr.inner;
                 let mut st = inner.state.lock().unwrap();
                 while !inner.stop.load(Ordering::Relaxed) {
-                    if st.displays.is_empty() {
+                    if st.displays.is_empty() && !inner.physical_off.load(Ordering::Acquire) {
                         st = inner.wake.wait(st).unwrap();
                         continue;
                     }
@@ -593,6 +642,7 @@ impl VirtualDisplayManager {
                         }
                     }
 
+                    mgr.tend_virtual_main();
                     for (id, deadline) in expired {
                         if inner.stop.load(Ordering::Relaxed) {
                             break;
@@ -613,8 +663,9 @@ impl VirtualDisplayManager {
     }
 
     fn close_if_grace_expired(&self, id: &str, deadline: Instant) -> Result<()> {
-        let changed = {
+        let (changed, physical_back) = {
             let _op = self.inner.op_lock.lock().unwrap();
+            let was_off = self.physical_off();
             let should_close = self
                 .inner
                 .state
@@ -623,12 +674,16 @@ impl VirtualDisplayManager {
                 .displays
                 .iter()
                 .any(|d| d.info.id == id && d.info.expires_at == Some(deadline));
-            if should_close {
+            let changed = if should_close {
                 self.close_by_id_locked(id)?.1
             } else {
                 false
-            }
+            };
+            (changed, was_off && !self.physical_off())
         };
+        if physical_back {
+            self.notify_physical_back();
+        }
         if changed {
             self.notify();
         }
@@ -655,7 +710,171 @@ impl VirtualDisplayManager {
         Ok(())
     }
 
+    pub(crate) fn set_on_physical_back(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.inner.on_physical_back.lock().unwrap() = Some(cb);
+    }
+
+    /// This Mac can switch its physical displays off.
+    pub(crate) fn can_physical_off(&self) -> bool {
+        physical_off::supported()
+    }
+
+    /// The virtual displays are the whole desktop right now.
+    pub(crate) fn physical_off(&self) -> bool {
+        self.inner.physical_off.load(Ordering::Acquire)
+    }
+
+    /// The display to make the main one for `peer_id`: the one it looks at (or
+    /// asked for) if virtual, else its own newest, else any.
+    pub(crate) fn virtual_main_target(&self, peer_id: &str, wanted: Option<&str>) -> Option<VirtualDisplayInfo> {
+        pick_main(self.list_live(), peer_id, wanted)
+    }
+
+    /// Switches the physical displays off; `id` becomes the main display and
+    /// every window moves to the virtual ones.
+    pub(crate) fn enter_virtual_main(&self, peer_id: &str, id: &str) -> Result<()> {
+        let result = {
+            let _op = self.inner.op_lock.lock().unwrap();
+            let result = self.enter_virtual_main_locked(peer_id, id);
+            self.settle_modes();
+            result
+        };
+        macsys::display_state_changed();
+        self.inner.wake.notify_all();
+        self.notify();
+        result
+    }
+
+    fn enter_virtual_main_locked(&self, peer_id: &str, id: &str) -> Result<()> {
+        use crate::i18n::tr;
+        if self.inner.stop.load(Ordering::Acquire) {
+            bail!("虚拟屏管理器已停止");
+        }
+        if !self.can_physical_off() {
+            bail!("{}", tr("对方的 macOS 不支持关闭实体屏", "The remote macOS cannot turn its physical displays off"));
+        }
+        let display = self.list_live().into_iter().find(|d| d.id.eq_ignore_ascii_case(id))
+            .with_context(|| tr("虚拟屏已经不在了", "The virtual display is gone"))?;
+        let mut active = self.inner.virtual_main.lock().unwrap();
+        if let Some(main) = active.as_mut() && main.helper.ping() {
+            peer_id.clone_into(&mut main.owner);
+            main.leave = None;
+        } else {
+            // One that is just ending still owns the recovery file.
+            if let Some(mut old) = active.take() { old.helper.stop()?; }
+            self.inner.physical_off.store(false, Ordering::Release);
+            self.inner.had_physical.store(self.has_active_physical_output(), Ordering::Release);
+            // Sessions that look at a physical display move over instead of ending.
+            self.inner.physical_off.store(true, Ordering::Release);
+            let ledger = physical_off::ledger_path(&self.inner.config_path);
+            match physical_off::Helper::start(display.target_id, &ledger) {
+                Ok(helper) => *active = Some(VirtualMain { owner: peer_id.to_owned(), helper, leave: None }),
+                Err(e) => {
+                    self.inner.physical_off.store(false, Ordering::Release);
+                    self.inner.wants_main.lock().unwrap().remove(peer_id);
+                    return Err(e.context(tr("无法关闭对方的实体屏", "Could not turn the remote physical displays off")));
+                }
+            }
+        }
+        self.inner.wants_main.lock().unwrap().insert(peer_id.to_owned());
+        Ok(())
+    }
+
+    /// The controller wants the physical displays back.
+    pub(crate) fn leave_virtual_main(&self, peer_id: &str) -> Result<()> {
+        self.inner.wants_main.lock().unwrap().remove(peer_id);
+        let result = {
+            let _op = self.inner.op_lock.lock().unwrap();
+            self.leave_virtual_main_locked("asked to")
+        };
+        if result.as_ref().is_ok_and(|&back| back) {
+            self.notify_physical_back();
+        }
+        self.notify();
+        result.map(|_| ())
+    }
+
+    fn notify_physical_back(&self) {
+        // Someone at this Mac expects a picture, not a dark screen to be woken by a key.
+        crate::power::relight_displays(RELIGHT, crate::monitors::physical_displays_asleep);
+        let back = self.inner.on_physical_back.lock().unwrap().clone();
+        if let Some(back) = back { back(); }
+    }
+
+    /// Returns once the physical displays are back. `Ok(false)` when they were never off.
+    fn leave_virtual_main_locked(&self, why: &str) -> Result<bool> {
+        let mut active = self.inner.virtual_main.lock().unwrap();
+        let Some(mut main) = active.take() else { return Ok(false) };
+        log!("vdisplay: switching the physical displays back on: {why}");
+        let result = main.helper.stop();
+        self.inner.physical_off.store(false, Ordering::Release);
+        drop(active);
+        self.settle_modes();
+        macsys::display_state_changed();
+        result
+            .map(|()| true)
+            .with_context(|| crate::i18n::tr("对方的实体屏没有恢复", "The remote physical displays did not come back"))
+    }
+
+    /// `peer_id` had the virtual display as the main one and still owns one.
+    pub(crate) fn resumes_virtual_main(&self, peer_id: &str) -> bool {
+        self.inner.wants_main.lock().unwrap().contains(peer_id)
+            && self.list().iter().any(|d| matches!(&d.source, DisplaySource::Remote { peer_id: owner, .. } if owner == peer_id))
+    }
+
+    /// `peer_id`'s last desktop session ended: its physical displays come back
+    /// after `grace` unless it reconnects, and after the lock screen if one is due.
+    pub(crate) fn schedule_physical_restore(&self, peer_id: &str, grace: Duration, lock: bool) {
+        let mut active = self.inner.virtual_main.lock().unwrap();
+        let Some(main) = active.as_mut().filter(|m| m.owner == peer_id) else { return };
+        main.leave = Some(Leave { at: Instant::now() + grace, lock });
+        drop(active);
+        self.inner.wake.notify_all();
+    }
+
+    /// Once a second from the reaper: shows the helper a living host, notices
+    /// one that ended, and brings the displays back for a controller that is gone.
+    fn tend_virtual_main(&self) {
+        let now = Instant::now();
+        let why = {
+            let mut active = self.inner.virtual_main.lock().unwrap();
+            let Some(main) = active.as_mut() else { return };
+            if !main.helper.ping() {
+                // For a reason that would end it again: no resuming either.
+                self.inner.wants_main.lock().unwrap().remove(&main.owner);
+                "the helper ended"
+            } else if crate::host::peer_has_desktop(&main.owner) {
+                main.leave = None;
+                return;
+            } else {
+                let leave = *main.leave.get_or_insert(Leave { at: now + OWNER_GONE_GRACE, lock: false });
+                if !leave.due(now, crate::desktop::screen_locked) { return; }
+                "its controller is gone"
+            }
+        };
+        let physical_back = {
+            let _op = self.inner.op_lock.lock().unwrap();
+            // A reconnect or a takeover while we waited for the lock keeps them off.
+            let still = self.inner.virtual_main.lock().unwrap().as_mut()
+                .is_some_and(|m| !m.helper.ping() || (m.leave.is_some() && !crate::host::peer_has_desktop(&m.owner)));
+            if !still { return; }
+            match self.leave_virtual_main_locked(why) {
+                Ok(back) => back,
+                Err(e) => {
+                    log!("vdisplay: {e:#}");
+                    false
+                }
+            }
+        };
+        if physical_back {
+            self.notify_physical_back();
+        }
+        self.notify();
+    }
+
     pub fn has_active_physical_output(&self) -> bool {
+        // Closing the last virtual display brings them back first.
+        if self.physical_off() { return self.inner.had_physical.load(Ordering::Acquire); }
         let Ok(active) = macsys::try_active_displays() else {
             return true;
         };
@@ -893,7 +1112,11 @@ impl VirtualDisplayManager {
             }
         }
 
+        let physical_back = self.leave_virtual_main_if_empty();
         drop(_op);
+        if physical_back {
+            self.notify_physical_back();
+        }
         if report.changed() {
             self.inner.wake.notify_all();
             self.notify();
@@ -930,7 +1153,7 @@ impl VirtualDisplayManager {
     /// Creates a locally owned persistent virtual display (Settings page / CLI).
     pub fn add_persistent(&self, width: u16, height: u16, hz: u16) -> Result<VirtualDisplayInfo> {
         let (w, h, hz) = validate_spec(width, height, hz)?;
-        self.create_persistent(None, w, h, hz, 0)
+        self.create_persistent(None, w, h, hz, crate::proto::mac_default_dpi(w, h))
     }
 
     fn create_persistent(
@@ -1032,6 +1255,11 @@ impl VirtualDisplayManager {
         dpi_percent: u16,
     ) -> Result<VirtualDisplayInfo> {
         let (w, h, hz) = validate_spec(width, height, hz)?;
+        let dpi_percent = if dpi_percent == 0 {
+            crate::proto::mac_default_dpi(w, h)
+        } else {
+            dpi_percent
+        };
         let _op = self.inner.op_lock.lock().unwrap();
         if self.inner.stop.load(Ordering::Acquire) {
             bail!("虚拟屏管理器已停止");
@@ -1113,9 +1341,15 @@ impl VirtualDisplayManager {
                 .map(|d| d.info.id.clone())
         };
         if let Some(id) = live_id {
+            let was_off = self.physical_off();
             let (closed, changed) = self.close_by_id_locked(&id)?;
+            let physical_back = was_off && !self.physical_off();
             drop(_op);
+            if physical_back {
+                self.notify_physical_back();
+            }
             if changed {
+                if self.list().is_empty() { self.inner.wants_main.lock().unwrap().clear(); }
                 self.notify();
             }
             return closed.with_context(|| format!("虚拟屏不存在: {id}"));
@@ -1161,7 +1395,7 @@ impl VirtualDisplayManager {
             "{}",
             crate::i18n::tr("macOS 虚拟屏仅支持 100% 或 200% 缩放", "macOS virtual displays only support 100% or 200% scaling")
         );
-        {
+        let settled = {
             let _op = self.inner.op_lock.lock().unwrap();
             let mut st = self.inner.state.lock().unwrap();
             let pos = st
@@ -1179,23 +1413,58 @@ impl VirtualDisplayManager {
             if info.kind == DisplayKind::Persistent {
                 upsert_persistent_config(&mut st.config, &info, &self.inner.config_path);
             }
-        }
+            drop(st);
+            vdisplay_driver::settle_mode(info.target_id, w, h, hz, dpi_percent)
+        };
         self.notify();
-        Ok(())
+        settled
+    }
+
+    /// After the set of displays changed, which makes macOS pick modes anew.
+    fn settle_modes(&self) {
+        for d in self.list_live() {
+            if let Err(e) = vdisplay_driver::settle_mode(d.target_id, d.width, d.height, d.hz, d.dpi_percent) {
+                log!("vdisplay: {e:#}");
+            }
+        }
     }
 
     pub fn close_by_id_if_present(&self, id: &str) -> Result<Option<VirtualDisplayInfo>> {
-        let (closed, changed) = {
+        let (closed, changed, physical_back) = {
             let _op = self.inner.op_lock.lock().unwrap();
-            self.close_by_id_locked(id)?
+            let was_off = self.physical_off();
+            let (closed, changed) = self.close_by_id_locked(id)?;
+            (closed, changed, was_off && !self.physical_off())
         };
+        if physical_back {
+            self.notify_physical_back();
+        }
         if changed {
+            // Closed by hand, not by a disconnect: the choice went with it.
+            if self.list().is_empty() { self.inner.wants_main.lock().unwrap().clear(); }
             self.notify();
         }
         Ok(closed)
     }
 
+    /// The virtual displays died under us: there is nothing to look at.
+    fn leave_virtual_main_if_empty(&self) -> bool {
+        if !self.list().is_empty() { return false; }
+        match self.leave_virtual_main_locked("no virtual display is left") {
+            Ok(back) => back,
+            Err(e) => {
+                log!("vdisplay: {e:#}");
+                false
+            }
+        }
+    }
+
     fn close_by_id_locked(&self, id: &str) -> Result<(Option<VirtualDisplayInfo>, bool)> {
+        // The last one goes only when there is another display to look at.
+        let live = self.list();
+        if live.len() == 1 && live[0].id.eq_ignore_ascii_case(id) {
+            self.leave_virtual_main_locked("the last virtual display closes")?;
+        }
         let removed = {
             let mut st = self.inner.state.lock().unwrap();
             let Some(pos) = st
@@ -1365,6 +1634,13 @@ impl VirtualDisplayManager {
     pub(crate) fn transfer_owner(&self, from: &str, to: &str, to_name: &str) {
         let changed = {
             let _op = self.inner.op_lock.lock().unwrap();
+            if let Some(main) = self.inner.virtual_main.lock().unwrap().as_mut().filter(|m| m.owner == from) {
+                to.clone_into(&mut main.owner);
+                main.leave = None;
+            }
+            let mut wants_main = self.inner.wants_main.lock().unwrap();
+            if wants_main.remove(from) { wants_main.insert(to.to_owned()); }
+            drop(wants_main);
             let mut st = self.inner.state.lock().unwrap();
             transfer_remote_infos(st.displays.iter_mut().map(|d| &mut d.info), from, to, to_name)
         };
@@ -1396,6 +1672,14 @@ impl VirtualDisplayManager {
     /// persisted persistent-display entries are also cleared.
     pub fn close_all(&self, clear_persistent_config: bool) {
         let _op = self.inner.op_lock.lock().unwrap();
+        // Even if that fails the displays go: the helper and the next start try again.
+        let physical_back = match self.leave_virtual_main_locked("all virtual displays close") {
+            Ok(back) => back,
+            Err(e) => {
+                log!("vdisplay: {e:#}");
+                false
+            }
+        };
         let items = {
             let mut st = self.inner.state.lock().unwrap();
             let items = std::mem::take(&mut st.displays);
@@ -1411,6 +1695,9 @@ impl VirtualDisplayManager {
             let _ = vdisplay_driver::wait_display_removed(*id, Duration::from_millis(500));
         }
         drop(_op);
+        if physical_back {
+            self.notify_physical_back();
+        }
         if !ids.is_empty() {
             self.notify();
         }
@@ -1440,6 +1727,13 @@ impl VirtualDisplayManager {
         }
         self.close_all(false);
     }
+}
+
+fn pick_main(mut live: Vec<VirtualDisplayInfo>, peer_id: &str, wanted: Option<&str>) -> Option<VirtualDisplayInfo> {
+    let own = |d: &VirtualDisplayInfo| matches!(&d.source, DisplaySource::Remote { peer_id: owner, .. } if owner == peer_id);
+    let best = live.iter().enumerate()
+        .max_by_key(|(_, d)| (wanted.is_some_and(|w| w.eq_ignore_ascii_case(&d.id)), own(d), d.slot))?.0;
+    Some(live.swap_remove(best))
 }
 
 fn upsert_persistent_config(cfg: &mut PersistentConfig, info: &VirtualDisplayInfo, path: &Path) {
@@ -1480,6 +1774,37 @@ fn remove_persistent_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lock_screen_comes_before_the_physical_displays_but_not_forever() {
+        let now = Instant::now();
+        let unlocked = || panic!("unneeded query");
+        let plain = Leave { at: now, lock: false };
+        assert!(plain.due(now, unlocked));
+        assert!(!Leave { at: now + Duration::from_secs(4), ..plain }.due(now, unlocked));
+        let lock = Leave { at: now, lock: true };
+        assert!(!lock.due(now, || false));
+        assert!(lock.due(now, || true));
+        assert!(lock.due(now + LOCK_WAIT, unlocked));
+    }
+
+    #[test]
+    fn the_main_display_is_the_one_looked_at_then_the_peers_newest() {
+        let mut live: Vec<_> = (1..=3).map(|slot| {
+            let mut d = remote_info(if slot == 3 { "other" } else { "me" }, slot, DisplayKind::Temporary, None);
+            (d.slot, d.id) = (slot, format!("vd-{slot}"));
+            d
+        }).collect();
+        let pick = |live: &[VirtualDisplayInfo], wanted| pick_main(live.to_vec(), "me", wanted).map(|d| d.slot);
+        assert_eq!(pick(&live, Some("VD-1")), Some(1));
+        assert_eq!(pick(&live, Some("VD-3")), Some(3));
+        // Looking at a physical display, or at none yet.
+        assert_eq!(pick(&live, Some("mac-1-2-3")), Some(2));
+        assert_eq!(pick(&live, None), Some(2));
+        live.retain(|d| d.slot == 3);
+        assert_eq!(pick(&live, None), Some(3));
+        assert_eq!(pick(&[], None), None);
+    }
 
     fn remote_info(peer: &str, idx: u8, kind: DisplayKind, expires_at: Option<Instant>) -> VirtualDisplayInfo {
         VirtualDisplayInfo {
@@ -1765,5 +2090,27 @@ mod tests {
             !active_after.contains(&display_id),
             "display {display_id} still active after close: {active_after:?}"
         );
+    }
+
+    /// macOS remembers a display's mode by its serial, so each run starts from
+    /// what the one before left: 1x, which must not win over the 2x asked for.
+    /// Without a main run loop a process sees only the modes its first new
+    /// display came with, hence alone, and from 2x (which offers both) to 1x.
+    #[test]
+    #[ignore = "creates a virtual display; run it alone, twice"]
+    fn live_the_scale_asked_for_wins_over_the_remembered_mode() {
+        let tmp = std::env::temp_dir().join(format!("rc-vdisp-scale-{}.txt", std::process::id()));
+        let mgr = VirtualDisplayManager::new("test-host".into(), tmp.clone(), None);
+        let d = mgr.add_remote("scale-peer", "Scale Peer", DisplayKind::Temporary, 3000, 2000, 60, 200).unwrap();
+        let shown = || {
+            let b = macsys::display_bounds(d.target_id);
+            ((b.width(), b.height()), macsys::display_pixels(d.target_id))
+        };
+        let created = shown();
+        let changed = mgr.set_dpi(&d.id, 100).map(|()| shown());
+        mgr.shutdown(false);
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(created, ((1500, 1000), (3000, 2000)));
+        assert_eq!(changed.unwrap(), ((3000, 2000), (3000, 2000)));
     }
 }

@@ -943,6 +943,7 @@ enum DisplayOpen {
     Drag(Option<(i32, i32)>),
 }
 
+/// Open or bring forward this exact display's window; never switch the main picture.
 pub fn detach_display(display: String, label: String, private_intent: bool) {
     open_display(display, DisplayOpen::Menu { label, private: private_intent });
 }
@@ -1394,6 +1395,8 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
                 dpi_percent: 150, dpi_min_percent: 100, dpi_max_percent: 300, dpi_two_step: false,
                 protected: false,
                 is_privacy_auto: false,
+                physical_off: false,
+                can_physical_off: false,
             },
             crate::proto::MonitorDesc {
                 name: "DISPLAY2".into(),
@@ -1411,6 +1414,8 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
                 dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300, dpi_two_step: false,
                 protected: false,
                 is_privacy_auto: false,
+                physical_off: false,
+                can_physical_off: false,
             },
         ]
     };
@@ -1521,6 +1526,8 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
                         dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 300, dpi_two_step: false,
                         protected: false,
                         is_privacy_auto: false,
+                        physical_off: false,
+                        can_physical_off: false,
                     });
                     idx = mons.len() - 1;
                     window::set_no_display(false);

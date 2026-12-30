@@ -310,6 +310,15 @@ final class RcBridge {
     }
 
     func closeVirtualDisplay(_ id: String) { dispatch(["op": "close_virtual_display", "id": id]) }
+    func setVirtualMain(_ on: Bool, width: Int, height: Int, hz: Int) {
+        dispatch([
+            "op": "set_virtual_main",
+            "on": on,
+            "width": Self.clampU16(width),
+            "height": Self.clampU16(height),
+            "hz": Self.clampU16(hz),
+        ])
+    }
     func installVirtualDisplayDriver() { dispatch(["op": "install_virtual_display_driver"]) }
     func setPrivacyScreen(_ on: Bool) { dispatch(["op": "set_privacy_screen", "on": on]) }
     func setAutoPrivacy(id: String, on: Bool) {

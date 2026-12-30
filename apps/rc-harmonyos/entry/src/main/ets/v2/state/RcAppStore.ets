@@ -371,6 +371,8 @@ function parseMonitorsPayload(rawJson: string): MonitorInfo[] {
       slot: Math.trunc(readNumber(m, 'slot', 0)),
       dpiPercent: Math.trunc(readNumber(m, 'dpi_percent', 0)),
       dpiSteps,
+      physicalOff: readBool(m, 'physical_off', false),
+      canPhysicalOff: readBool(m, 'can_physical_off', false),
     }));
   }
   return monitors;
@@ -2351,6 +2353,19 @@ export class RcAppStore {
 
   closeVirtualDisplay(id: string): void {
     dispatchControl({ 'op': 'close_virtual_display', 'id': id });
+  }
+
+  /** The virtual displays as the whole desktop, or next to the physical ones. */
+  setVirtualMain(on: boolean): void {
+    this.vdisplayError = null;
+    dispatchControl({
+      'op': 'set_virtual_main',
+      'on': on,
+      'width': this.phoneSpec.width,
+      'height': this.phoneSpec.height,
+      'hz': this.phoneSpec.hz,
+    });
+    this.showToast(Texts.displayVdRoleSwitching(windowEnv.isChinese));
   }
 
   installVirtualDisplayDriver(): void {

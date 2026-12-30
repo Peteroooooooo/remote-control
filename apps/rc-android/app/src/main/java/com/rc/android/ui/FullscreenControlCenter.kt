@@ -367,6 +367,7 @@ internal fun FullscreenControlCenterPopover(
     onSelectMonitor: (Int) -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
+    onSetVirtualMain: (Boolean) -> Unit,
     onSetMonitorDpi: (String, Int) -> Unit,
     onToggleRememberMonitorDpi: () -> Unit,
     onUpdateQuality: ((QualityPrefs) -> QualityPrefs) -> Unit,
@@ -663,6 +664,7 @@ internal fun FullscreenControlCenterPopover(
                                 onClose = onClose,
                                 onSelectMonitor = onSelectMonitor,
                                 onCloseVirtualDisplay = onCloseVirtualDisplay,
+                                onSetVirtualMain = onSetVirtualMain,
                                 onOpenCreateVirtualDisplay = onOpenCreateVirtualDisplay,
                             )
 
@@ -2869,6 +2871,7 @@ private fun ControlCenterDisplayPage(
     onClose: () -> Unit,
     onSelectMonitor: (Int) -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
+    onSetVirtualMain: (Boolean) -> Unit,
     onSetMonitorDpi: (String, Int) -> Unit,
     onToggleRememberMonitorDpi: () -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
@@ -3109,6 +3112,28 @@ private fun ControlCenterDisplayPage(
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    if (monitors.any { it.canPhysicalOff }) {
+                        val physicalOff = monitors.any { it.physicalOff }
+                        CcCardHeader(title = MobileUiStrings.displayVdRole(zh))
+                        P2SegmentedBar(
+                            options = listOf(
+                                0 to MobileUiStrings.displayVdRoleSecond(zh),
+                                1 to MobileUiStrings.displayVdRoleMain(zh),
+                            ),
+                            selectedValue = if (physicalOff) 1 else 0,
+                            onSelect = { v -> onSetVirtualMain(v == 1) },
+                        )
+                        Text(
+                            text = if (physicalOff) {
+                                MobileUiStrings.displayVdRoleMainHint(zh)
+                            } else {
+                                MobileUiStrings.displayVdRoleSecondHint(zh)
+                            },
+                            color = CcText3,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                        )
+                    }
                     if (state.dpiMonitor != null) {
                         MonitorDpiRow(
                             state = state,

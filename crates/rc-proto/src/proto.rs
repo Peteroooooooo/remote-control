@@ -659,6 +659,8 @@ pub const DPI_SCALE_STEPS: &[u16] = &[100, 125, 150, 175, 200, 225, 250, 300, 35
 
 const MONITOR_FLAG_PRIVACY_AUTO: u8 = 1 << 0;
 const MONITOR_FLAG_DPI_TWO_STEP: u8 = 1 << 1;
+const MONITOR_FLAG_PHYSICAL_OFF: u8 = 1 << 2;
+const MONITOR_FLAG_CAN_PHYSICAL_OFF: u8 = 1 << 3;
 
 /// Valid scale steps for `m`, or empty when scaling is unavailable.
 pub fn dpi_steps_for(m: &MonitorDesc) -> &'static [u16] {
@@ -670,6 +672,14 @@ pub fn dpi_steps_for(m: &MonitorDesc) -> &'static [u16] {
     }
     let steps = DPI_SCALE_STEPS;
     &steps[steps.partition_point(|&d| d < m.dpi_min_percent)..steps.partition_point(|&d| d <= m.dpi_max_percent)]
+}
+
+/// The scale a new virtual display on a Mac starts with: 200% draws with every
+/// pixel at half the points, so a tablet-sized 3000x2000 is a readable 1500x1000
+/// desktop. Where that would leave less than 1280x800 points it stays at 100%.
+pub fn mac_default_dpi(width: u16, height: u16) -> u16 {
+    let fits = width.max(height) >= 2560 && width.min(height) >= 1600;
+    if fits && width.is_multiple_of(2) && height.is_multiple_of(2) { 200 } else { 100 }
 }
 
 /// One of the host's displays, as placed on its virtual desktop.
@@ -704,6 +714,12 @@ pub struct MonitorDesc {
     pub protected: bool,
     /// True for the auto-created privacy display (slot 0), which does not count toward the normal limit.
     pub is_privacy_auto: bool,
+    /// The host's physical displays are switched off (`SetVirtualMain`): its
+    /// virtual displays are the whole desktop. The same on every entry.
+    pub physical_off: bool,
+    /// This session may send `SetVirtualMain`. The same on every entry; older
+    /// hosts never set it, and they close the session on a message they do not know.
+    pub can_physical_off: bool,
 }
 
 /// One visible top-level window running on the host desktop.
@@ -901,6 +917,11 @@ pub enum Msg {
     OpenFileTransferDir,
     /// Host -> viewer: informational or rejection notice unrelated to virtual display operations.
     HostNotice { message: String },
+    /// Viewer -> host: `on` makes the virtual displays the whole desktop (the
+    /// physical ones are switched off and every window moves over); off brings
+    /// the physical displays back and leaves the virtual ones next to them.
+    /// Only to hosts that say `MonitorDesc::can_physical_off`.
+    SetVirtualMain { on: bool },
 }
 
 pub const UNLOCK_OK: u8 = 0;
@@ -1274,6 +1295,7 @@ impl Msg {
             Msg::ImeProbe { .. } => 102,
             Msg::OpenFileTransferDir => 103,
             Msg::HostNotice { .. } => 104,
+            Msg::SetVirtualMain { .. } => 105,
         }
     }
 
@@ -1466,7 +1488,9 @@ impl Msg {
                         .u16(m.dpi_max_percent)
                         .u8(m.protected as u8)
                         .u8((if m.is_privacy_auto { MONITOR_FLAG_PRIVACY_AUTO } else { 0 })
-                            | (if m.dpi_two_step { MONITOR_FLAG_DPI_TWO_STEP } else { 0 }));
+                            | (if m.dpi_two_step { MONITOR_FLAG_DPI_TWO_STEP } else { 0 })
+                            | (if m.physical_off { MONITOR_FLAG_PHYSICAL_OFF } else { 0 })
+                            | (if m.can_physical_off { MONITOR_FLAG_CAN_PHYSICAL_OFF } else { 0 }));
                 }
             }
             Msg::SelectMonitor { index } | Msg::Hint { what: index } => {
@@ -1502,6 +1526,9 @@ impl Msg {
             }
             Msg::VirtualDisplayClose { id } => {
                 w.str(id);
+            }
+            Msg::SetVirtualMain { on } => {
+                w.u8(*on as u8);
             }
             Msg::VirtualDisplayDriverStatus { status, error } => {
                 w.u8(*status).long_str(error);
@@ -1757,8 +1784,11 @@ impl Msg {
                     let (protected, flags) = (r.u8()? != 0, r.u8()?);
                     let is_privacy_auto = flags & MONITOR_FLAG_PRIVACY_AUTO != 0;
                     let dpi_two_step = flags & MONITOR_FLAG_DPI_TWO_STEP != 0;
+                    let physical_off = flags & MONITOR_FLAG_PHYSICAL_OFF != 0;
+                    let can_physical_off = flags & MONITOR_FLAG_CAN_PHYSICAL_OFF != 0;
                     list.push(MonitorDesc { name, id, x, y, width, height, primary, rotation, hz, is_virtual, kind, slot,
-                        dpi_percent, dpi_min_percent, dpi_max_percent, dpi_two_step, protected, is_privacy_auto });
+                        dpi_percent, dpi_min_percent, dpi_max_percent, dpi_two_step, protected, is_privacy_auto,
+                        physical_off, can_physical_off });
                 }
                 Msg::Monitors { list, current }
             }
@@ -1881,6 +1911,7 @@ impl Msg {
             }
             103 => Msg::OpenFileTransferDir,
             104 => Msg::HostNotice { message: r.long_str()? },
+            105 => Msg::SetVirtualMain { on: r.u8()? != 0 },
             t => bail!("unknown message type {t}"),
         })
     }
@@ -1889,6 +1920,16 @@ impl Msg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_mac_virtual_display_is_hidpi_only_with_room_for_a_desktop() {
+        for (size, dpi) in [
+            ((3000, 2000), 200), ((2000, 3000), 200), ((3840, 2160), 200), ((2560, 1600), 200),
+            ((2560, 1440), 100), ((2400, 1080), 100), ((1920, 1080), 100), ((3001, 2000), 100),
+        ] {
+            assert_eq!(mac_default_dpi(size.0, size.1), dpi, "{size:?}");
+        }
+    }
 
     #[test]
     fn clipboard_sync_wire_contract() {
@@ -2120,9 +2161,9 @@ mod tests {
             Msg::MeetRefuse { reason: 3 },
             Msg::Monitors {
                 list: vec![
-                    MonitorDesc { name: r"\\.\DISPLAY2".into(), id: r"\\.\DISPLAY2".into(), x: -1080, y: -200, width: 1080, height: 1920, primary: false, rotation: 90, hz: 60, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0, dpi_percent: 150, dpi_min_percent: 100, dpi_max_percent: 225, dpi_two_step: false, protected: false, is_privacy_auto: false },
-                    MonitorDesc { name: r"\\.\DISPLAY1".into(), id: r"\\.\DISPLAY1".into(), x: 0, y: 0, width: 2560, height: 1440, primary: true, rotation: 0, hz: 144, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0, dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 500, dpi_two_step: false, protected: false, is_privacy_auto: false },
-                    MonitorDesc { name: r"\\.\DISPLAY5".into(), id: "uuid-1".into(), x: 2560, y: 0, width: 2400, height: 1080, primary: false, rotation: 0, hz: 120, is_virtual: true, kind: VDISP_KIND_TEMP, slot: 1, dpi_percent: 200, dpi_min_percent: 100, dpi_max_percent: 200, dpi_two_step: true, protected: true, is_privacy_auto: true },
+                    MonitorDesc { name: r"\\.\DISPLAY2".into(), id: r"\\.\DISPLAY2".into(), x: -1080, y: -200, width: 1080, height: 1920, primary: false, rotation: 90, hz: 60, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0, dpi_percent: 150, dpi_min_percent: 100, dpi_max_percent: 225, dpi_two_step: false, protected: false, is_privacy_auto: false, physical_off: false, can_physical_off: true },
+                    MonitorDesc { name: r"\\.\DISPLAY1".into(), id: r"\\.\DISPLAY1".into(), x: 0, y: 0, width: 2560, height: 1440, primary: true, rotation: 0, hz: 144, is_virtual: false, kind: VDISP_KIND_NONE, slot: 0, dpi_percent: 100, dpi_min_percent: 100, dpi_max_percent: 500, dpi_two_step: false, protected: false, is_privacy_auto: false, physical_off: false, can_physical_off: true },
+                    MonitorDesc { name: r"\\.\DISPLAY5".into(), id: "uuid-1".into(), x: 2560, y: 0, width: 2400, height: 1080, primary: false, rotation: 0, hz: 120, is_virtual: true, kind: VDISP_KIND_TEMP, slot: 1, dpi_percent: 200, dpi_min_percent: 100, dpi_max_percent: 200, dpi_two_step: true, protected: true, is_privacy_auto: true, physical_off: true, can_physical_off: false },
                 ],
                 current: 1,
             },
@@ -2221,6 +2262,8 @@ mod tests {
             Msg::GamepadDriverStatus { status: GDRIVER_FAILED, error: "ViGEmBus missing".into() },
             Msg::OpenFileTransferDir,
             Msg::HostNotice { message: "View only: no control".into() },
+            Msg::SetVirtualMain { on: true },
+            Msg::SetVirtualMain { on: false },
         ];
         for m in all {
             let e = m.encode();

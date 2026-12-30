@@ -672,6 +672,18 @@ fn display_items(
         }
         VdispSectionAction::Hidden => {}
     }
+    for c in viewer_menu::vdisp_role_choices(&look.monitor_list, look.input, detached) {
+        items.push(CascadeItem::Row {
+            id: format!("vdisp_main_{}", c.main),
+            label: c.label.into(),
+            subtitle: Some(c.subtitle.into()),
+            hint: None,
+            icon: Some(if c.main { ActionIconKind::VirtualDisplay } else { ActionIconKind::Display }),
+            checked: c.checked,
+            disabled: c.checked,
+            action: CascadeAction::Mon(MonAction::VirtualMain(c.main)),
+        });
+    }
     if restore.visible {
         items.push(CascadeItem::Row {
             id: "vdisp_restore".into(),
@@ -1257,6 +1269,7 @@ fn is_checkable_action(action: &CascadeAction) -> bool {
                     | MonAction::SetMonitorDpi(..)
                     | MonAction::ToggleRememberMonitorDpi
                     | MonAction::ToggleRememberVdisplays
+                    | MonAction::VirtualMain(_)
                     | MonAction::MoreGameMouse
                     | MonAction::SetPrivacyMode(..)
                     | MonAction::TogglePrivacy

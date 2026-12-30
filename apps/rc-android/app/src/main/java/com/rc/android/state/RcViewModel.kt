@@ -1845,6 +1845,16 @@ class RcViewModel : ViewModel(), NativeCallback {
         ioExecutor.execute { RcNative.closeVirtualDisplay(id) }
     }
 
+    /** The virtual displays as the whole desktop, or next to the physical ones. */
+    fun setVirtualMain(on: Boolean) {
+        val st = _ui.value
+        if (st.monitors.none { it.canPhysicalOff } || st.monitors.any { it.physicalOff } == on) return
+        _ui.update { it.copy(vdisplayError = null) }
+        val spec = st.phoneSpec
+        ioExecutor.execute { RcNative.setVirtualMain(on, spec.width, spec.height, spec.hz) }
+        showToast(MobileUiStrings.displayVdRoleSwitching(st.appLanguage.usesChinese()))
+    }
+
     fun installVirtualDisplayDriver() {
         if (_ui.value.hostMac) return
         _ui.update { it.copy(vdisplayError = null) }
@@ -2899,6 +2909,8 @@ class RcViewModel : ViewModel(), NativeCallback {
                     dpiSteps = o.optJSONArray("dpi_steps")?.let { steps ->
                         List(steps.length()) { steps.getInt(it) }
                     }.orEmpty(),
+                    physicalOff = o.optBoolean("physical_off", false),
+                    canPhysicalOff = o.optBoolean("can_physical_off", false),
                 ),
             )
         }

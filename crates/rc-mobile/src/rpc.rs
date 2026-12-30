@@ -350,6 +350,13 @@ enum Command {
     CloseVirtualDisplay {
         id: String,
     },
+    /// The size is this screen's, for the display that is created when there is none.
+    SetVirtualMain {
+        on: bool,
+        width: u16,
+        height: u16,
+        hz: u16,
+    },
     InstallVirtualDisplayDriver {},
     InstallGamepadDriver {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -605,6 +612,7 @@ pub fn dispatch_json(engine: &Engine, req_json: &str) -> String {
             is_auto_kind,
         ),
         Command::CloseVirtualDisplay { id } => engine.close_virtual_display(&id),
+        Command::SetVirtualMain { on, width, height, hz } => engine.set_virtual_main(on, width, height, hz),
         Command::InstallVirtualDisplayDriver {} => engine.install_virtual_display_driver(),
         Command::InstallGamepadDriver { token } => match token {
             Some(t) if t != 0 => engine.install_session_gamepad_driver(t),
@@ -758,6 +766,7 @@ mod tests {
                 }),
             ),
             (&[], json!({"op":"close_virtual_display","id":"v1"})),
+            (&[], json!({"op":"set_virtual_main","on":true,"width":3000,"height":2000,"hz":120})),
             (&[], json!({"op":"install_virtual_display_driver"})),
             (&["token"], json!({"op":"install_gamepad_driver","token":7})),
             (&[], json!({"op":"set_privacy_screen","on":true})),

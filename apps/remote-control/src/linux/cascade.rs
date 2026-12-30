@@ -50,6 +50,7 @@ pub(super) enum CascadeAction {
     OpenDisplayCreate,
     InstallDriver,
     ToggleRememberVdisplays,
+    VirtualMain(bool),
     SetMonitorDpi(String, u16),
     ToggleRememberMonitorDpi,
     PullWindow(u64),
@@ -1015,6 +1016,9 @@ fn build_display_menu(closing_vdisp: &std::collections::HashSet<String>) -> Vec<
         }
         VdispSectionAction::Hidden => {}
     }
+    for c in viewer_menu::vdisp_role_choices(&list, input, detached) {
+        items.push(CascadeItem::check(c.label, c.checked, CascadeAction::VirtualMain(c.main)).sub_str(c.subtitle).disabled(c.checked));
+    }
     if restore.visible {
         items.push(
             CascadeItem::check(tr("连接此电脑时恢复虚拟屏", "Restore virtual displays"), restore.checked, CascadeAction::ToggleRememberVdisplays)
@@ -1317,6 +1321,10 @@ pub(super) fn execute_action(
         }
         CascadeAction::OpenDisplayCreate => tb.open_custom_vdisp_create(),
         CascadeAction::InstallDriver => viewer_actions::install_vdisplay_driver(),
+        CascadeAction::VirtualMain(on) => {
+            viewer_actions::set_virtual_main(on);
+            tb.set_popup(None);
+        }
         CascadeAction::ToggleRememberVdisplays => {
             window::toggle_remember_vdisplays();
         }

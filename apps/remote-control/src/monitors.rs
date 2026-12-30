@@ -654,6 +654,8 @@ fn enumerate_outputs(vlist: &[crate::vdisplay::VirtualDisplayInfo], paths: &[Act
                         dpi_two_step: false,
                         protected,
                         is_privacy_auto,
+                        physical_off: false,
+                        can_physical_off: false,
                     };
                     found.push(Found {
                         desc,
@@ -1421,6 +1423,8 @@ mod tests {
             slot: 0,
             protected: false,
             is_privacy_auto: false,
+            physical_off: false,
+            can_physical_off: false,
         }
     }
 
@@ -1441,6 +1445,8 @@ mod tests {
             slot,
             protected: false,
             is_privacy_auto: slot == 0,
+            physical_off: false,
+            can_physical_off: false,
         }
     }
 

@@ -496,6 +496,12 @@ object MobileUiStrings {
         "display.monKindTemp" -> displayMonKindTemp(zh)
         "display.monKindAuto" -> displayMonKindAuto(zh)
         "display.closeVirtualDisplay" -> displayCloseVirtualDisplay(zh)
+        "display.vdRole" -> displayVdRole(zh)
+        "display.vdRoleSecond" -> displayVdRoleSecond(zh)
+        "display.vdRoleMain" -> displayVdRoleMain(zh)
+        "display.vdRoleSecondHint" -> displayVdRoleSecondHint(zh)
+        "display.vdRoleMainHint" -> displayVdRoleMainHint(zh)
+        "display.vdRoleSwitching" -> displayVdRoleSwitching(zh)
         "security.privacyScreen" -> securityPrivacyScreen(zh)
         "security.privacyActive" -> securityPrivacyActive(zh)
         "security.privacyStarting" -> securityPrivacyStarting(zh)
@@ -1019,6 +1025,12 @@ object MobileUiStrings {
     fun displayMonKindTemp(zh: Boolean): String = if (zh) "临时" else "Temp"
     fun displayMonKindAuto(zh: Boolean): String = if (zh) "自动" else "Auto"
     fun displayCloseVirtualDisplay(zh: Boolean): String = if (zh) "关闭虚拟屏" else "Close virtual display"
+    fun displayVdRole(zh: Boolean): String = if (zh) "虚拟屏用作" else "Use Virtual Display As"
+    fun displayVdRoleSecond(zh: Boolean): String = if (zh) "副屏" else "Second Screen"
+    fun displayVdRoleMain(zh: Boolean): String = if (zh) "主屏" else "Main Screen"
+    fun displayVdRoleSecondHint(zh: Boolean): String = if (zh) "对方实体屏照常显示。选「主屏」会关闭实体屏，窗口都移到虚拟屏，断开后自动恢复。" else "Remote physical displays stay on. Main Screen turns them off and moves all windows over; they come back when you disconnect."
+    fun displayVdRoleMainHint(zh: Boolean): String = if (zh) "对方实体屏已关闭，断开连接后自动恢复。" else "Remote physical displays are off. They come back when you disconnect."
+    fun displayVdRoleSwitching(zh: Boolean): String = if (zh) "正在切换显示器…" else "Switching displays…"
     fun securityPrivacyScreen(zh: Boolean): String = if (zh) "隐私屏" else "Privacy Screen"
     fun securityPrivacyActive(zh: Boolean): String = if (zh) "隐私屏已开启" else "Privacy screen on"
     fun securityPrivacyStarting(zh: Boolean): String = if (zh) "正在开启…" else "Turning on…"

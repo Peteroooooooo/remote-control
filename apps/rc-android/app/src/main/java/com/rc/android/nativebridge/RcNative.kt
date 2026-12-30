@@ -238,6 +238,12 @@ object RcNative {
         put("is_auto_kind", isAutoKind)
     }
     fun closeVirtualDisplay(id: String) = command("close_virtual_display") { put("id", id) }
+    fun setVirtualMain(on: Boolean, width: Int, height: Int, hz: Int) = command("set_virtual_main") {
+        put("on", on)
+        put("width", width.coerceIn(0, 65535))
+        put("height", height.coerceIn(0, 65535))
+        put("hz", hz.coerceIn(0, 65535))
+    }
     fun installVirtualDisplayDriver() = command("install_virtual_display_driver")
     fun installGamepadDriver() = command("install_gamepad_driver")
     fun setPrivacyScreen(on: Boolean) = command("set_privacy_screen") { put("on", on) }

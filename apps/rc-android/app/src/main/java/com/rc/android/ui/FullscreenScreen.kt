@@ -365,6 +365,7 @@ fun FullscreenScreen(
     onSelectMonitor: (Int) -> Unit,
     onOpenCreateVirtualDisplay: () -> Unit,
     onCloseVirtualDisplay: (String) -> Unit,
+    onSetVirtualMain: (Boolean) -> Unit,
     onSetMonitorDpi: (String, Int) -> Unit,
     onToggleRememberMonitorDpi: () -> Unit = {},
     onInstallVirtualDisplayDriver: () -> Unit,
@@ -2468,6 +2469,7 @@ fun FullscreenScreen(
                     onOpenCreateVirtualDisplay()
                 },
                 onCloseVirtualDisplay = onCloseVirtualDisplay,
+                onSetVirtualMain = onSetVirtualMain,
                 onSetMonitorDpi = onSetMonitorDpi,
                 onToggleRememberMonitorDpi = onToggleRememberMonitorDpi,
                 onUpdateQuality = onUpdateQuality,

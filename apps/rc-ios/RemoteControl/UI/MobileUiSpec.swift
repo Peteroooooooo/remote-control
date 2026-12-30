@@ -499,6 +499,12 @@ enum MobileUiStrings {
         case "display.monKindTemp": return displayMonKindTemp(isChinese: isChinese)
         case "display.monKindAuto": return displayMonKindAuto(isChinese: isChinese)
         case "display.closeVirtualDisplay": return displayCloseVirtualDisplay(isChinese: isChinese)
+        case "display.vdRole": return displayVdRole(isChinese: isChinese)
+        case "display.vdRoleSecond": return displayVdRoleSecond(isChinese: isChinese)
+        case "display.vdRoleMain": return displayVdRoleMain(isChinese: isChinese)
+        case "display.vdRoleSecondHint": return displayVdRoleSecondHint(isChinese: isChinese)
+        case "display.vdRoleMainHint": return displayVdRoleMainHint(isChinese: isChinese)
+        case "display.vdRoleSwitching": return displayVdRoleSwitching(isChinese: isChinese)
         case "security.privacyScreen": return securityPrivacyScreen(isChinese: isChinese)
         case "security.privacyActive": return securityPrivacyActive(isChinese: isChinese)
         case "security.privacyStarting": return securityPrivacyStarting(isChinese: isChinese)
@@ -1022,6 +1028,12 @@ enum MobileUiStrings {
     static func displayMonKindTemp(isChinese: Bool) -> String { isChinese ? "临时" : "Temp" }
     static func displayMonKindAuto(isChinese: Bool) -> String { isChinese ? "自动" : "Auto" }
     static func displayCloseVirtualDisplay(isChinese: Bool) -> String { isChinese ? "关闭虚拟屏" : "Close virtual display" }
+    static func displayVdRole(isChinese: Bool) -> String { isChinese ? "虚拟屏用作" : "Use Virtual Display As" }
+    static func displayVdRoleSecond(isChinese: Bool) -> String { isChinese ? "副屏" : "Second Screen" }
+    static func displayVdRoleMain(isChinese: Bool) -> String { isChinese ? "主屏" : "Main Screen" }
+    static func displayVdRoleSecondHint(isChinese: Bool) -> String { isChinese ? "对方实体屏照常显示。选「主屏」会关闭实体屏，窗口都移到虚拟屏，断开后自动恢复。" : "Remote physical displays stay on. Main Screen turns them off and moves all windows over; they come back when you disconnect." }
+    static func displayVdRoleMainHint(isChinese: Bool) -> String { isChinese ? "对方实体屏已关闭，断开连接后自动恢复。" : "Remote physical displays are off. They come back when you disconnect." }
+    static func displayVdRoleSwitching(isChinese: Bool) -> String { isChinese ? "正在切换显示器…" : "Switching displays…" }
     static func securityPrivacyScreen(isChinese: Bool) -> String { isChinese ? "隐私屏" : "Privacy Screen" }
     static func securityPrivacyActive(isChinese: Bool) -> String { isChinese ? "隐私屏已开启" : "Privacy screen on" }
     static func securityPrivacyStarting(isChinese: Bool) -> String { isChinese ? "正在开启…" : "Turning on…" }
