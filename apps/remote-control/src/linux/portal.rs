@@ -24,15 +24,26 @@ use crate::{host::Input, input::{Event, translate}};
 
 /// A portal token is single-use, scoped to one kind of local grant. It is not
 /// remote-device authentication and never skips the app's per-session prompt.
-struct Restore(PathBuf);
+struct Restore {
+    path: PathBuf,
+    persist: bool,
+}
 
 impl Restore {
     fn new(scope: &str) -> Self {
-        Self(crate::service::user_data_dir().join(format!("portal-{scope}.token")))
+        Self {
+            path: crate::service::user_data_dir().join(format!("portal-{scope}.token")),
+            persist: !crate::vdisplay_driver::is_elevated(),
+        }
+    }
+
+    fn persist_mode(&self) -> PersistMode {
+        if self.persist { PersistMode::ExplicitlyRevoked } else { PersistMode::DoNot }
     }
 
     fn metadata(&self) -> Result<Option<fs::Metadata>> {
-        let meta = match fs::symlink_metadata(&self.0) {
+        if !self.persist { return Ok(None); }
+        let meta = match fs::symlink_metadata(&self.path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -45,7 +56,7 @@ impl Restore {
     fn discard(&self, expected: &fs::Metadata) -> Result<()> {
         if let Some(current) = self.metadata()? {
             ensure!((expected.dev(), expected.ino()) == (current.dev(), current.ino()), "portal token changed");
-            fs::remove_file(&self.0)?;
+            fs::remove_file(&self.path)?;
         }
         Ok(())
     }
@@ -61,7 +72,7 @@ impl Restore {
         let mut token = None;
         if meta.mode() & 0o7777 == 0o600 && (1..=4096).contains(&meta.len()) {
             let file = fs::OpenOptions::new().read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&self.0)?;
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&self.path)?;
             let opened = file.metadata()?;
             ensure!((meta.dev(), meta.ino()) == (opened.dev(), opened.ino()) && opened.mode() == meta.mode(),
                 "portal token changed");
@@ -79,14 +90,15 @@ impl Restore {
     }
 
     fn replace(&self, previous: Option<&fs::Metadata>, new: Option<&str>) -> Result<()> {
+        if !self.persist { return Ok(()); }
         let Some(value) = new.filter(|s| Self::valid(s)) else {
             if let Some(meta) = previous {
                 self.discard(meta)?;
             }
             return Ok(());
         };
-        if let Some(dir) = self.0.parent() { fs::create_dir_all(dir)?; }
-        let tmp = self.0.with_extension(format!("token.tmp.{}", std::process::id()));
+        if let Some(dir) = self.path.parent() { fs::create_dir_all(dir)?; }
+        let tmp = self.path.with_extension(format!("token.tmp.{}", std::process::id()));
         let _ = fs::remove_file(&tmp);
         let mut f = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&tmp)?;
         if let Err(e) = f.write_all(value.as_bytes()) {
@@ -94,7 +106,7 @@ impl Restore {
             return Err(e.into());
         }
         drop(f);
-        if let Err(e) = fs::rename(&tmp, &self.0) {
+        if let Err(e) = fs::rename(&tmp, &self.path) {
             let _ = fs::remove_file(&tmp);
             return Err(e.into());
         }
@@ -177,22 +189,16 @@ pub(super) async fn share(job: &mut Job, control: bool, login: &Login) -> Result
         let restore = Restore::new("view");
         let session = cast.create_session(Default::default()).await?;
         return authorized(&session, &restore, login, stop, async {
-            let persist_restore = unsafe { libc::geteuid() != 0 };
             let mut options = sources(&cast).await?;
             let prev = if cast.version() >= 4 {
-                if persist_restore {
-                    let saved = restore.read()?;
-                    options = options.set_persist_mode(PersistMode::ExplicitlyRevoked)
-                        .set_restore_token(saved.as_ref().map(|(t, _)| t.as_str()));
-                    saved.map(|(_, m)| m)
-                } else {
-                    options = options.set_persist_mode(PersistMode::DoNot);
-                    None
-                }
+                let saved = restore.read()?;
+                options = options.set_persist_mode(restore.persist_mode())
+                    .set_restore_token(saved.as_ref().map(|(t, _)| t.as_str()));
+                saved.map(|(_, m)| m)
             } else { None };
             cast.select_sources(&session, options).await?.response()?;
             let grant = cast.start(&session, None, Default::default()).await?.response()?;
-            if cast.version() >= 4 && persist_restore { restore.replace(prev.as_ref(), grant.restore_token())?; }
+            if cast.version() >= 4 { restore.replace(prev.as_ref(), grant.restore_token())?; }
             let stream = one(grant.streams())?;
             let (fd, active) = tokio::try_join!(
                 async { cast.open_pipe_wire_remote(&session, Default::default()).await.map_err(anyhow::Error::from) },
@@ -606,20 +612,13 @@ async fn negotiate_control_session(
     restore: &Restore,
     clip: &mut Option<Clipboard>,
 ) -> Result<SelectedDevices> {
-    let persist_restore = unsafe { libc::geteuid() != 0 };
     let devices = DeviceType::KEYBOARD | DeviceType::POINTER;
     let mut options = SelectDevicesOptions::default().set_devices(devices);
     let prev = if desktop.version() >= 2 {
-        if persist_restore {
-            let saved = restore.read()?;
-            options = options
-                .set_persist_mode(PersistMode::ExplicitlyRevoked)
-                .set_restore_token(saved.as_ref().map(|(t, _)| t.as_str()));
-            saved.map(|(_, m)| m)
-        } else {
-            options = options.set_persist_mode(PersistMode::DoNot);
-            None
-        }
+        let saved = restore.read()?;
+        options = options.set_persist_mode(restore.persist_mode())
+            .set_restore_token(saved.as_ref().map(|(t, _)| t.as_str()));
+        saved.map(|(_, m)| m)
     } else {
         None
     };
@@ -647,7 +646,7 @@ async fn negotiate_control_session(
         *clip = None;
     }
     let grant = desktop.start(session, None, Default::default()).await?.response()?;
-    if desktop.version() >= 2 && persist_restore {
+    if desktop.version() >= 2 {
         let next = grant.devices().contains(devices).then(|| grant.restore_token()).flatten();
         restore.replace(prev.as_ref(), next)?;
     }
@@ -1385,11 +1384,12 @@ mod tests {
     fn tokens_are_optional_private_and_rotated_on_start() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("rc-portal-test-{}", std::process::id()));
         fs::create_dir(&dir)?;
-        let token = Restore(dir.join("view.token"));
+        let token = Restore { path: dir.join("view.token"), persist: true };
+        assert!(matches!(token.persist_mode(), PersistMode::ExplicitlyRevoked));
         token.replace(None, None)?;
         assert!(token.read()?.is_none());
         token.replace(None, Some("first"))?;
-        assert_eq!(fs::metadata(&token.0)?.mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&token.path)?.mode() & 0o777, 0o600);
         let (val, meta) = token.read()?.unwrap();
         assert_eq!(val, "first");
         // Rotating to a replacement overwrites atomically.
@@ -1404,25 +1404,45 @@ mod tests {
     }
 
     #[test]
+    fn non_persistent_restore_leaves_token_files_alone() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("rc-portal-nopersist-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let token = Restore { path: dir.join("view.token"), persist: false };
+        assert!(matches!(token.persist_mode(), PersistMode::DoNot));
+        token.replace(None, Some("unused"))?;
+        assert!(!token.path.try_exists()?);
+
+        fs::write(&token.path, "keep")?;
+        let meta = fs::metadata(&token.path)?;
+        assert!(token.metadata()?.is_none());
+        assert!(token.read()?.is_none());
+        token.replace(Some(&meta), Some("unused"))?;
+        token.discard(&meta)?;
+        assert_eq!(fs::read(&token.path)?, b"keep");
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn unusable_owned_state_falls_back_to_a_fresh_request() -> Result<()> {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let dir = std::env::temp_dir().join(format!("rc-portal-bad-{}", std::process::id()));
         fs::create_dir(&dir)?;
-        let token = Restore(dir.join("view.token"));
+        let token = Restore { path: dir.join("view.token"), persist: true };
         for bytes in [vec![], vec![0xff], b"bad\0token".to_vec(), vec![b'a'; 4097]] {
-            fs::write(&token.0, bytes)?;
-            fs::set_permissions(&token.0, fs::Permissions::from_mode(0o600))?;
+            fs::write(&token.path, bytes)?;
+            fs::set_permissions(&token.path, fs::Permissions::from_mode(0o600))?;
             assert!(token.read()?.is_none());
-            assert!(!token.0.exists());
+            assert!(!token.path.exists());
         }
-        fs::write(&token.0, "not-private")?;
-        fs::set_permissions(&token.0, fs::Permissions::from_mode(0o644))?;
+        fs::write(&token.path, "not-private")?;
+        fs::set_permissions(&token.path, fs::Permissions::from_mode(0o644))?;
         assert!(token.read()?.is_none());
         let unrelated = dir.join("other");
         fs::write(&unrelated, "keep")?;
-        symlink(&unrelated, &token.0)?;
+        symlink(&unrelated, &token.path)?;
         assert!(token.read().is_err());
-        assert!(token.0.is_symlink());
+        assert!(token.path.is_symlink());
         assert_eq!(fs::read(&unrelated)?, b"keep");
         fs::remove_dir_all(dir)?;
         Ok(())

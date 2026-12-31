@@ -2330,7 +2330,18 @@ fn batch_enroll_one_way_cap_and_revoke_e2e() {
 }
 #[test]
 fn terminal_and_admin_writes_require_current_owner_and_lock_policy() -> Result<()> {
-    use super::hosting::{Access, check_access};
+    use super::hosting::{Access, LinuxDesktopGrant::{RootPrompt, UserAuto, UserPrompt}, check_access, linux_desktop_grant};
+    for stored_auto in [false, true] {
+        for allow_root in [false, true] {
+            for elevated in [false, true] {
+                assert_eq!(linux_desktop_grant(false, stored_auto, elevated, allow_root), Err(net::CLOSE_NOT_MET));
+            }
+            let user = if stored_auto { UserAuto } else { UserPrompt };
+            assert_eq!(linux_desktop_grant(true, stored_auto, false, allow_root), Ok(user));
+            let root = if allow_root { Ok(RootPrompt) } else { Err(net::CLOSE_DENIED) };
+            assert_eq!(linux_desktop_grant(true, stored_auto, true, allow_root), root);
+        }
+    }
     let dir = temp_dir("terminal-permissions");
     std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n")?;
     let mut opts = test_options();
@@ -2362,17 +2373,6 @@ fn terminal_and_admin_writes_require_current_owner_and_lock_policy() -> Result<(
                 assert_eq!(check_access(&st, &removed, Access::Desktop, || false), Err(net::CLOSE_NOT_MET));
                 assert_eq!(check_access(&st, &id(96), Access::Desktop, || false), Err(net::CLOSE_NOT_MET));
             }
-            // Exercise Linux root desktop access and auto_accept suppression on all platforms/CI.
-            use crate::node::hosting::{check_linux_desktop_access, desktop_auto_accept};
-            assert_eq!(check_linux_desktop_access(false, false, false), Err(net::CLOSE_NOT_MET));
-            assert_eq!(check_linux_desktop_access(false, true, true), Err(net::CLOSE_NOT_MET));
-            assert_eq!(check_linux_desktop_access(true, false, false), Ok(()));
-            assert_eq!(check_linux_desktop_access(true, true, false), Err(net::CLOSE_DENIED));
-            assert_eq!(check_linux_desktop_access(true, true, true), Ok(()));
-            assert!(!desktop_auto_accept(true, true));
-            assert!(!desktop_auto_accept(false, true));
-            assert!(desktop_auto_accept(true, false));
-            assert!(!desktop_auto_accept(false, false));
             // AdminWrite strictly requires auto_accept on every platform.
             assert_eq!(check_access(&st, &paired, Access::AdminWrite, || true), Err(net::CLOSE_LOCKED));
             assert_eq!(check_access(&st, &removed, Access::AdminWrite, || true), Err(net::CLOSE_NOT_MET));

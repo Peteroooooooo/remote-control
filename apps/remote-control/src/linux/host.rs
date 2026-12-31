@@ -16,6 +16,7 @@ use tokio::sync::{Notify, mpsc::{self, error::TryRecvError}, watch};
 use crate::{
     i18n::tr,
     net,
+    node::LinuxDesktopGrant,
     proto::{self, Msg, Quality, VdisplayHello, VdisplaySpec, read_msg},
     sessions,
     video_tx::{OutputFence, OutputHold, VideoTx},
@@ -504,9 +505,8 @@ impl Display {
     }
 }
 
-// A saved grant must never silently extend to an administrator's desktop.
-fn sharing_permissions(root: bool, auto_accept: bool, clipboard: bool) -> (bool, bool) {
-    if root { (false, false) } else { (auto_accept, clipboard) }
+fn clipboard_allowed(grant: LinuxDesktopGrant, control: bool, backend_clipboard: bool) -> bool {
+    grant != LinuxDesktopGrant::RootPrompt && control && backend_clipboard
 }
 
 const SESSION_UNAVAILABLE: &str = "Cannot verify the local graphical session or its lock state.";
@@ -551,8 +551,7 @@ pub async fn session(
     key_path: std::path::PathBuf,
     peer: String,
     device: EndpointId,
-    trusted: bool,
-    auto_accept: bool,
+    grant: LinuxDesktopGrant,
     lock_control: bool,
 ) -> Result<()> {
     // The node registered this connection under its admission mutex. The
@@ -583,10 +582,6 @@ pub async fn session(
     };
     let conn = &lease.conn;
     ensure!(conn.close_reason().is_none(), "desktop session closed before setup");
-    if !trusted {
-        conn.close(net::CLOSE_NOT_MET.into(), b"device not paired");
-        bail!("device not paired");
-    }
     if hello.private_grant.is_some()
         || hello.caps & proto::CAN_DETACHED_DISPLAY != 0
         || !hello.restore_vdisplays.is_empty()
@@ -623,10 +618,9 @@ pub async fn session(
     let (wayland_control, wayland_clipboard) = (false, false);
     let can_control = matches!(display, Display::X11) || wayland_control;
     let control = !hello.vdisplay.read_only && can_control;
-    let root = unsafe { libc::geteuid() } == 0;
-    let (auto_accept, clipboard) = sharing_permissions(
-        root, auto_accept, control && (matches!(display, Display::X11) || wayland_clipboard),
-    );
+    let root = grant == LinuxDesktopGrant::RootPrompt;
+    let auto_accept = grant == LinuxDesktopGrant::UserAuto;
+    let clipboard = clipboard_allowed(grant, control, matches!(display, Display::X11) || wayland_clipboard);
     let allow_lock_wait = auto_accept && lock_control;
     let setup_failed = |_: &_| {
         if conn.close_reason().is_none() {
@@ -1707,10 +1701,13 @@ mod tests {
 
     #[test]
     fn root_desktop_requires_local_approval_without_clipboard() {
-        for auto in [false, true] {
-            for clipboard in [false, true] {
-                assert_eq!(sharing_permissions(true, auto, clipboard), (false, false));
-                assert_eq!(sharing_permissions(false, auto, clipboard), (auto, clipboard));
+        use LinuxDesktopGrant::{RootPrompt, UserAuto, UserPrompt};
+        for control in [false, true] {
+            for backend in [false, true] {
+                assert!(!clipboard_allowed(RootPrompt, control, backend));
+                for grant in [UserPrompt, UserAuto] {
+                    assert_eq!(clipboard_allowed(grant, control, backend), control && backend);
+                }
             }
         }
         assert_ne!(Display::Wayland.question(true, true), Display::X11.question(true, true));
