@@ -54,8 +54,15 @@ internal class GlVideoRenderer(
 
     fun start(surface: Surface, w: Int, h: Int, hz: Float) {
         stop()
-        displayHz = hz
+        displayHz = hz.coerceAtLeast(30f)
         Window(surface, w, h).also { current = it; it.begin() }
+    }
+
+    fun updateDisplayHz(hz: Float) {
+        val clamped = hz.coerceAtLeast(30f)
+        if (clamped == displayHz) return
+        displayHz = clamped
+        current?.refreshHint()
     }
 
     fun resize(w: Int, h: Int) { current?.resize(w, h) }
@@ -89,6 +96,7 @@ internal class GlVideoRenderer(
         private var pendingFrame = false
         private var explicit = true
         private var queued = false
+        private var lastSwapNs = 0L
         private val render = Runnable { queued = false; draw() }
         private val armTimer = Runnable { explicit = true; schedule() }
         private val colorTimer = Runnable { sample() }
@@ -117,7 +125,21 @@ internal class GlVideoRenderer(
 
         fun resize(w: Int, h: Int) { queue.post { vw = w.coerceAtLeast(1); vh = h.coerceAtLeast(1); explicit = true; schedule() } }
         fun redraw() { queue.post { explicit = true; schedule() } }
-        private fun schedule() { if (!queued) { queued = true; queue.post(render) } }
+        fun refreshHint() { queue.post { active = null; updatePriority() } }
+        // Draw immediately when the display queue is clear, but coalesce bursts arriving
+        // faster than one display VSync so SurfaceFlinger's FIFO BLAST queue never piles up.
+        private fun schedule() {
+            if (queued) return
+            queued = true
+            val minPeriodNs = (1_000_000_000.0 / displayHz.coerceAtLeast(30f)).toLong() - 2_000_000L
+            val elapsedNs = System.nanoTime() - lastSwapNs
+            if (lastSwapNs == 0L || elapsedNs >= minPeriodNs) {
+                queue.post(render)
+            } else {
+                val delayMs = ((minPeriodNs - elapsedNs) / 1_000_000L).coerceAtLeast(1L)
+                queue.postDelayed(render, delayMs)
+            }
+        }
 
         fun retire() {
             quit()
@@ -211,6 +233,7 @@ internal class GlVideoRenderer(
             } else gl.clear(vw, vh)
             if (Build.VERSION.SDK_INT >= 31) hint?.reportActualWorkDuration((System.nanoTime() - work).coerceAtLeast(1))
             if (!gl.swap()) return
+            lastSwapNs = System.nanoTime()
             if (latched && firstSwap) {
                 firstSwap = false
                 main.post { if (current === this) firstFrame?.invoke() }

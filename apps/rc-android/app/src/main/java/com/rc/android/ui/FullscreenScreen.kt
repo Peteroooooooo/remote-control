@@ -46,6 +46,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
@@ -336,6 +337,65 @@ internal inline fun toggleThreeFingerKeyboard(
     if (barOpen) close() else open(autoIme)
 }
 
+// Non-inline composable boundary keeps large Box subtrees in their own JVM method
+// so FullscreenScreen stays well under DEX register limits in debug (D8) builds.
+@Composable
+private fun BoxScope.FullscreenSection(content: @Composable BoxScope.() -> Unit) = content()
+
+data class FullscreenDeviceActions(
+    val onSetTouchMode: (TouchMode) -> Unit,
+    val onNativeMultiTouchChange: (Boolean) -> Unit,
+    val onSetScrollSpeedPct: (Int) -> Unit = {},
+    val onSetTrackpadSensitivityPct: (Int) -> Unit = {},
+    val onSetClipboardSyncEnabled: (Boolean) -> Unit = {},
+    val onUpdateFeedbackPrefs: ((FeedbackPrefs) -> FeedbackPrefs) -> Unit = {},
+    val onResetFeedbackPrefs: () -> Unit = {},
+    val onSetGlassTranslucency: (Int, Boolean) -> Unit = { _, _ -> },
+    val onSetGlassBlur: (Int, Boolean) -> Unit = { _, _ -> },
+    val onUpdateQuality: ((QualityPrefs) -> QualityPrefs) -> Unit,
+    val onToggleAudioEnabled: () -> Unit,
+    val onToggleHostAudioMute: () -> Unit,
+    val onSetAudioLossless: (Boolean) -> Unit,
+    val onSetAudioChannels: (Int) -> Unit,
+    val onSelectMonitor: (Int) -> Unit,
+    val onOpenCreateVirtualDisplay: () -> Unit,
+    val onCloseVirtualDisplay: (String) -> Unit,
+    val onSetVirtualMain: (Boolean) -> Unit,
+    val onSetMonitorDpi: (String, Int) -> Unit,
+    val onToggleRememberMonitorDpi: () -> Unit = {},
+    val onInstallVirtualDisplayDriver: () -> Unit,
+    val onTogglePrivacyScreen: () -> Unit = {},
+    val onToggleAutoPrivacy: () -> Unit = {},
+    val onSetPrivacyOverlay: (Boolean) -> Unit = {},
+    val onToggleLockOnDisconnect: () -> Unit = {},
+    val onUnlockNow: () -> Unit = {},
+    val onSubmitUnlockPassword: (String, Boolean) -> Unit = { _, _ -> },
+)
+
+data class FullscreenKbmBindings(
+    val profiles: List<KbmProfile> = emptyList(),
+    val pillPositions: KbmPillPositions = KbmPillPositions(),
+    val deletedProfileName: String? = null,
+    val onToggle: (Boolean) -> Unit = {},
+    val onAcknowledgeRiskNotice: () -> Unit = {},
+    val onSelectProfile: (String) -> Unit = {},
+    val onSetCameraMode: (KbmCameraMode) -> Unit = {},
+    val onSetBlankTapMode: (KbmBlankTapMode) -> Unit = {},
+    val onSetSensitivity: (Float) -> Unit = {},
+    val onSetOpacity: (Float) -> Unit = {},
+    val onSetGyroMode: (KbmGyroMode) -> Unit = {},
+    val onSetGyroSensitivity: (Float) -> Unit = {},
+    val onSavePillPos: (Boolean, KbmPillPos) -> Unit = { _, _ -> },
+    val onSaveLayout: (Boolean, List<KbmControl>) -> Unit = { _, _ -> },
+    val onCreateProfile: () -> Unit = {},
+    val onRenameProfile: (String, String) -> Unit = { _, _ -> },
+    val onDuplicateProfile: (String) -> Unit = {},
+    val onDeleteProfile: (String) -> Unit = {},
+    val onUndoDeleteProfile: () -> Unit = {},
+    val onExportShareCode: (KbmProfile) -> String = { "" },
+    val onImportShareCode: (String) -> KbmImportResult = { KbmImportResult.Error(KbmImportErrorCode.INVALID_SCHEMA) },
+)
+
 @OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
 fun FullscreenScreen(
@@ -347,34 +407,8 @@ fun FullscreenScreen(
     onReturnToHub: () -> Unit,
     onDisconnect: () -> Unit,
     onToggleOrientation: () -> Unit,
-    onSetTouchMode: (TouchMode) -> Unit,
-    onNativeMultiTouchChange: (Boolean) -> Unit,
-    onSetScrollSpeedPct: (Int) -> Unit = {},
-    onSetTrackpadSensitivityPct: (Int) -> Unit = {},
-    onSetClipboardSyncEnabled: (Boolean) -> Unit = {},
-    onUpdateFeedbackPrefs: ((FeedbackPrefs) -> FeedbackPrefs) -> Unit = {},
-    onResetFeedbackPrefs: () -> Unit = {},
-    onSetGlassTranslucency: (Int, Boolean) -> Unit = { _, _ -> },
-    onSetGlassBlur: (Int, Boolean) -> Unit = { _, _ -> },
+    deviceActions: FullscreenDeviceActions,
     onTouchFrame: (IntArray) -> Unit,
-    onUpdateQuality: ((QualityPrefs) -> QualityPrefs) -> Unit,
-    onToggleAudioEnabled: () -> Unit,
-    onToggleHostAudioMute: () -> Unit,
-    onSetAudioLossless: (Boolean) -> Unit,
-    onSetAudioChannels: (Int) -> Unit,
-    onSelectMonitor: (Int) -> Unit,
-    onOpenCreateVirtualDisplay: () -> Unit,
-    onCloseVirtualDisplay: (String) -> Unit,
-    onSetVirtualMain: (Boolean) -> Unit,
-    onSetMonitorDpi: (String, Int) -> Unit,
-    onToggleRememberMonitorDpi: () -> Unit = {},
-    onInstallVirtualDisplayDriver: () -> Unit,
-    onTogglePrivacyScreen: () -> Unit = {},
-    onToggleAutoPrivacy: () -> Unit = {},
-    onSetPrivacyOverlay: (Boolean) -> Unit = {},
-    onToggleLockOnDisconnect: () -> Unit = {},
-    onUnlockNow: () -> Unit = {},
-    onSubmitUnlockPassword: (String, Boolean) -> Unit = { _, _ -> },
     onMouseMove: (Float, Float) -> Unit,
     onMouseButton: (Int, Boolean) -> Unit,
     onImeProbe: (Float, Float) -> Long? = { _, _ -> null },
@@ -391,27 +425,7 @@ fun FullscreenScreen(
     onVirtualGamepadState: (Int, Int, Int, Int, Int, Int, Int) -> Unit = { _, _, _, _, _, _, _ -> },
     onInstallGamepadDriver: () -> Unit = {},
     onDismissGamepadDriverBanner: () -> Unit = {},
-    virtualKbmProfiles: List<KbmProfile> = emptyList(),
-    kbmPillPositions: KbmPillPositions = KbmPillPositions(),
-    deletedKbmProfileName: String? = null,
-    onToggleVirtualKbm: (Boolean) -> Unit = {},
-    onAcknowledgeKbmRiskNotice: () -> Unit = {},
-    onSelectKbmProfile: (String) -> Unit = {},
-    onSetKbmCameraMode: (KbmCameraMode) -> Unit = {},
-    onSetKbmBlankTapMode: (KbmBlankTapMode) -> Unit = {},
-    onSetKbmSensitivity: (Float) -> Unit = {},
-    onSetKbmOpacity: (Float) -> Unit = {},
-    onSetKbmGyroMode: (KbmGyroMode) -> Unit = {},
-    onSetKbmGyroSensitivity: (Float) -> Unit = {},
-    onSaveKbmPillPos: (Boolean, KbmPillPos) -> Unit = { _, _ -> },
-    onSaveKbmLayout: (Boolean, List<KbmControl>) -> Unit = { _, _ -> },
-    onCreateKbmProfile: () -> Unit = {},
-    onRenameKbmProfile: (String, String) -> Unit = { _, _ -> },
-    onDuplicateKbmProfile: (String) -> Unit = {},
-    onDeleteKbmProfile: (String) -> Unit = {},
-    onUndoDeleteKbmProfile: () -> Unit = {},
-    onExportKbmShareCode: (KbmProfile) -> String = { "" },
-    onImportKbmShareCode: (String) -> KbmImportResult = { KbmImportResult.Error(KbmImportErrorCode.INVALID_SCHEMA) },
+    kbm: FullscreenKbmBindings = FullscreenKbmBindings(),
     onSurfaceReady: (Surface) -> Unit,
     onSurfaceDestroyed: (Surface) -> Unit,
     initialInputBarOpen: Boolean = false,
@@ -569,8 +583,8 @@ fun FullscreenScreen(
     var kbTutorialVisible by remember { mutableStateOf(false) }
     var gamepadTutorialVisible by remember { mutableStateOf(false) }
     val isPortrait = config.orientation == Configuration.ORIENTATION_PORTRAIT
-    val kbmProfiles = remember(virtualKbmProfiles) {
-        virtualKbmProfiles.ifEmpty { VirtualKbmTemplates.builtinProfiles() }
+    val kbmProfiles = remember(kbm.profiles) {
+        kbm.profiles.ifEmpty { VirtualKbmTemplates.builtinProfiles() }
     }
     val activeKbmProfile = remember(kbmProfiles, state.virtualKbmActiveProfileId) {
         kbmProfiles.find { it.id == state.virtualKbmActiveProfileId } ?: kbmProfiles.first()
@@ -805,7 +819,7 @@ fun FullscreenScreen(
         onMenuExpandedChange(false)
         if (state.virtualGamepadOpen) onToggleVirtualGamepad(false)
         if (state.virtualKbmOpen) {
-            onToggleVirtualKbm(false)
+            kbm.onToggle(false)
         }
         barOpenedManually = true
         inputBarOpen = true
@@ -1758,6 +1772,7 @@ fun FullscreenScreen(
                     applyInitialWindowFocus(newSize)
                 },
         ) {
+            FullscreenSection {
             ViewportVideoSurface(
                 streamWidth = state.streamMeta.width,
                 streamHeight = state.streamMeta.height,
@@ -1878,8 +1893,8 @@ fun FullscreenScreen(
                         },
                         zh = zh,
                         isPortrait = isPortrait,
-                        pillPos = kbmPillPositions.forOrientation(isPortrait),
-                        onSavePillPos = { onSaveKbmPillPos(isPortrait, it) },
+                        pillPos = kbm.pillPositions.forOrientation(isPortrait),
+                        onSavePillPos = { kbm.onSavePillPos(isPortrait, it) },
                         capsuleAtTopCenter = capsuleAtTopCenterState.value,
                         modifier = Modifier.fillMaxSize(),
                     )
@@ -1924,8 +1939,8 @@ fun FullscreenScreen(
                             vdriverStatus = state.vdriverStatus,
                             vdriverError = state.vdriverError,
                             compact = false,
-                            onInstallDriver = onInstallVirtualDisplayDriver,
-                            onOpenCreate = onOpenCreateVirtualDisplay,
+                            onInstallDriver = deviceActions.onInstallVirtualDisplayDriver,
+                            onOpenCreate = deviceActions.onOpenCreateVirtualDisplay,
                         )
                     }
                 }
@@ -1962,7 +1977,7 @@ fun FullscreenScreen(
                         focusManager.clearFocus()
                         val s = typedSecret
                         typedSecret = ""
-                        onSubmitUnlockPassword(s, saveSecret)
+                        deviceActions.onSubmitUnlockPassword(s, saveSecret)
                     }
                 }
                 Box(
@@ -2121,7 +2136,7 @@ fun FullscreenScreen(
                             if (hasSaved) {
                                 LiquidSheetButton(
                                     text = MobileUiStrings.securityUnlockWithSavedPassword(zh),
-                                    onClick = onUnlockNow,
+                                    onClick = deviceActions.onUnlockNow,
                                     primary = true,
                                     enabled = !state.unlockBusy,
                                     busy = state.unlockBusy,
@@ -2152,6 +2167,7 @@ fun FullscreenScreen(
                     }
                 }
             }
+            }
         }
 
         val chromeAlphaState = animateFloatAsState(
@@ -2164,6 +2180,7 @@ fun FullscreenScreen(
                 .fillMaxSize()
                 .graphicsLayer { alpha = chromeAlphaState.value },
         ) {
+        FullscreenSection {
         // Optional lightweight live FPS + RTT HUD badge in Fullscreen (never intercepts touch)
         if (state.quality.showStatsHud && !kbmEditing) {
             StatsHudBadge(liveStats, Modifier.align(Alignment.TopStart), vpnActive = state.proxyVpnActive)
@@ -2202,12 +2219,12 @@ fun FullscreenScreen(
                     isPortrait = isPortrait,
                     isTesting = kbmTesting,
                     zh = zh,
-                    pillPos = kbmPillPositions.forOrientation(isPortrait),
-                    onSavePillPos = { onSaveKbmPillPos(isPortrait, it) },
+                    pillPos = kbm.pillPositions.forOrientation(isPortrait),
+                    onSavePillPos = { kbm.onSavePillPos(isPortrait, it) },
                     capsuleAtTopCenter = capsuleAtTopCenterState.value,
                     onToggleTest = { kbmTesting = !kbmTesting },
                     onDone = { controls ->
-                        onSaveKbmLayout(isPortrait, controls)
+                        kbm.onSaveLayout(isPortrait, controls)
                         kbmTesting = false
                         kbmEditing = false
                     },
@@ -2329,7 +2346,7 @@ fun FullscreenScreen(
                     onReturnToHub = onReturnToHub,
                     onSetTouchMode = { mode ->
                         stopMotion()
-                        onSetTouchMode(mode)
+                        deviceActions.onSetTouchMode(mode)
                     },
                     onShowToast = onShowToast,
                     onResetZoom = {
@@ -2402,7 +2419,7 @@ fun FullscreenScreen(
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(Color(0xFFFFD480))
                                 .clickable(enabled = !state.unlockBusy) {
-                                    if (useSavedUnlock) onUnlockNow() else unlockDialogOpen = true
+                                    if (useSavedUnlock) deviceActions.onUnlockNow() else unlockDialogOpen = true
                                 }
                                 .padding(horizontal = 10.dp, vertical = 4.dp),
                         ) {
@@ -2472,27 +2489,27 @@ fun FullscreenScreen(
                         onMenuExpandedChange(false)
                     }
                 }),
-                onSetClipboardSyncEnabled = onSetClipboardSyncEnabled,
+                onSetClipboardSyncEnabled = deviceActions.onSetClipboardSyncEnabled,
                 onNavigate = { vm.openPage(state.sessionToken, it.wire) },
                 gamepadLayout = gamepadLayout,
                 onGamepadLayoutChange = { updateGamepadLayout(it) },
                 onSelectMonitor = { idx ->
-                    onSelectMonitor(idx)
+                    deviceActions.onSelectMonitor(idx)
                 },
                 onOpenCreateVirtualDisplay = {
                     onMenuExpandedChange(false)
-                    onOpenCreateVirtualDisplay()
+                    deviceActions.onOpenCreateVirtualDisplay()
                 },
-                onCloseVirtualDisplay = onCloseVirtualDisplay,
-                onSetVirtualMain = onSetVirtualMain,
-                onSetMonitorDpi = onSetMonitorDpi,
-                onToggleRememberMonitorDpi = onToggleRememberMonitorDpi,
-                onUpdateQuality = onUpdateQuality,
-                onToggleAudioEnabled = onToggleAudioEnabled,
+                onCloseVirtualDisplay = deviceActions.onCloseVirtualDisplay,
+                onSetVirtualMain = deviceActions.onSetVirtualMain,
+                onSetMonitorDpi = deviceActions.onSetMonitorDpi,
+                onToggleRememberMonitorDpi = deviceActions.onToggleRememberMonitorDpi,
+                onUpdateQuality = deviceActions.onUpdateQuality,
+                onToggleAudioEnabled = deviceActions.onToggleAudioEnabled,
                 onEditVolume = { generation, control, stage, value -> vm.editVolume(state.sessionToken, generation, control, stage, value) },
-                onToggleHostAudioMute = onToggleHostAudioMute,
-                onSetAudioLossless = onSetAudioLossless,
-                onSetAudioChannels = onSetAudioChannels,
+                onToggleHostAudioMute = deviceActions.onToggleHostAudioMute,
+                onSetAudioLossless = deviceActions.onSetAudioLossless,
+                onSetAudioChannels = deviceActions.onSetAudioChannels,
                 onToggleVirtualGamepad = { next ->
                     if (next && inputBarOpen) {
                         inputBarOpen = false
@@ -2518,7 +2535,7 @@ fun FullscreenScreen(
                 onInstallGamepadDriver = onInstallGamepadDriver,
                 activeKbmProfile = activeKbmProfile,
                 kbmProfiles = kbmProfiles,
-                deletedKbmProfileName = deletedKbmProfileName,
+                deletedKbmProfileName = kbm.deletedProfileName,
                 onToggleVirtualKbm = { next ->
                     if (next) {
                         requestEnableVirtualKbm {
@@ -2527,21 +2544,21 @@ fun FullscreenScreen(
                                 morphImeMode = MorphImeMode.None
                                 directImeView?.hideKeyboard()
                             }
-                            onToggleVirtualKbm(true)
+                            kbm.onToggle(true)
                         }
                     } else {
-                        onToggleVirtualKbm(false)
+                        kbm.onToggle(false)
                     }
                 },
-                onSelectKbmProfile = onSelectKbmProfile,
-                onSetKbmCameraMode = onSetKbmCameraMode,
-                onSetKbmBlankTapMode = onSetKbmBlankTapMode,
-                onSetKbmSensitivity = onSetKbmSensitivity,
-                onSetKbmOpacity = onSetKbmOpacity,
+                onSelectKbmProfile = kbm.onSelectProfile,
+                onSetKbmCameraMode = kbm.onSetCameraMode,
+                onSetKbmBlankTapMode = kbm.onSetBlankTapMode,
+                onSetKbmSensitivity = kbm.onSetSensitivity,
+                onSetKbmOpacity = kbm.onSetOpacity,
                 onPreviewKbmOpacity = { kbmOpacityPreview = it },
                 hasGyroscope = gyroController.hasGyroscope,
-                onSetKbmGyroMode = onSetKbmGyroMode,
-                onSetKbmGyroSensitivity = onSetKbmGyroSensitivity,
+                onSetKbmGyroMode = kbm.onSetGyroMode,
+                onSetKbmGyroSensitivity = kbm.onSetGyroSensitivity,
                 onStartEditKbmLayout = {
                     requestEnableVirtualKbm {
                         if (inputBarOpen) {
@@ -2550,26 +2567,26 @@ fun FullscreenScreen(
                             directImeView?.hideKeyboard()
                         }
                         onMenuExpandedChange(false)
-                        onToggleVirtualKbm(true)
+                        kbm.onToggle(true)
                         kbmTesting = false
                         kbmEditing = true
                     }
                 },
-                onCreateKbmProfile = onCreateKbmProfile,
-                onRenameKbmProfile = onRenameKbmProfile,
-                onDuplicateKbmProfile = onDuplicateKbmProfile,
-                onDeleteKbmProfile = onDeleteKbmProfile,
-                onUndoDeleteKbmProfile = onUndoDeleteKbmProfile,
-                onExportKbmShareCode = onExportKbmShareCode,
-                onImportKbmShareCode = onImportKbmShareCode,
-                onTogglePrivacyScreen = onTogglePrivacyScreen,
-                onToggleAutoPrivacy = onToggleAutoPrivacy,
-                onSetPrivacyOverlay = onSetPrivacyOverlay,
-                onToggleLockOnDisconnect = onToggleLockOnDisconnect,
+                onCreateKbmProfile = kbm.onCreateProfile,
+                onRenameKbmProfile = kbm.onRenameProfile,
+                onDuplicateKbmProfile = kbm.onDuplicateProfile,
+                onDeleteKbmProfile = kbm.onDeleteProfile,
+                onUndoDeleteKbmProfile = kbm.onUndoDeleteProfile,
+                onExportKbmShareCode = kbm.onExportShareCode,
+                onImportKbmShareCode = kbm.onImportShareCode,
+                onTogglePrivacyScreen = deviceActions.onTogglePrivacyScreen,
+                onToggleAutoPrivacy = deviceActions.onToggleAutoPrivacy,
+                onSetPrivacyOverlay = deviceActions.onSetPrivacyOverlay,
+                onToggleLockOnDisconnect = deviceActions.onToggleLockOnDisconnect,
                 onUnlockNow = {
                     val hasSaved = state.activeDevice?.id?.let { state.unlockVaultMeta.containsKey(it) } == true
                     if (hasSaved && state.unlockError.isNullOrBlank()) {
-                        onUnlockNow()
+                        deviceActions.onUnlockNow()
                     } else {
                         onMenuExpandedChange(false)
                         unlockDialogOpen = true
@@ -2602,13 +2619,13 @@ fun FullscreenScreen(
                     onDisconnect()
                 },
                 edgeAutoHide = edgeAutoHide,
-                onNativeMultiTouchChange = onNativeMultiTouchChange,
-                onSetScrollSpeedPct = onSetScrollSpeedPct,
-                onSetTrackpadSensitivityPct = onSetTrackpadSensitivityPct,
-                onUpdateFeedbackPrefs = onUpdateFeedbackPrefs,
-                onResetFeedbackPrefs = onResetFeedbackPrefs,
-                onSetGlassTranslucency = onSetGlassTranslucency,
-                onSetGlassBlur = onSetGlassBlur,
+                onNativeMultiTouchChange = deviceActions.onNativeMultiTouchChange,
+                onSetScrollSpeedPct = deviceActions.onSetScrollSpeedPct,
+                onSetTrackpadSensitivityPct = deviceActions.onSetTrackpadSensitivityPct,
+                onUpdateFeedbackPrefs = deviceActions.onUpdateFeedbackPrefs,
+                onResetFeedbackPrefs = deviceActions.onResetFeedbackPrefs,
+                onSetGlassTranslucency = deviceActions.onSetGlassTranslucency,
+                onSetGlassBlur = deviceActions.onSetGlassBlur,
                 onToggleEdgeAutoHide = { next ->
                     edgeAutoHide = next
                     CapsuleLayoutStore.setEdgeAutoHide(context, next)
@@ -3389,7 +3406,7 @@ fun FullscreenScreen(
                     TextButton(
                         onClick = {
                             pendingKbmEnableAction = null
-                            onAcknowledgeKbmRiskNotice()
+                            kbm.onAcknowledgeRiskNotice()
                             riskAction()
                         },
                     ) {
@@ -3402,6 +3419,7 @@ fun FullscreenScreen(
                     }
                 },
             )
+        }
         }
         }
         }
