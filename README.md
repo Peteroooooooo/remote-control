@@ -288,6 +288,7 @@ pause
 - **自动更新（GitHub + CNB）**：Win / macOS / Android 支持应用内更新或 `remote-control update`。
 - **手动升级**：Linux 覆盖 `.deb` / `.tar.gz`；iOS 走 AltStore 或重签 `.ipa`；鸿蒙重签 `.hap`。
 - AGPL-3.0 许可证，见 [LICENSE](LICENSE)。社区交流：[QQ 群](https://qm.qq.com/q/lFZXQWzKuW) · [Telegram 群](https://t.me/+ajbWIp_ct8kwNzc0) · [LINUX DO 讨论帖](https://linux.do/t/topic/3382510)。
+- **反馈与贡献**：欢迎通过 [Issue](https://github.com/Peteroooooooo/remote-control/issues) 反馈场景、Bug 或想法；由于架构迭代快，暂不建议直接提代码 PR，详见 [CONTRIBUTING.md](.github/CONTRIBUTING.md)。
 
 ## 代码签名政策（Code signing policy）
 

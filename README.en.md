@@ -288,6 +288,7 @@ pause
 - **Auto-update (GitHub + CNB)**: Win / macOS / Android support in-app updates or `remote-control update`.
 - **Manual upgrade**: Upgrade Linux `.deb` / `.tar.gz`; update iOS via AltStore or re-sign `.ipa`; re-sign HarmonyOS `.hap`.
 - Licensed under AGPL-3.0, see [LICENSE](LICENSE). Community: [QQ Group](https://qm.qq.com/q/lFZXQWzKuW) · [Telegram](https://t.me/+ajbWIp_ct8kwNzc0) · [LINUX DO](https://linux.do/t/topic/3382510).
+- **Feedback & Contributing**: Ideas, use cases, and bug reports are welcome via [Issues](https://github.com/Peteroooooooo/remote-control/issues); direct code PRs are not recommended due to rapid iteration — see [CONTRIBUTING.md](.github/CONTRIBUTING.md).
 
 ## Code signing policy
 
