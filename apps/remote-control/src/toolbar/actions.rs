@@ -1409,7 +1409,7 @@ pub(super) enum MonEffect {
     CreateDraft(Option<(u16, u16, u16)>), CreatePreset(Option<(u16, u16, u16)>), InstallDriver,
     DismissErr, TogglePrivacy, ToggleAutoPrivacy, ToggleLockOnDisconnect,
     SetPrivacyMode(bool), ToggleRememberVdisplays, VirtualMain(bool),
-    ToggleClipboardSync, ToggleInvertScroll, ToggleSwapCtrlCmd, ToggleLocalPassthrough,
+    ToggleClipboardSync, ToggleInvertScroll, OpenKeymap, ToggleLocalPassthrough,
     GameMouse, SendSas, Unlock, Terminal, SendChord(&'static [u16]),
     FilesPick(HWND), FilesOpenDefaultDir, FilesCancel(String), FilesRetry(String),
     FilesOpenFolder(std::path::PathBuf),
@@ -1488,7 +1488,11 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
         }
         MonAction::ToggleClipboardSync => return E::ToggleClipboardSync,
         MonAction::ToggleInvertScroll => return E::ToggleInvertScroll,
-        MonAction::ToggleSwapCtrlCmd => return E::ToggleSwapCtrlCmd,
+        MonAction::OpenKeymap => {
+            st.more_menu = false;
+            st.more_guide = false;
+            return E::OpenKeymap;
+        }
         MonAction::ToggleLocalPassthrough => return E::ToggleLocalPassthrough,
         MonAction::MoreGameMouse | MonAction::MoreSendSas | MonAction::MoreUnlock | MonAction::MoreTerminal => {
             st.more_menu = false;
@@ -1624,7 +1628,10 @@ impl MonEffect {
             Self::VirtualMain(on) => viewer_actions::set_virtual_main(on),
             Self::ToggleClipboardSync => { if viewer_actions::toggle_clipboard_sync().is_none() { return false; } }
             Self::ToggleInvertScroll => { if viewer_actions::toggle_invert_scroll().is_none() { return false; } }
-            Self::ToggleSwapCtrlCmd => { if viewer_actions::toggle_swap_ctrl_cmd().is_none() { return false; } }
+            Self::OpenKeymap => {
+                if !window::input() { return false; }
+                window::open_keymap_dialog();
+            }
             Self::ToggleLocalPassthrough => {
                 if !window::input() || !window::toggle_local_passthrough_enabled() { return false; }
             }

@@ -45,6 +45,7 @@ mod detached;
 mod displays;
 pub(crate) mod game_mouse;
 mod input;
+mod keymap_dialog;
 mod notice;
 mod unlock_dialog;
 mod placement;
@@ -91,6 +92,7 @@ pub use input::{
     release_mouse_capture, release_remote_keys, remote_can_unlock, remote_locked, request_game_mouse, request_manual_unlock,
     send_chord, send_sas, set_inject_loop_guard, set_remote_lock_state,
 };
+pub use keymap_dialog::open as open_keymap_dialog;
 pub use unlock_dialog::{
     close as close_unlock_dialog, on_result as on_unlock_result, open as open_unlock_dialog,
 };
@@ -245,6 +247,7 @@ const WM_APP_GAME_MOUSE_ON: u32 = WM_APP + 14;
 const WM_APP_GAME_MOUSE_OFF: u32 = WM_APP + 15;
 const WM_APP_DOCK_CLOSE: u32 = WM_APP + 16;
 const WM_APP_HOST_NOTICE: u32 = WM_APP + 17;
+const WM_APP_KEYMAP_DIALOG: u32 = WM_APP + 18;
 
 // Shared registered-message and profile contract with the lobby tray.
 use crate::hotkeys::win as hotkey_win;
@@ -396,10 +399,12 @@ fn sync_boss_window(hwnd: HWND, hidden: bool) {
             game_mouse::manual_release(false);
             crate::toolbar::dismiss();
             unlock_dialog::hide_for_boss();
+            keymap_dialog::hide();
             crate::audio::config::set_boss_muted(true);
             unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
         } else {
             unlock_dialog::hide_for_boss();
+            keymap_dialog::hide();
             crate::audio::config::set_boss_muted(true);
         }
     } else {
@@ -712,6 +717,7 @@ fn open_existing_session_window(
             toggle_fullscreen_on_ui(hwnd);
         }
         let _ = PostMessageW(Some(hwnd), WM_APP_UNLOCK_DIALOG, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(Some(hwnd), WM_APP_KEYMAP_DIALOG, WPARAM(0), LPARAM(0));
         opening.0 = HWND::default();
         Ok(pic)
     }
@@ -756,6 +762,7 @@ pub(crate) struct ViewerUiCtx {
     pub(crate) input: input::InputUi,
     pub(crate) notice: notice::NoticeState,
     pub(crate) unlock: unlock_dialog::UnlockDialogState,
+    pub(crate) keymap: keymap_dialog::KeymapDialogState,
     pub(crate) game: game_mouse::GameMouseUi,
     pub(crate) cursor: cursor_state::CursorUi,
     pub(crate) toolbar: crate::toolbar::ToolbarUi,
@@ -769,6 +776,7 @@ impl ViewerUiCtx {
             input: input::InputUi::new(),
             notice: notice::NoticeState::new(),
             unlock: unlock_dialog::UnlockDialogState::new(),
+            keymap: keymap_dialog::KeymapDialogState::new(),
             game: game_mouse::GameMouseUi::new(),
             cursor: cursor_state::CursorUi::new(),
             toolbar: crate::toolbar::ToolbarUi::new(),
@@ -825,6 +833,7 @@ pub struct WindowInstance {
     pub(crate) tab_visible: Arc<AtomicBool>,
     pub(crate) tab_clipboard: OnceLock<crate::clipsync::TabClipboard>,
     pub(crate) unlock: unlock_dialog::UnlockState,
+    pub(crate) keymap: keymap_dialog::KeymapState,
     pub(crate) render_target: Mutex<Option<crate::view::decode::RenderTarget>>,
     lifecycle: Mutex<(Option<Result<(), String>>, bool)>,
     lifecycle_changed: std::sync::Condvar,
@@ -868,6 +877,7 @@ impl WindowInstance {
             tab_visible: Arc::new(AtomicBool::new(true)),
             tab_clipboard: OnceLock::new(),
             unlock: unlock_dialog::UnlockState::new(),
+            keymap: keymap_dialog::KeymapState::new(),
             render_target: Mutex::new(None),
             lifecycle: Default::default(),
             lifecycle_changed: Default::default(),

@@ -130,6 +130,7 @@ pub struct QualitySession {
     invert_scroll: Arc<AtomicBool>,
     clipboard_sync: Arc<AtomicBool>,
     swap_ctrl_cmd: AtomicBool,
+    keymap: Arc<Mutex<BTreeMap<u16, u16>>>,
     default_swap: bool,
     // 0: no Info yet, 1: Windows/other, 2: Mac, 3: Linux.
     host_platform: AtomicU8,
@@ -150,6 +151,7 @@ impl QualitySession {
             invert_scroll: Arc::new(AtomicBool::new(false)),
             clipboard_sync: Arc::new(AtomicBool::new(true)),
             swap_ctrl_cmd: AtomicBool::new(default_swap),
+            keymap: Arc::default(),
             default_swap,
             host_platform: AtomicU8::new(0),
             #[cfg(windows)] toolbar: Default::default(),
@@ -397,6 +399,7 @@ pub struct VdisplayPref {
     pub invert_scroll: bool,
     pub clipboard_sync: bool,
     pub swap_ctrl_cmd: Option<bool>,
+    pub keymap: BTreeMap<u16, u16>,
 }
 
 impl Default for VdisplayPref {
@@ -418,6 +421,7 @@ impl Default for VdisplayPref {
             invert_scroll: false,
             clipboard_sync: true,
             swap_ctrl_cmd: None,
+            keymap: BTreeMap::new(),
         }
     }
 }
@@ -442,6 +446,7 @@ impl QualitySession {
         self.invert_scroll.store(pref.invert_scroll, Ordering::Relaxed);
         self.clipboard_sync.store(pref.clipboard_sync, Ordering::Release);
         self.swap_ctrl_cmd.store(pref.swap_ctrl_cmd.unwrap_or(self.default_swap), Ordering::Relaxed);
+        self.keymap.lock().unwrap().clone_from(&pref.keymap);
     }
 
     pub(crate) fn update_display_pref(&self, f: impl FnOnce(&mut VdisplayPref)) -> bool {
@@ -477,6 +482,15 @@ impl QualitySession {
         self.host_mac_state().is_some_and(|mac| mac != cfg!(target_os = "macos"))
     }
 
+    pub fn keymap(&self) -> BTreeMap<u16, u16> { self.keymap.lock().unwrap().clone() }
+
+    pub fn set_keymap_entry(&self, src: u16, dst: u16) -> bool {
+        self.update_display_pref(|p| { p.keymap.insert(src, dst); })
+    }
+    pub fn remove_keymap_entry(&self, src: u16) -> bool {
+        self.update_display_pref(|p| { p.keymap.remove(&src); })
+    }
+
     fn vdisp_pref_path(&self) -> PathBuf { self.prefs.with_file_name("vdisplay-view.txt") }
 }
 
@@ -510,8 +524,9 @@ fn format_vdisp_pref_line(device: &str, p: &VdisplayPref) -> String {
     let clean_id = p.last_display_id.replace(['\t', '\r', '\n'], "");
     let remembered = format_remembered_vdisplays(&p.remembered_vdisplays);
     let dpi = serde_json::to_string(&p.monitor_dpi).expect("string keys and integer values");
+    let keymap = serde_json::to_string(&p.keymap).expect("integer keys and values");
     format!(
-        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{remembered}\t{dpi}\t{}\t{}\t{}\t{}\t{}",
+        "{device}\t{clean_id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{remembered}\t{dpi}\t{}\t{}\t{}\t{}\t{}\t{keymap}",
         p.has_auto as u8,
         p.auto_mode as u8,
         p.custom_w,
@@ -556,6 +571,7 @@ fn parse_vdisp_pref_line(line: &str) -> Option<(&str, VdisplayPref)> {
             invert_scroll: f.get(14) == Some(&"1"),
             swap_ctrl_cmd: match f.get(15) { Some(&"1") => Some(true), Some(&"0") => Some(false), _ => None },
             clipboard_sync: f.get(16).is_none_or(|s| *s != "0"),
+            keymap: f.get(17).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default(),
         },
     ))
 }
@@ -1090,7 +1106,7 @@ mod tests {
     }
 
     #[test]
-    fn input_preferences_roundtrip_as_three_trailing_columns() {
+    fn input_preferences_keep_their_columns_before_the_keymap() {
         let legacy = "peer\t\t0\t1\t1920\t1080\t60\t0\t0\t0\t\t{}\t0\t1";
         let p = parse_vdisp_pref_line(legacy).unwrap().1;
         assert!(!p.invert_scroll);
@@ -1100,10 +1116,22 @@ mod tests {
             assert!(parse_vdisp_pref_line(&old).unwrap().1.clipboard_sync);
             let pref = VdisplayPref { invert_scroll: true, swap_ctrl_cmd: swap, clipboard_sync: false, ..p.clone() };
             let line = format_vdisp_pref_line("peer", &pref);
-            assert_eq!(line, format!("{old}\t0"));
-            assert_eq!(line.split('\t').count(), 17);
+            let previous = format!("{old}\t0");
+            assert_eq!(line, format!("{previous}\t{{}}"));
+            assert_eq!(line.split('\t').count(), 18);
+            for suffix in ["", "\t", "\tnot json", "\t{\"32\":65536}"] {
+                assert_eq!(parse_vdisp_pref_line(&format!("{previous}{suffix}")).unwrap().1, pref);
+            }
             assert_eq!(parse_vdisp_pref_line(&line).unwrap().1, pref);
         }
+    }
+
+    #[test]
+    fn keymap_uses_compact_json_for_extended_scan_codes() {
+        let pref = VdisplayPref { keymap: BTreeMap::from([(0xe05b, 0x1d), (0x1d, 0xe05b)]), ..Default::default() };
+        let line = format_vdisp_pref_line("peer", &pref);
+        assert_eq!(line.split('\t').nth(17), Some(r#"{"29":57435,"57435":29}"#));
+        assert_eq!(parse_vdisp_pref_line(&line), Some(("peer", pref)));
     }
 
     #[test]
@@ -1132,9 +1160,13 @@ mod tests {
         assert!(a.set_invert_scroll(true));
         assert!(flag.load(Ordering::Relaxed));
         assert!(a.set_swap_ctrl_cmd(false));
+        assert!(a.keymap().is_empty());
+        assert!(a.set_keymap_entry(0x1d, 0x38) && a.set_keymap_entry(0xe05b, 0x1d));
         let b = QualitySession::at_with_default(path.clone(), "b", None, None, false);
         assert!(!b.invert_scroll() && !b.effective_swap_ctrl_cmd());
         let sibling = QualitySession::at_with_default(path, "a", None, None, true);
+        assert!(b.keymap().is_empty() && !sibling.keymap().is_empty());
+        assert_eq!(sibling.keymap(), BTreeMap::from([(0x1d, 0x38), (0xe05b, 0x1d)]));
         assert!(b.clipboard_sync() && !sibling.clipboard_sync());
         assert!(sibling.invert_scroll() && !sibling.effective_swap_ctrl_cmd());
         sibling.update_display_pref(|p| p.custom_w = 2560);
@@ -1142,18 +1174,24 @@ mod tests {
         assert_eq!((saved.custom_w, saved.invert_scroll, saved.swap_ctrl_cmd), (2560, true, Some(false)));
         follow_shared_for(a.clone());
         assert!(sibling.set_invert_scroll(false) && sibling.set_swap_ctrl_cmd(true));
+        assert!(sibling.set_keymap_entry(0x1d, 0xe05b) && sibling.remove_keymap_entry(0xe05b));
+        let wanted = BTreeMap::from([(0x1d, 0xe05b)]);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
-        while flag.load(Ordering::Relaxed) || !a.effective_swap_ctrl_cmd() {
+        while flag.load(Ordering::Relaxed) || !a.effective_swap_ctrl_cmd() || a.keymap() != wanted {
             assert!(std::time::Instant::now() < deadline, "sibling changes did not reach CLI session");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!((a.choice().fps, a.choice().mbps), (30, 5));
         assert!(video.try_recv().is_err(), "input changes must not renegotiate video");
         assert!(!dir.join("devices.txt").exists() && !dir.join("settings.txt").exists());
+        assert!(a.update_display_pref(|p| p.keymap.clear()));
+        assert!(a.keymap().is_empty() && read_vdisp_pref(&a.vdisp_pref_path(), "a").keymap.is_empty());
         drop(a); // Release the watched session before exercising failed writes.
         std::fs::write(sibling.vdisp_pref_path(), [0xff]).unwrap();
         assert!(!sibling.set_invert_scroll(true) && !sibling.set_swap_ctrl_cmd(false));
         assert!(!sibling.invert_scroll() && sibling.effective_swap_ctrl_cmd());
+        assert!(!sibling.update_display_pref(|p| p.keymap.clear()));
+        assert_eq!(sibling.keymap(), wanted);
         assert_eq!(std::fs::read(sibling.vdisp_pref_path()).unwrap(), [0xff]);
         std::fs::remove_dir_all(dir).unwrap();
     }

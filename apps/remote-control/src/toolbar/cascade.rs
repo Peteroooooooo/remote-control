@@ -867,7 +867,7 @@ pub(super) fn more_menu_items(look: &Look, detached: bool) -> Vec<CascadeItem> {
                 id: format!("mac_key_{i}"),
                 label: k.label().into(),
                 subtitle: None,
-                hint: Some(k.pc_hint(look.swap_ctrl_cmd).into_owned()),
+                hint: Some(k.hint_for(look.swap_ctrl_cmd, look.keymap_count > 0).into_owned()),
                 icon: None,
                 checked: false,
                 disabled: !look.input,
@@ -886,7 +886,7 @@ pub(super) fn more_menu_items(look: &Look, detached: bool) -> Vec<CascadeItem> {
             id: "more_force_quit".into(),
             label: tr("强制退出应用", "Force Quit").into(),
             subtitle: None,
-            hint: Some(mac_host::force_quit_hint(look.swap_ctrl_cmd).into()),
+            hint: Some(mac_host::force_quit_hint(look.swap_ctrl_cmd, look.keymap_count > 0).into()),
             icon: Some(ActionIconKind::ForceQuit),
             checked: false,
             disabled: !look.input,
@@ -1093,18 +1093,22 @@ pub(super) fn more_menu_items(look: &Look, detached: bool) -> Vec<CascadeItem> {
 
     // Input preferences
     items.push(CascadeItem::Separator);
-    if look.host_mac {
-        items.push(CascadeItem::Row {
-            id: "more_swap_ctrl".into(),
-            label: tr("互换 Ctrl 与 Win", "Swap Ctrl & Win").into(),
-            subtitle: None,
-            hint: None,
-            icon: Some(ActionIconKind::Keyboard),
-            checked: look.swap_ctrl_cmd,
-            disabled: !look.input,
-            action: CascadeAction::Mon(MonAction::ToggleSwapCtrlCmd),
-        });
-    }
+    items.push(CascadeItem::Row {
+        id: "more_keymap".into(),
+        label: tr("按键映射…", "Key Mapping…").into(),
+        subtitle: (look.keymap_count > 0).then(|| {
+            if is_en() {
+                format!("{} custom", look.keymap_count)
+            } else {
+                format!("已自定义 {} 项", look.keymap_count)
+            }
+        }),
+        hint: None,
+        icon: Some(ActionIconKind::Keyboard),
+        checked: false,
+        disabled: !look.input,
+        action: CascadeAction::Mon(MonAction::OpenKeymap),
+    });
     items.push(CascadeItem::Row {
         id: "more_invert_scroll".into(),
         label: tr("反转滚轮方向", "Invert Scroll Direction").into(),
@@ -1275,7 +1279,6 @@ fn is_checkable_action(action: &CascadeAction) -> bool {
                     | MonAction::TogglePrivacy
                     | MonAction::ToggleAutoPrivacy
                     | MonAction::ToggleLockOnDisconnect
-                    | MonAction::ToggleSwapCtrlCmd
                     | MonAction::ToggleInvertScroll
                     | MonAction::ToggleClipboardSync
                     | MonAction::ToggleLocalPassthrough

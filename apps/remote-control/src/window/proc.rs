@@ -272,6 +272,7 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
         WM_SETFOCUS => {
+            super::keymap_dialog::hide();
             install_hook();
             set_focused(true);
             sync_lock_keys();
@@ -640,6 +641,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         }
         super::WM_APP_REVEAL => super::reveal_on_ui(hwnd),
         super::WM_APP_UNLOCK_DIALOG => super::unlock_dialog::process_on_ui(hwnd),
+        super::WM_APP_KEYMAP_DIALOG => super::keymap_dialog::process_on_ui(hwnd),
         super::WM_APP_HOST_NOTICE => {
             if let Some(msg) = win.pending_host_notice.lock().unwrap().take() {
                 super::notice::show(
@@ -661,6 +663,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
         WM_DESTROY => {
             win.displays.cancel_dock();
             super::unlock_dialog::destroy_on_ui();
+            super::keymap_dialog::destroy_on_ui();
             if win.state.get().is_some_and(|s| s.focused.load(Ordering::Acquire)) { release_on_focus_loss(); }
             release_mouse_capture();
             game_mouse::reset("window closed");

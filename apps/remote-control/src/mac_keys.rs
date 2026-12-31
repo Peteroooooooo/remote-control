@@ -41,6 +41,10 @@ impl Shortcut {
         self.pc.into()
     }
 
+    pub fn hint_for(&self, swap_ctrl_cmd: bool, has_custom_keymap: bool) -> std::borrow::Cow<'static, str> {
+        if has_custom_keymap { self.mac.into() } else { self.pc_hint(swap_ctrl_cmd) }
+    }
+
     pub fn label(&self) -> &'static str {
         tr(self.zh, self.en)
     }
@@ -82,6 +86,16 @@ mod tests {
         assert_eq!(app.scans, &[0x1D, 0x0F]);
         assert_eq!(SHORTCUTS[2].pc_hint(false), "Ctrl+↑");
         assert_eq!(key_map_for(false)[0], ("Ctrl", "Control"));
+    }
+
+    #[test]
+    fn custom_keymaps_show_the_mac_chord_without_guessing_pc_keys() {
+        for s in SHORTCUTS {
+            for swap in [true, false] {
+                assert_eq!(s.hint_for(swap, true), s.mac);
+                assert_eq!(s.hint_for(swap, false), s.pc_hint(swap));
+            }
+        }
     }
 
     #[test]

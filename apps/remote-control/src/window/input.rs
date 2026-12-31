@@ -53,7 +53,7 @@ pub fn set_inject_loop_guard(tag: usize) {
 struct UiInputState {
     hook: Option<HHOOK>,
     router: KeyRouter,
-    mod_swap: keys::ModSwapLatch,
+    remap: crate::keymap::KeyRemapLatch,
     ordinary_remote: HashSet<u16>,
     ordinary_passthrough: HashSet<u16>,
     pending_surrogate: Option<u16>,
@@ -109,8 +109,12 @@ pub(super) fn sync_lock_keys() {
         && !crate::toolbar::has_modal_popup()
     {
         let _ = win.input.lock_keys.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
-        if let Some(s) = win.state.get() {
-            let _ = s.ctrl.send(Msg::LockKeys { valid: 0x07, mask: keys::lock_keys() });
+        let masked_out = crate::keymap::remapped_lock_mask(&crate::quality::current().keymap());
+        let valid = 0x07u8 & !masked_out;
+        if valid != 0 {
+            if let Some(s) = win.state.get() {
+                let _ = s.ctrl.send(Msg::LockKeys { valid, mask: keys::lock_keys() & valid });
+            }
         }
     }
 }
@@ -137,7 +141,7 @@ pub(super) fn clear_router() {
         ui.router.clear();
         ui.ordinary_remote.clear();
         ui.ordinary_passthrough.clear();
-        ui.mod_swap.clear();
+        ui.remap.clear();
         ui.pending_surrogate = None;
     };
 }
@@ -356,12 +360,21 @@ pub(super) fn set_focused(on: bool) {
     }
 }
 
-fn send_physical_key(scan: u16, down: bool) {
-    let quality = crate::quality::current();
-    // The Mac host already maps the wire Ctrl scan to Command by default.
-    let swap = quality.show_swap_ctrl_cmd() && !quality.effective_swap_ctrl_cmd();
-    let scan = crate::window::ui_ctx().input.events.borrow_mut().mod_swap.map(scan, down, swap);
-    send(Msg::Key { scan, down });
+fn send_physical_key(scan: u16, down: bool) -> u8 {
+    let (dst, lock_mask) = crate::window::ui_ctx()
+        .input
+        .events
+        .borrow_mut()
+        .remap
+        .key_event(scan, down, || {
+            let q = crate::quality::current();
+            // The Mac host already maps the wire Ctrl scan to Command by default.
+            (q.keymap(), q.show_swap_ctrl_cmd() && !q.effective_swap_ctrl_cmd())
+        });
+    if let Some(scan) = dst {
+        send(Msg::Key { scan, down });
+    }
+    lock_mask
 }
 
 fn send_ordinary_key(scan: u16, down: bool) {
@@ -373,16 +386,14 @@ fn send_ordinary_key(scan: u16, down: bool) {
 
 fn release_sibling_keys() {
     let ctx = crate::window::ui_ctx();
-    let held = {
+    let held_dsts = {
         let mut ui = ctx.input.events.borrow_mut();
-        let mut held = std::mem::take(&mut ui.ordinary_remote);
+        ui.ordinary_remote.clear();
         ui.ordinary_passthrough.clear();
-        held.extend(ui.router.drain_remote());
         ui.router.clear();
-        held
+        ui.remap.drain_unique_dsts()
     };
-    for scan in held { send_physical_key(scan, false); }
-    ctx.input.events.borrow_mut().mod_swap.clear();
+    for scan in held_dsts { send(Msg::Key { scan, down: false }); }
 }
 
 /// Releases held keys/buttons when this window loses focus. When focus moved to
@@ -574,7 +585,11 @@ fn replay_local_passthrough(mod_scans: &[u16], vk: u32, scan: u16) {
 fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
     let win = crate::window::current_instance();
     let native_ctx = crate::window::ui_ctx();
-    if crate::toolbar::wants_keyboard() || crate::toolbar::has_popup() || super::unlock_dialog::is_active() {
+    if crate::toolbar::wants_keyboard()
+        || crate::toolbar::has_popup()
+        || super::unlock_dialog::is_active()
+        || super::keymap_dialog::is_active()
+    {
         return false;
     }
     if kb.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0) != 0
@@ -640,10 +655,10 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
             false
         }
         Route::Remote { scan, down } => {
-            send_physical_key(scan, down);
+            let masked_out = send_physical_key(scan, down);
             // Our own keyboard must see the lock toggle too, or refocusing would undo it.
             // The hook still forwards it here, in order before the next keypad key.
-            let supported = win.local.lock_keys_supported.load(Ordering::Acquire);
+            let supported = win.local.lock_keys_supported.load(Ordering::Acquire) & !masked_out;
             !keys::LOCK_KEYS.iter().any(|&(bit, vk, _)| supported & bit != 0 && u32::from(vk.0) == kb.vkCode)
         }
         Route::Drop => true,
@@ -756,7 +771,7 @@ pub(super) fn button(pic: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
     }
 }
 
-fn event_scan(vk: u32, raw: u32, extended: bool) -> u16 {
+pub(super) fn event_scan(vk: u32, raw: u32, extended: bool) -> u16 {
     if raw == 0 {
         // Preserve full legacy mappings (including E1) when Windows omitted the scan.
         let mapped = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) } as u16;
@@ -941,6 +956,21 @@ mod tests {
             }
             super::send_physical_key(0x1D, true);
             assert_eq!(rx.try_recv().unwrap().msg, Msg::Key { scan: 0xE05B, down: true });
+            super::clear_router();
+            assert!(rx.is_empty());
+
+            // Custom keymap overrides base swap, supports multi-to-one refcount, and drains cleanly.
+            assert!(quality.set_keymap_entry(0x3A, 0x1D)); // Caps -> Cmd (wire Ctrl)
+            assert!(quality.set_keymap_entry(0x38, 0x1D)); // Left Alt -> Cmd (wire Ctrl)
+            super::send_physical_key(0x3A, true);
+            assert_eq!(rx.try_recv().unwrap().msg, Msg::Key { scan: 0x1D, down: true });
+            super::send_physical_key(0x38, true);
+            assert!(rx.try_recv().is_err(), "second source sharing dst must not duplicate down");
+            super::send_physical_key(0x3A, false);
+            assert!(rx.try_recv().is_err(), "releasing first source must keep shared dst held");
+            super::send_physical_key(0x38, false);
+            assert_eq!(rx.try_recv().unwrap().msg, Msg::Key { scan: 0x1D, down: false });
+            assert!(quality.update_display_pref(|p| p.keymap.clear()));
             super::clear_router();
             assert!(rx.is_empty());
         });
