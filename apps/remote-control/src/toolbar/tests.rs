@@ -289,6 +289,7 @@ pub(super) fn test_look() -> Look {
         invert_scroll: false,
         clipboard_sync: true,
         swap_ctrl_cmd: true,
+        keymap_count: 0,
         local_passthrough: crate::hotkeys::LocalPassthrough::EMPTY,
         local_passthrough_paused: false,
     }
@@ -535,6 +536,33 @@ fn more_cascade_mac_host_exposes_force_quit_and_privacy_without_mode() {
     let detached = more_menu_items(&look, true);
     assert!(!detached.iter().any(|it| matches!(it, CascadeItem::Submenu { id, .. } if id == "more_privacy")));
 
+    // Key Mapping entry appears in More menu (Ctrl/Win swap lives inside it, not as a separate menu row).
+    assert!(!items.iter().any(|it| matches!(it, CascadeItem::Row { id, .. } if id == "more_swap_ctrl")));
+    assert!(items.iter().any(|it| matches!(
+        it,
+        CascadeItem::Row {
+            id,
+            subtitle: None,
+            disabled: false,
+            action: CascadeAction::Mon(MonAction::OpenKeymap),
+            ..
+        } if id == "more_keymap"
+    )));
+    look.keymap_count = 2;
+    let custom_items = more_menu_items(&look, false);
+    assert!(custom_items.iter().any(|it| matches!(
+        it,
+        CascadeItem::Row { id, subtitle: Some(s), .. } if id == "more_keymap" && s.contains('2')
+    )));
+    assert!(custom_items.iter().any(|it| matches!(
+        it,
+        CascadeItem::Row { id, hint: Some(h), .. } if id == "more_force_quit" && h == "Cmd+Opt+Esc"
+    )));
+    let custom_guide = texts(&guide_layout_for_test(&look));
+    assert!(custom_guide.iter().any(|t| t.starts_with("Cmd+Opt+Esc")));
+    assert!(!custom_guide.iter().any(|t| t.contains("Ctrl+C / Ctrl+V") || t.contains("Win+C / Win+V")));
+    look.keymap_count = 0;
+
     // Unswapped Ctrl/Win updates Force Quit hint and Mac guide.
     look.swap_ctrl_cmd = false;
     let unswapped = more_menu_items(&look, false);
@@ -686,10 +714,10 @@ fn input_preference_actions_refresh_only_after_a_successful_save() {
     viewer.with(|| {
         let mut st = test_state();
         st.more_menu = true;
-        assert!(!run_mon_action(&mut st, MonAction::ToggleSwapCtrlCmd).dispatch());
+        assert!(crate::view::actions::toggle_swap_ctrl_cmd().is_none());
         quality.set_streaming((320, 240), Streaming { host_mac: true, ..Default::default() });
         assert!(run_mon_action(&mut st, MonAction::ToggleInvertScroll).dispatch());
-        assert!(run_mon_action(&mut st, MonAction::ToggleSwapCtrlCmd).dispatch());
+        assert!(crate::view::actions::toggle_swap_ctrl_cmd().is_some());
         let effect = run_mon_action(&mut st, MonAction::ToggleClipboardSync);
         assert!(quality.clipboard_sync() && clipboard_messages().is_empty(), "preparation must not send or save");
         assert!(effect.dispatch());
@@ -699,7 +727,7 @@ fn input_preference_actions_refresh_only_after_a_successful_save() {
         assert!(saved.invert_scroll() && !saved.effective_swap_ctrl_cmd() && st.more_menu);
         std::fs::write(dir.join("vdisplay-view.txt"), [0xff]).unwrap();
         assert!(!run_mon_action(&mut st, MonAction::ToggleInvertScroll).dispatch());
-        assert!(!run_mon_action(&mut st, MonAction::ToggleSwapCtrlCmd).dispatch());
+        assert!(crate::view::actions::toggle_swap_ctrl_cmd().is_none());
         assert!(!run_mon_action(&mut st, MonAction::ToggleClipboardSync).dispatch());
         assert!(clipboard_messages().is_empty() && !quality.clipboard_sync());
         assert!(quality.invert_scroll() && !quality.effective_swap_ctrl_cmd());

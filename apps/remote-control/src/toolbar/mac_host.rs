@@ -39,21 +39,35 @@ pub(super) fn tip(part: Part, look: &Look) -> Option<String> {
 }
 
 
-pub(super) fn force_quit_hint(swap: bool) -> &'static str {
-    if swap { mac_keys::FORCE_QUIT_PC } else { "Win+Alt+Esc" }
+pub(super) fn force_quit_hint(swap: bool, has_custom_keymap: bool) -> &'static str {
+    if has_custom_keymap {
+        "Cmd+Opt+Esc"
+    } else if swap {
+        mac_keys::FORCE_QUIT_PC
+    } else {
+        "Win+Alt+Esc"
+    }
 }
 
 /// ··· › 使用指南: which key is which on the Mac, this window's shortcuts, tips.
-pub(super) fn guide_layout(c: &Canvas, fonts: PopupFonts, px: &dyn Fn(i32) -> i32, pal: &Pal, swap: bool) -> MonLayout {
+pub(super) fn guide_layout(
+    c: &Canvas,
+    fonts: PopupFonts,
+    px: &dyn Fn(i32) -> i32,
+    pal: &Pal,
+    swap: bool,
+    has_custom_keymap: bool,
+) -> MonLayout {
     let (f_sm, f_xs) = (fonts.small, fonts.tiny);
     let pad = px(6);
     let map = mac_keys::key_map_for(swap);
     use crate::hotkeys::Action;
     let keys = crate::window::viewer_hotkeys();
     let label = |action| keys.get(action).map_or_else(|| tr("已禁用", "Disabled").to_owned(), |h| h.to_string());
+    let fq = force_quit_hint(swap, has_custom_keymap);
     let force_quit = match keys.get(Action::Sas) {
-        Some(h) => format!("{} {} {}", force_quit_hint(swap), tr("或", "or"), h),
-        None => force_quit_hint(swap).to_owned(),
+        Some(h) => format!("{fq} {} {h}", tr("或", "or")),
+        None => fq.to_owned(),
     };
     let shortcuts = [
         (tr("老板模式", "Boss mode"), label(Action::Boss)),
@@ -68,14 +82,21 @@ pub(super) fn guide_layout(c: &Canvas, fonts: PopupFonts, px: &dyn Fn(i32) -> i3
         (tr("强制退出应用", "Force Quit"), force_quit),
     ];
     let tips: [&str; 3] = [
-        if swap { tr("复制粘贴照常按 Ctrl+C / Ctrl+V", "Copy and paste: Ctrl+C / Ctrl+V as usual") }
-        else { tr("复制粘贴按 Win+C / Win+V", "Copy and paste: Win+C / Win+V") },
+        if has_custom_keymap {
+            tr("已启用自定义按键映射，请以「按键映射…」中的规则为准", "Custom key mapping is active; see Key Mapping… for your bindings")
+        } else if swap {
+            tr("复制粘贴照常按 Ctrl+C / Ctrl+V", "Copy and paste: Ctrl+C / Ctrl+V as usual")
+        } else {
+            tr("复制粘贴按 Win+C / Win+V", "Copy and paste: Win+C / Win+V")
+        },
         tr("全屏：点击顶部白条展开工具栏，可左右拖动", "Fullscreen: click top pill to expand, drag to move"),
         tr("切回本机：窗口模式点窗外；释放后点画面恢复", "Switch back: click outside; click canvas to resume"),
     ];
     let mut need_w = px(324);
-    for (label, key) in map.iter() {
-        need_w = need_w.max(pad * 2 + px(16) + c.text_width(label, f_sm) + px(16) + c.text_width(key, f_xs) + px(22));
+    if !has_custom_keymap {
+        for (label, key) in map.iter() {
+            need_w = need_w.max(pad * 2 + px(16) + c.text_width(label, f_sm) + px(16) + c.text_width(key, f_xs) + px(22));
+        }
     }
     for (label, key) in &shortcuts {
         need_w = need_w.max(pad * 2 + px(16) + c.text_width(label, f_sm) + px(16) + c.text_width(key, f_xs) + px(22));
@@ -89,10 +110,12 @@ pub(super) fn guide_layout(c: &Canvas, fonts: PopupFonts, px: &dyn Fn(i32) -> i3
     sub_header(&mut elems, px, pal, pad, w, &mut y, tr("使用指南", "User guide"), MonAction::MoreBackFromGuide);
 
     let rh = px(28);
-    section_heading(&mut elems, px, pal, pad, w, &mut y, tr("按键对应（本机 → Mac）", "Keys (here → Mac)"));
-    for (pc, mac) in map {
-        key_row(c, f_xs, &mut elems, px, pal, pad, w, y, rh, pc, mac);
-        y += rh;
+    if !has_custom_keymap {
+        section_heading(&mut elems, px, pal, pad, w, &mut y, tr("按键对应（本机 → Mac）", "Keys (here → Mac)"));
+        for (pc, mac) in map {
+            key_row(c, f_xs, &mut elems, px, pal, pad, w, y, rh, pc, mac);
+            y += rh;
+        }
     }
     y += px(4);
     elems.push(MonElem::Line { l: pad + px(6), r: w - pad - px(6), y });

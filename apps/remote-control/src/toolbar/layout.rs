@@ -1283,6 +1283,7 @@ fn mon_cache_key(dpi_px: i32, st: &State, look: &Look, kind: MonPopupKind) -> u6
         }
         MonPopupKind::More => {
             look.swap_ctrl_cmd.hash(&mut h);
+            look.keymap_count.hash(&mut h);
             let keys = window::viewer_hotkeys();
             use crate::hotkeys::Action;
             for action in [

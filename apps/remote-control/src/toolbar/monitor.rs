@@ -675,7 +675,7 @@ pub(super) fn more_guide_layout_with_dc(
     pal: &Pal,
 ) -> MonLayout {
     if look.host_mac {
-        return mac_host::guide_layout(c, fonts, px, pal, look.swap_ctrl_cmd);
+        return mac_host::guide_layout(c, fonts, px, pal, look.swap_ctrl_cmd, look.keymap_count > 0);
     }
     more_guide_layout(c, fonts, px, pal)
 }

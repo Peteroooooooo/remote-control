@@ -59,6 +59,7 @@ mod input_guard;
 #[cfg_attr(target_os = "macos", path = "mac/install.rs")]
 #[cfg_attr(target_os = "linux", path = "linux/install.rs")]
 mod install;
+mod keymap;
 mod keys;
 pub(crate) use crate::store::hotkeys;
 mod mac_keys;

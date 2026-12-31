@@ -33,8 +33,8 @@ use crate::{
 };
 
 use super::{
-    ViewerUiCtx, ViewerWindowHandle, WM_APP_UNLOCK_DIALOG, WindowInstance, WindowState,
-    detached, input, invalidate_caption, open_on_ui, placement,
+    ViewerUiCtx, ViewerWindowHandle, WM_APP_KEYMAP_DIALOG, WM_APP_UNLOCK_DIALOG, WindowInstance,
+    WindowState, detached, input, invalidate_caption, keymap_dialog, open_on_ui, placement,
     refresh_cursor, reveal_on_ui, show_title, unlock_dialog, with_ui_and_session,
 };
 
@@ -430,6 +430,7 @@ fn deactivate_tab_on_ui(ui: Rc<ViewerUiCtx>, session: Arc<WindowInstance>) {
         super::clear_built_cursors();
         crate::toolbar::dismiss();
         unlock_dialog::hide_for_tab_switch();
+        keymap_dialog::hide();
         session.has_frame.store(false, Ordering::Release);
         set_tab_visible(&session, false);
         session.displays.cancel_dock();
@@ -480,6 +481,11 @@ fn activate_tab_on_ui(
         if session.unlock.has_pending() {
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_APP_UNLOCK_DIALOG, WPARAM(0), LPARAM(0));
+            }
+        }
+        if session.keymap.has_pending() {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_APP_KEYMAP_DIALOG, WPARAM(0), LPARAM(0));
             }
         }
     });
