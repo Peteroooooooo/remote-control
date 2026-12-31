@@ -33,6 +33,8 @@ unsafe extern "C" {
     fn AAudioStreamBuilder_openStream(b: Handle, out: *mut Handle) -> i32;
     fn AAudioStream_getFramesPerBurst(s: Handle) -> i32;
     fn AAudioStream_getPerformanceMode(s: Handle) -> i32;
+    fn AAudioStream_getSharingMode(s: Handle) -> i32;
+    fn AAudioStream_getBufferSizeInFrames(s: Handle) -> i32;
     fn AAudioStream_setBufferSizeInFrames(s: Handle, frames: i32) -> i32;
     fn AAudioStream_getXRunCount(s: Handle) -> i32;
     fn AAudioStream_requestStart(s: Handle) -> i32;
@@ -100,11 +102,18 @@ impl Stream {
                 AAudioStreamBuilder_setPerformanceMode(b, mode);
                 if AAudioStreamBuilder_openStream(b, &mut h) != 0 { continue; }
                 let burst = AAudioStream_getFramesPerBurst(h);
+                let actual_perf = AAudioStream_getPerformanceMode(h);
+                let actual_sharing = AAudioStream_getSharingMode(h);
                 // The requested mode is not the negotiated mode. In particular, leave
                 // legacy/Bluetooth buffer sizes entirely under Android's control.
-                let tune = AAudioStream_getPerformanceMode(h) == LOW_LATENCY && burst > 0;
+                let tune = actual_perf == LOW_LATENCY && burst > 0;
                 if tune { AAudioStream_setBufferSizeInFrames(h, 2 * burst); }
                 if AAudioStream_requestStart(h) == 0 {
+                    let buf_frames = AAudioStream_getBufferSizeInFrames(h);
+                    tracing::info!(
+                        "aaudio open: rate={} ch={} perf={} sharing={} burst={} buf_frames={}",
+                        rate, ch, actual_perf, actual_sharing, burst, buf_frames
+                    );
                     result = Some(Self { handle: h, state, rate, burst, tuned_bursts: if tune { 2 } else { 0 },
                         xruns: if tune { AAudioStream_getXRunCount(h) } else { 0 }, read: 0, progress: Instant::now(), route_changed: false });
                     break;
@@ -176,6 +185,12 @@ impl AudioSink for Sink {
 
     fn push_f32(&mut self, interleaved: &[f32]) -> usize {
         self.0.as_ref().map_or(0, |s| s.state.ring.push(interleaved))
+    }
+
+    fn flush(&mut self) {
+        if let Some(s) = &self.0 {
+            s.state.ring.clear();
+        }
     }
 
     fn stop(&mut self) { self.0 = None; }

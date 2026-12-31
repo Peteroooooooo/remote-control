@@ -36,6 +36,7 @@ class GlVideoSurfaceView(
         if (Build.VERSION.SDK_INT >= 31) holder.surface.setFrameRate(rate,
             Surface.FRAME_RATE_COMPATIBILITY_DEFAULT, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
         else holder.surface.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+        renderer.updateDisplayHz(if (rate > 0f) rate else (display?.refreshRate ?: 60f))
         requestedHighRate = high
     }
 
@@ -47,8 +48,14 @@ class GlVideoSurfaceView(
     }
     override fun surfaceCreated(holder: SurfaceHolder) {
         requestedHighRate = null
+        val d = display
+        val maxRate = d?.let {
+            val mode = it.mode
+            it.supportedModes.filter { m -> m.physicalWidth == mode.physicalWidth && m.physicalHeight == mode.physicalHeight }
+                .maxOfOrNull { m -> m.refreshRate } ?: it.refreshRate
+        } ?: 60f
+        renderer.start(holder.surface, width, height, maxRate)
         updateVisibility()
-        renderer.start(holder.surface, width, height, display?.refreshRate ?: 60f)
     }
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = renderer.resize(width, height)
     override fun surfaceDestroyed(holder: SurfaceHolder) = renderer.stop()

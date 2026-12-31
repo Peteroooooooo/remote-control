@@ -29,6 +29,8 @@ pub trait AudioSink: Send + Sync {
     fn min_headroom_ms(&self) -> u32;
     /// Returns the number of complete frames published.
     fn push_f32(&mut self, interleaved: &[f32]) -> usize;
+    /// Discards queued PCM without tearing down the underlying audio stream.
+    fn flush(&mut self) {}
     fn stop(&mut self);
     fn check_health(&mut self, now: Instant) -> bool;
 }
@@ -415,20 +417,29 @@ fn run_audio_worker(
                     };
                     let now = Instant::now();
                     let event = playout.push_packet(pkt, now, sink.as_ref().is_none_or(|s| s.queued_frames() == 0));
-                    if !matches!(event, PushEvent::None) && let Some(s) = &mut sink { s.stop(); }
                     match event {
                         PushEvent::None => {}
                         PushEvent::RateChanged(new_rate) => {
+                            if let Some(s) = &mut sink { s.stop(); }
                             if runtime.set_active_rate_hz(new_rate) {
                                 on_rate_changed(new_rate);
                             }
                             playout_end = None;
                             cur_gain = 0.0;
                         }
-                        PushEvent::StaleReset
-                        | PushEvent::CodecChanged
-                        | PushEvent::ChannelChanged(_)
-                        | PushEvent::SeqJump => {
+                        PushEvent::ChannelChanged(_) => {
+                            if let Some(s) = &mut sink { s.stop(); }
+                            playout_end = None;
+                            cur_gain = 0.0;
+                        }
+                        PushEvent::CodecChanged | PushEvent::SeqJump => {
+                            if let Some(s) = &mut sink { s.flush(); }
+                            playout_end = None;
+                            cur_gain = 0.0;
+                        }
+                        PushEvent::StaleReset => {
+                            // Ring is already empty on StaleReset; keep the native stream warm
+                            // so silence gaps resume without a 60-200 ms HAL reopen dropout.
                             playout_end = None;
                             cur_gain = 0.0;
                         }
@@ -443,6 +454,7 @@ fn run_audio_worker(
         playout.tick_and_prime(now);
         let playout_ceiling_ms = playout.target_ms() + PLAYOUT_HEADROOM_MS;
         let rate = playout.active_rate();
+        let frame_ms = if playout.cur_codec() == CODEC_PCM24 { 10 } else { 20 };
 
         if playout.is_primed() {
             if let Some(s) = &mut sink && !s.check_health(now) {
@@ -458,7 +470,7 @@ fn run_audio_worker(
                 let now = Instant::now();
                 let (buffered_ms, ceiling_ms) = match sink.as_ref() {
                     Some(s) => ((s.queued_frames() as u64 * 1000 / u64::from(rate)) as u32,
-                                (playout.target_ms() + 10).max(s.min_headroom_ms())),
+                                (playout.target_ms() + frame_ms).max(s.min_headroom_ms() + frame_ms)),
                     None => (playout_end.map_or(0, |t| t.saturating_duration_since(now).as_millis() as u32),
                              playout_ceiling_ms),
                 };
@@ -505,10 +517,6 @@ fn run_audio_worker(
             let playout_empty = sink.as_ref().map_or_else(|| playout_end.is_none_or(|t| t <= now_after),
                                                           |s| s.queued_frames() == 0);
             let idle = playout.check_idle(now_after, true, playout_empty);
-            if !matches!(idle, IdleAction::None) && let Some(s) = &mut sink {
-                s.stop();
-                cur_gain = 0.0;
-            }
             match idle {
                 IdleAction::FullReset => {
                     playout_end = None;
@@ -530,7 +538,33 @@ fn run_audio_worker(
         // priming or waiting out a gap. Once the stream went quiet only a packet wakes it.
         let now = Instant::now();
         let ceiling = Duration::from_millis(playout_ceiling_ms as u64);
-        let wake_at = if playout.has_pending() {
+        let wake_at = if let Some(s) = sink.as_ref() {
+            let native_ceiling = (playout.target_ms() + frame_ms).max(s.min_headroom_ms() + frame_ms) as u64;
+            let buffered_ms = s.queued_frames() as u64 * 1000 / u64::from(rate);
+            if playout.has_pending() {
+                let wait_ms = if playout.is_primed() {
+                    buffered_ms.saturating_sub(native_ceiling).clamp(2, 10)
+                } else {
+                    4
+                };
+                Some(now + Duration::from_millis(wait_ms))
+            } else if playout.is_primed() {
+                let poll = now + Duration::from_millis(if buffered_ms > 0 { buffered_ms.clamp(4, 20) } else { 50 });
+                [
+                    Some(poll),
+                    playout.last_rx_at().map(|t| t + Duration::from_millis(120)),
+                    playout.last_rx_at().map(|t| t + Duration::from_millis(250)),
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|&t| t > now)
+                .min()
+            } else {
+                // Keep a 50 ms poll while native sink may be open across idle silence so
+                // mute / background / disconnect still tears down the stream promptly.
+                Some(now + Duration::from_millis(50))
+            }
+        } else if playout.has_pending() {
             match playout_end {
                 Some(end) if playout.is_primed() && end > now + ceiling => Some(end - ceiling),
                 _ => Some(now + Duration::from_millis(4)),
@@ -548,10 +582,6 @@ fn run_audio_worker(
         } else {
             None
         };
-        let wake_at = if native && playout.is_primed() {
-            let poll = now + Duration::from_millis(20);
-            Some(wake_at.map_or(poll, |t| t.min(poll)))
-        } else { wake_at };
         let got = match wake_at {
             Some(t) => rx.recv_timeout(t - now),
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -619,7 +649,7 @@ mod tests {
     #[test]
     fn native_ring_paces_pcm24_and_reopens_after_health_failure() {
         use std::sync::mpsc::channel;
-        for (floor, ceiling_packets) in [(0, 2), (60, 6)] {
+        for (floor, ceiling_packets) in [(0, 2), (60, 7)] {
             let (tx, rx) = channel();
             let (events, ev) = channel();
             let queued = Arc::default();
@@ -647,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn native_stops_without_another_packet_on_mute_away_pause_disable_or_idle() {
+    fn native_stops_on_mute_away_pause_disable_and_stays_warm_on_idle() {
         use std::sync::mpsc::channel;
         let runtime = AudioRuntime::new(true, 100);
         let live = AtomicBool::new(true);
@@ -674,8 +704,12 @@ mod tests {
                     3 => runtime.set_enabled(false),
                     _ => queued.store(0, Ordering::Release),
                 }
-                let timeout = Duration::from_millis(if gate == 4 { 500 } else { 110 });
-                assert!(matches!(ev.recv_timeout(timeout), Ok(SinkEvent::Stop)), "gate {gate}");
+                if gate < 4 {
+                    assert!(matches!(ev.recv_timeout(Duration::from_millis(110)), Ok(SinkEvent::Stop)), "gate {gate}");
+                } else {
+                    // Brief silence / idle must keep the AAudio stream warm (no HAL reopen dropout).
+                    assert!(matches!(ev.recv_timeout(Duration::from_millis(320)), Err(RecvTimeoutError::Timeout)), "idle should not stop stream");
+                }
                 drop(tx);
             });
         }

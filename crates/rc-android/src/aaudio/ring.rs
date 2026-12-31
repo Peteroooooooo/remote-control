@@ -1,10 +1,12 @@
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 
 /// One worker publishes whole interleaved frames; one AAudio callback consumes them.
 pub(super) struct Ring {
     slots: Box<[AtomicU32]>,
     written: AtomicUsize,
     read: AtomicUsize,
+    flush_to: AtomicUsize,
+    flush_pending: AtomicBool,
     pub(super) channels: usize,
 }
 
@@ -12,12 +14,34 @@ impl Ring {
     pub(super) fn new(rate: u32, channels: u8) -> Self {
         let channels = channels as usize;
         let cap = ((rate as usize * 160 / 1000).next_power_of_two()) * channels;
-        Self { slots: (0..cap).map(|_| AtomicU32::new(0)).collect(), written: 0.into(), read: 0.into(), channels }
+        Self {
+            slots: (0..cap).map(|_| AtomicU32::new(0)).collect(),
+            written: 0.into(),
+            read: 0.into(),
+            flush_to: 0.into(),
+            flush_pending: false.into(),
+            channels,
+        }
+    }
+
+    /// Discards all currently queued samples without closing the AAudio stream.
+    /// Any samples pushed after `clear()` remain playable.
+    pub(super) fn clear(&self) {
+        let w = self.written.load(Relaxed);
+        self.flush_to.store(w, Relaxed);
+        self.flush_pending.store(true, Release);
     }
 
     pub(super) fn position(&self) -> (usize, usize) {
         let r = self.read.load(Acquire);
-        (r, self.written.load(Relaxed).wrapping_sub(r) / self.channels)
+        let w = self.written.load(Relaxed);
+        let eff_r = if self.flush_pending.load(Acquire) {
+            let f = self.flush_to.load(Relaxed);
+            if f.wrapping_sub(r) <= w.wrapping_sub(r) { f } else { r }
+        } else {
+            r
+        };
+        (r, w.wrapping_sub(eff_r) / self.channels)
     }
 
     pub(super) fn push(&self, src: &[f32]) -> usize {
@@ -34,8 +58,17 @@ impl Ring {
     }
 
     pub(super) fn render(&self, out: &mut [f32], fade: &mut Fade) {
-        let r = self.read.load(Relaxed);
-        let n = out.len().min(self.written.load(Acquire).wrapping_sub(r));
+        let mut r = self.read.load(Relaxed);
+        if self.flush_pending.swap(false, AcqRel) {
+            let f = self.flush_to.load(Acquire);
+            let w = self.written.load(Acquire);
+            if f.wrapping_sub(r) <= w.wrapping_sub(r) {
+                r = f;
+                self.read.store(r, Release);
+            }
+        }
+        let w = self.written.load(Acquire);
+        let n = out.len().min(w.wrapping_sub(r));
         let mask = self.slots.len() - 1;
         let (live, missing) = out.split_at_mut(n);
         for (i, x) in live.iter_mut().enumerate() {
@@ -103,6 +136,21 @@ mod tests {
         let mut rest = [1.0; 8];
         q.render(&mut rest, &mut fade);
         assert_eq!(rest, [0.5,-0.25,0.25,-0.125,0.0,0.0,0.0,0.0]);
+        assert_eq!(q.position().1, 0);
+    }
+
+    #[test]
+    fn clear_drops_stale_samples_and_preserves_subsequent_push() {
+        let q = Ring::new(1000, 2);
+        let mut fade = Fade::new(1000);
+        q.push(&[1.0, 1.0, 2.0, 2.0]);
+        q.clear();
+        assert_eq!(q.position().1, 0);
+        q.push(&[3.0, 4.0]);
+        assert_eq!(q.position().1, 1);
+        let mut out = [0.0; 2];
+        q.render(&mut out, &mut fade);
+        assert_eq!(out, [3.0, 4.0]);
         assert_eq!(q.position().1, 0);
     }
 }

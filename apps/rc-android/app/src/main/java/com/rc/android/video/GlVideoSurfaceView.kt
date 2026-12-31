@@ -54,8 +54,15 @@ internal class GlVideoRenderer(
 
     fun start(surface: Surface, w: Int, h: Int, hz: Float) {
         stop()
-        displayHz = hz
+        displayHz = hz.coerceAtLeast(30f)
         Window(surface, w, h).also { current = it; it.begin() }
+    }
+
+    fun updateDisplayHz(hz: Float) {
+        val clamped = hz.coerceAtLeast(30f)
+        if (clamped == displayHz) return
+        displayHz = clamped
+        current?.refreshHint()
     }
 
     fun resize(w: Int, h: Int) { current?.resize(w, h) }
@@ -118,6 +125,7 @@ internal class GlVideoRenderer(
 
         fun resize(w: Int, h: Int) { queue.post { vw = w.coerceAtLeast(1); vh = h.coerceAtLeast(1); explicit = true; schedule() } }
         fun redraw() { queue.post { explicit = true; schedule() } }
+        fun refreshHint() { queue.post { active = null; updatePriority() } }
         // Draw immediately when the display queue is clear, but coalesce bursts arriving
         // faster than one display VSync so SurfaceFlinger's FIFO BLAST queue never piles up.
         private fun schedule() {
