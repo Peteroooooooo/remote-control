@@ -278,7 +278,7 @@ pub fn meet_transport_config() -> QuicTransportConfig {
 }
 
 fn transport(idle: Duration, keep_alive: Duration) -> QuicTransportConfig {
-    iroh::endpoint::set_fast_failover_alpns([ALPN.to_vec()]);
+    iroh::endpoint::set_fast_failover_alpns([ALPN.to_vec(), rc_proto::proto::REVERSE_DESKTOP_ALPN.to_vec()]);
     iroh::endpoint::set_udp_relay_alpns([rc_proto::files::FILES_ALPN.to_vec()]);
     let mut bbr = Bbr3Config::default();
     bbr.loss_thresh(0.15)

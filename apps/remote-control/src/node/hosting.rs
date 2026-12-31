@@ -181,7 +181,7 @@ async fn privacy_blocking(sh: &Arc<Shared>, token: &HostingToken, job: impl FnOn
 
 #[cfg(feature = "desktop")]
 /// A desktop session request: who it is (its proof), whether it may, then the session.
-pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
+pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, expected_peer: Option<EndpointId>) {
     let remote = conn.remote_id();
     let streams = tokio::time::timeout(Duration::from_secs(5), conn.accept_bi()).await;
     let Ok(Ok((mut send, mut recv))) = streams else {
@@ -202,7 +202,11 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
     #[cfg(windows)]
     let hello_at = Instant::now();
     let device = match ident::identify(remote, &hello.1) {
-        Ok(d) => d,
+        Ok(d) if expected_peer.is_none_or(|peer| peer == d) => d,
+        Ok(_) => {
+            conn.close(net::CLOSE_NOT_MET.into(), b"desktop proof does not match Meet peer");
+            return;
+        }
         Err(e) => {
             log!("desktop connection from {}: {e:#}", remote.fmt_short());
             conn.close(net::CLOSE_NOT_MET.into(), b"bad proof");

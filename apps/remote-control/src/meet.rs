@@ -105,7 +105,20 @@ pub async fn ask_admin(conn: &Connection, kind: u8, payload: String, wait: Durat
     }
 }
 
-/// The next hello or admin request on an incoming meet connection.
+/// Ask the peer to dial a one-shot viewer listener. Acceptance is not desktop admission.
+pub async fn ask_reverse_dial(conn: &Connection, viewer_id: [u8; 32], port: u16, wait: Duration) -> Result<(bool, String)> {
+    tokio::time::timeout(wait, async {
+        let (mut send, mut recv) = conn.open_bi().await?;
+        send.write_all(&Msg::ReverseDial { viewer_id, port }.encode()).await?;
+        send.finish()?;
+        match read_msg(&mut recv).await? {
+            Msg::ReverseDialResp { ok, reason } => Ok((ok, reason)),
+            _ => bail!("unexpected reverse dial answer"),
+        }
+    }).await?
+}
+
+/// The next request on an authenticated Meet transport.
 pub async fn next_hi(conn: &Connection) -> Result<Option<(Msg, SendStream)>> {
     let (send, mut recv): (SendStream, RecvStream) = match conn.accept_bi().await {
         Ok(s) => s,
@@ -113,8 +126,8 @@ pub async fn next_hi(conn: &Connection) -> Result<Option<(Msg, SendStream)>> {
     };
     let m = tokio::time::timeout(Duration::from_secs(5), read_msg(&mut recv)).await;
     match m {
-        Ok(Ok(m @ (Msg::MeetHi { .. } | Msg::AdminReq { .. } | Msg::BatchEnroll { .. }))) => Ok(Some((m, send))),
-        Ok(Ok(_)) => bail!("expected a hello, batch enroll, or admin request"),
+        Ok(Ok(m @ (Msg::MeetHi { .. } | Msg::AdminReq { .. } | Msg::BatchEnroll { .. } | Msg::ReverseDial { .. }))) => Ok(Some((m, send))),
+        Ok(Ok(_)) => bail!("unexpected Meet request"),
         Ok(Err(e)) => Err(e),
         Err(_) => bail!("no hello within 5 s"),
     }

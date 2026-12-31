@@ -14,6 +14,8 @@ use std::net::{IpAddr, SocketAddr};
 pub const ALPN: &[u8] = b"rc/desktop/3";
 /// Meeting between the cores of two devices (`Msg::MeetHi` and its answers).
 pub const MEET_ALPN: &[u8] = b"rc/meet/1";
+/// A one-shot viewer endpoint for a desktop connection requested over Meet.
+pub const REVERSE_DESKTOP_ALPN: &[u8] = b"rc/desktop-rev/1";
 
 /// Maximum number of unverified WAN hints in an optional Meet trailer.
 pub const MAX_MEET_WAN_CANDIDATES: usize = 4;
@@ -845,6 +847,10 @@ pub enum Msg {
     /// reusable batch enrollment code (`rcb1…`). The controller replies with
     /// `MeetWelcome` or `MeetRefuse` (`REFUSE_BATCH_*`).
     BatchEnroll { name: String, home: String, token: [u8; 16], platform: u8, form: u8, version: String },
+    /// On Meet: ask the host to connect to the viewer’s one-shot endpoint.
+    ReverseDial { viewer_id: [u8; 32], port: u16 },
+    /// Transport setup result only; desktop admission still requires Hello.
+    ReverseDialResp { ok: bool, reason: String },
     /// Host -> viewer, on connect and whenever the displays or the streamed one
     /// change: all displays, left to right, and the index of the streamed one.
     Monitors { list: Vec<MonitorDesc>, current: u8 },
@@ -1260,6 +1266,8 @@ impl Msg {
             Msg::AdminReq { .. } => 63,
             Msg::AdminResp { .. } => 64,
             Msg::BatchEnroll { .. } => 65,
+            Msg::ReverseDial { .. } => 66,
+            Msg::ReverseDialResp { .. } => 67,
             Msg::Monitors { .. } => 70,
             Msg::SelectMonitor { .. } => 71,
             Msg::Windows { .. } => 72,
@@ -1442,8 +1450,12 @@ impl Msg {
             Msg::AdminReq { kind, payload } => {
                 w.u8(*kind).long_str(payload);
             }
-            Msg::AdminResp { ok, payload } => {
+            Msg::AdminResp { ok, payload } | Msg::ReverseDialResp { ok, reason: payload } => {
                 w.u8(*ok as u8).long_str(payload);
+            }
+            Msg::ReverseDial { viewer_id, port } => {
+                w.0.extend_from_slice(viewer_id);
+                w.u16(*port);
             }
             Msg::BatchEnroll { name, home, token, platform, form, version } => {
                 w.str(name).long_str(home);
@@ -1775,6 +1787,8 @@ impl Msg {
                 let version = r.str()?;
                 Msg::BatchEnroll { name, home, token, platform, form, version }
             }
+            66 => Msg::ReverseDial { viewer_id: r.take()?, port: r.u16()? },
+            67 => Msg::ReverseDialResp { ok: r.u8()? != 0, reason: r.long_str()? },
             70 => {
                 let (current, n) = (r.u8()?, r.u8()?);
                 let mut list = Vec::with_capacity(n as usize);
@@ -2084,6 +2098,19 @@ mod tests {
         assert!(Msg::decode(&repeated).is_err()); // Extra undeclared contact.
         repeated[1] = 2;
         assert!(Msg::decode(&repeated).is_err()); // Duplicate slot.
+    }
+
+    #[test]
+    fn reverse_dial_wire_round_trip() {
+        let viewer_id: [u8; 32] = std::array::from_fn(|i| i as u8);
+        for (msg, body) in [
+            (Msg::ReverseDial { viewer_id, port: 0x1234 }, [&[66][..], &viewer_id, &[0x12, 0x34]].concat()),
+            (Msg::ReverseDialResp { ok: true, reason: String::new() }, vec![67, 1, 0, 0]),
+            (Msg::ReverseDialResp { ok: false, reason: "no".into() }, vec![67, 0, 0, 2, b'n', b'o']),
+        ] {
+            assert_eq!(&msg.encode()[4..], &body);
+            assert_eq!(Msg::decode(&body).unwrap(), msg);
+        }
     }
 
     #[test]

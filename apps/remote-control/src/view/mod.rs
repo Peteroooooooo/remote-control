@@ -654,6 +654,7 @@ pub(super) fn emit_event(event: ViewEvent) {
         ViewEvent::Waiting => emit_status_line("@status waiting".into()),
         ViewEvent::Connected => emit_status_line("@status connected".into()),
         ViewEvent::Paused => emit_status_line("@status paused".into()),
+        ViewEvent::DesktopDial(why) => emit_status_line(format!("@status desktop-dial\t{}", why.unwrap_or_default())),
         ViewEvent::Closed(why) => emit_status_line(format!("@status closed\t{why}")),
         ViewEvent::Route(kind, rtt) => {
             let rtt_f = rtt.map_or(0.0, |t| t as f64 / 10.0);
@@ -884,7 +885,7 @@ pub(crate) fn run_unix_hosted(a: ViewArgs, launch: UnixHostedLaunch) -> Result<(
 }
 
 pub(crate) enum ViewEvent {
-    Connecting, Waiting, Connected, Paused, Closed(String),
+    Connecting, Waiting, Connected, Paused, Closed(String), DesktopDial(Option<String>),
     Route(net::PathKind, Option<u32>),
 }
 
@@ -897,6 +898,7 @@ impl ViewEvent {
             "waiting" => Some(Self::Waiting),
             "connected" | "resumed" => Some(Self::Connected),
             "paused" => Some(Self::Paused),
+            "desktop-dial" => Some(Self::DesktopDial((!text.is_empty()).then(|| text.to_owned()))),
             "closed" => Some(Self::Closed(text.to_string())),
             "route" => {
                 let (kind_str, rtt_str) = text.split_once('\t')?;

@@ -1,7 +1,7 @@
 use super::*;
 use super::session::run_connected;
+use anyhow::Context;
 
-/// The session's own key and its device proof (see `ident`).
 fn session_key(a: &ViewArgs) -> Result<(SecretKey, String)> {
     let mut lines = std::io::stdin().lines();
     if a.private_display {
@@ -112,8 +112,7 @@ pub(super) struct Link {
     forward: Option<net::Forward>,
     /// Initial `--no-public` flag; node refreshes may never re-enable public relays.
     no_public: bool,
-    /// True only when lobby-launched (`--proof-stdin`); manual CLI invocations never
-    /// query or clobber their explicit `--addr`/`--no-public` from another local node.
+    /// Only lobby launches refresh dial candidates; CLI keeps its explicit addresses and relay policy.
     pub(super) from_lobby: bool,
 }
 
@@ -267,23 +266,20 @@ impl Link {
     /// A new endpoint and the host's address. An endpoint with IP transports
     /// always finds the direct paths and one without never does, so another
     /// 线路 is another endpoint.
-    async fn open(&mut self, route: net::SessionRoute) -> Result<crate::lobby::OutboundEndpoint> {
+    async fn open(&self, route: net::SessionRoute) -> Result<crate::lobby::OutboundEndpoint> {
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut policy = self.endpoint_relays(route.relay_only);
         #[cfg(windows)]
         if let Some(source) = &self.source {
             policy.token = None;
             policy.theirs.retain(|url| net::public_index(url).is_none());
-            let endpoint = source.open(policy, self.primary.clone(), route, self.confirmed).await?;
-            self.relays.token = Some(endpoint.proof.clone());
-            return Ok(endpoint);
+            return source.open(policy, self.primary.clone(), route, self.confirmed).await;
         }
         let key = self.secret.as_ref().expect("standalone viewer owns its key").clone();
         let endpoint = net::viewer_endpoint(key, &policy, route, Some(self.primary.clone())).await?;
-        Ok(crate::lobby::OutboundEndpoint { endpoint, proof: self.proof(), borrowed: false, reused: false })
+        Ok(crate::lobby::OutboundEndpoint { endpoint, proof: self.relays.token.clone().unwrap_or_default(), borrowed: false, reused: false })
     }
 
-    pub(super) fn proof(&self) -> String { self.relays.token.clone().unwrap_or_default() }
     pub(super) fn testing_relay(&self) -> bool { !self.primary.is_empty() }
 
     fn reuses_secret_key(&self) -> bool {
@@ -408,6 +404,117 @@ async fn dial_link(ep: &Endpoint, link: &mut Link, relay_only: bool, limit: Dura
     (outcome.result, outcome.funnel)
 }
 
+// Only a live Meet can carry the callback request. Its direction selects the head start.
+fn meet_inbound_only(reply: Option<&str>) -> Option<bool> {
+    match reply {
+        Some("ok\t1\t0") => Some(false),
+        Some("ok\t1\t1") => Some(true),
+        _ => None,
+    }
+}
+
+fn desktop_timeout(inbound_only: Option<bool>) -> &'static str {
+    match inbound_only {
+        Some(true) => tr("大厅在线，但桌面连接超时：当前大厅连接由对方发起。",
+            "The device is online in the lobby, but the desktop connection timed out. The peer initiated the lobby connection."),
+        Some(false) => tr("大厅在线，但桌面连接超时。", "The device is online in the lobby, but the desktop connection timed out."),
+        None => tr("连不上对方：没有回应（对方没开机、没联网、睡着了，或者找不到通路）",
+            "Cannot connect: no response (remote PC is off, offline, asleep, or unreachable)"),
+    }
+}
+
+async fn reverse_dial_accept(
+    peer: EndpointId, mut policy: net::Relays, primary: Vec<RelayUrl>,
+    mode: net::SessionRoute, outbound: &crate::lobby::OutboundEndpoint, started: tokio::time::Instant,
+    reply: impl AsyncFn(String) -> Option<String>,
+) -> Result<(Connection, crate::lobby::OutboundEndpoint)> {
+    struct CloseOnDrop(Option<Endpoint>);
+    impl Drop for CloseOnDrop {
+        fn drop(&mut self) {
+            if let Some(ep) = self.0.take() {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move { let _ = tokio::time::timeout(Duration::from_secs(2), ep.close()).await; });
+                }
+            }
+        }
+    }
+
+    let status = reply(format!("meet-status\t{peer}")).await;
+    let inbound_only = meet_inbound_only(status.as_deref()).context("no active Meet")?;
+    if !inbound_only {
+        tokio::time::sleep_until(started + Duration::from_millis(1500)).await;
+    }
+    let secret = SecretKey::generate();
+    let viewer = secret.public();
+    let proof = reply(format!("proof\t{viewer}")).await
+        .and_then(|s| s.strip_prefix("ok\t").map(str::to_owned))
+        .context("missing reverse session proof")?;
+    anyhow::ensure!(crate::ident::identify(viewer, &proof)? == crate::ident::identify(outbound.endpoint.id(), &outbound.proof)?,
+        "device identity changed");
+    policy.token = Some(proof.clone());
+    let mut guard = CloseOnDrop(Some(net::viewer_endpoint(secret, &policy, mode, Some(primary)).await?));
+    let ep = guard.0.as_ref().unwrap();
+    ep.set_alpns(vec![crate::proto::REVERSE_DESKTOP_ALPN.to_vec()]);
+    let port = ep.bound_sockets().into_iter().find(SocketAddr::is_ipv4).context("no IPv4 reverse socket")?.port();
+    let answer = reply(format!("reverse-dial\t{peer}\t{viewer}\t{port}")).await;
+    anyhow::ensure!(matches!(answer.as_deref(), Some("ok" | "ok\t")), "reverse request was not accepted");
+    let conn = accept_reverse_peer(ep, peer).await?;
+    ep.set_alpns(Vec::new()); // This endpoint accepts only the one desktop connection.
+    let endpoint = guard.0.take().unwrap();
+    Ok((conn, crate::lobby::OutboundEndpoint { endpoint, proof, borrowed: false, reused: false }))
+}
+
+async fn accept_reverse_peer(endpoint: &Endpoint, peer: EndpointId) -> Result<Connection> {
+    while let Some(incoming) = endpoint.accept().await {
+        if let Ok(conn) = incoming.await {
+            if conn.remote_id() == peer { return Ok(conn); }
+            conn.close(0u32.into(), b"unexpected peer");
+        }
+    }
+    bail!("reverse endpoint closed")
+}
+
+async fn initial_dial(
+    lease: &mut crate::lobby::OutboundEndpoint, link: &mut Link, mode: net::SessionRoute,
+    limit: Duration,
+) -> (net::DialResult, net::DialFunnel) {
+    if mode.relay_only { return dial_link(&lease.endpoint, link, true, limit).await; }
+    let start = tokio::time::Instant::now();
+    #[cfg(windows)]
+    let source = link.source.clone();
+    let winner = {
+        let reverse = reverse_dial_accept(link.id, link.endpoint_relays(false), link.primary.clone(), mode, lease,
+            start, async move |cmd| node_reply(cmd, #[cfg(windows)] source.clone()).await);
+        let deadline = start + limit;
+        let reverse = tokio::time::timeout_at(deadline, reverse);
+        let forward = async {
+            tokio::time::timeout_at(deadline, dial_link(&lease.endpoint, link, false, limit)).await
+                .unwrap_or_else(|_| (net::DialResult::TimedOut, Default::default()))
+        };
+        tokio::pin!(forward, reverse);
+        tokio::select! {
+            biased;
+            result = &mut forward => {
+                if matches!(result.0, net::DialResult::Connected(_)) { return result; }
+                match reverse.await {
+                    Ok(Ok(winner)) => winner,
+                    _ => return result,
+                }
+            }
+            result = &mut reverse => match result {
+                Ok(Ok(winner)) => winner,
+                _ => return forward.await,
+            },
+        }
+    };
+    let (conn, owned) = winner;
+    let elapsed = start.elapsed().as_millis();
+    log!("initial dial: reverse desktop connected in {elapsed} ms");
+    let previous = std::mem::replace(lease, owned);
+    if !previous.borrowed { tokio::spawn(async move { previous.close_owned().await }); }
+    (net::DialResult::Connected(conn), net::DialFunnel { total_elapsed_ms: elapsed, ..Default::default() })
+}
+
 fn replace_forward(addrs: &mut Vec<SocketAddr>, forward: Option<net::Forward>) {
     addrs.retain(|a| !a.ip().to_canonical().is_loopback());
     if let Some((a, _)) = forward { addrs.push(a); }
@@ -420,12 +527,17 @@ async fn live_forward(id: EndpointId) -> Option<net::Forward> {
 
 /// Named-pipe I/O is blocking; never run it on the control/media reader.
 async fn local_node_reply(req: String) -> Option<String> {
+    node_reply(req, #[cfg(windows)] local().node.get().cloned()).await
+}
+
+async fn node_reply(req: String, #[cfg(windows)] source: Option<crate::lobby::ViewerSource>) -> Option<String> {
+    let wait = crate::node::request_timeout(&req, Duration::from_millis(250));
     tokio::time::timeout(
-        Duration::from_millis(500),
+        wait.max(Duration::from_millis(500)),
         tokio::task::spawn_blocking(crate::session_log::worker(move || {
             #[cfg(windows)]
-            if let Some(source) = local().node.get() { return source.local_reply(&req); }
-            crate::node::call_here_with_wait(&req, Duration::from_millis(250))
+            if let Some(source) = source { return source.local_reply(&req); }
+            crate::node::call_here_with_wait(&req, wait)
         })),
     )
     .await
@@ -545,8 +657,7 @@ pub(super) fn run_windows(a: &ViewArgs, launch: Option<LobbyLaunch>) -> Result<(
     let early_dial = EarlyDial {
         task: source.runtime().spawn(crate::session_log::task(async move {
             let bind_start = Instant::now();
-            let lease = early_link.open(mode).await?;
-            let ep = lease.endpoint.clone();
+            let mut lease = early_link.open(mode).await?;
             log!("viewer startup: endpoint creation {} ms", bind_start.elapsed().as_millis());
             let init_parts = early_link.dial_parts(mode.relay_only);
             log!(
@@ -556,7 +667,7 @@ pub(super) fn run_windows(a: &ViewArgs, launch: Option<LobbyLaunch>) -> Result<(
                 init_parts.1.len()
             );
             let dial_start = Instant::now();
-            let (first, funnel) = dial_link(&ep, &mut early_link, mode.relay_only, early_limit).await;
+            let (first, funnel) = initial_dial(&mut lease, &mut early_link, mode, early_limit).await;
             Ok(EarlyDialDone {
                 link: early_link,
                 lease,
@@ -772,8 +883,7 @@ fn run_core(
         let mode = link.initial_route(a);
         let relay_only = mode.relay_only;
         let bind_start = Instant::now();
-        let lease = rt.block_on(while_open(None, crate::session_log::task(link.open(mode))))??;
-        let ep = lease.endpoint.clone();
+        let mut lease = rt.block_on(while_open(None, crate::session_log::task(link.open(mode))))??;
         log!("viewer startup: setup {} ms, endpoint creation {} ms",
             bind_start.duration_since(auth_ready).as_millis(), bind_start.elapsed().as_millis());
         let first_limit = if relay_only && !a.relay_only && !link.testing_relay() { RELAY_TRY } else { Duration::from_secs(15) };
@@ -785,7 +895,7 @@ fn run_core(
             init_parts.1.len()
         );
         let dial_start = Instant::now();
-        let (first, funnel) = rt.block_on(while_open(None, dial_link(&ep, &mut link, relay_only, first_limit)))?;
+        let (first, funnel) = rt.block_on(while_open(None, initial_dial(&mut lease, &mut link, mode, first_limit)))?;
         (link, lease, mode, init_parts.0, dial_start, first, funnel)
     };
     #[cfg(not(windows))]
@@ -794,8 +904,7 @@ fn run_core(
         let mode = link.initial_route(a);
         let relay_only = mode.relay_only;
         let bind_start = Instant::now();
-        let lease = rt.block_on(while_open(None, crate::session_log::task(link.open(mode))))??;
-        let ep = lease.endpoint.clone();
+        let mut lease = rt.block_on(while_open(None, crate::session_log::task(link.open(mode))))??;
         log!("viewer startup: setup {} ms, endpoint creation {} ms",
             bind_start.duration_since(auth_ready).as_millis(), bind_start.elapsed().as_millis());
         let first_limit = if relay_only && !a.relay_only && !link.testing_relay() { RELAY_TRY } else { Duration::from_secs(15) };
@@ -807,7 +916,7 @@ fn run_core(
             init_parts.1.len()
         );
         let dial_start = Instant::now();
-        let (first, funnel) = rt.block_on(while_open(None, dial_link(&ep, &mut link, relay_only, first_limit)))?;
+        let (first, funnel) = rt.block_on(while_open(None, initial_dial(&mut lease, &mut link, mode, first_limit)))?;
         (link, lease, mode, init_parts.0, dial_start, first, funnel)
     };
     let r = (|| -> Result<()> {
@@ -820,8 +929,8 @@ fn run_core(
         mode.relay_only = false;
         retried = true;
         lease = rt.block_on(while_open(None, link.open(mode)))??;
+        (first, funnel) = rt.block_on(while_open(None, initial_dial(&mut lease, &mut link, mode, Duration::from_secs(15))))?;
         ep = lease.endpoint.clone();
-        (first, funnel) = rt.block_on(while_open(None, dial_link(&ep, &mut link, false, Duration::from_secs(15))))?;
     } else if !mode.relay_only && link.from_lobby && !matches!(first, net::DialResult::Connected(_)) {
         // Cold-start recovery: if the first attempt raced relay/QAD startup or
         // hit a stale direct address, refresh candidates from the local node,
@@ -857,18 +966,21 @@ fn run_core(
             Ok::<_, anyhow::Error>(dial_link(&ep, &mut link, false, Duration::from_secs(10)).await)
         }))??;
     }
-    let no_answer = tr(
-        "连不上对方：没有回应（对方没开机、没联网、睡着了，或者找不到通路）",
-        "Cannot connect: no response (remote PC is off, offline, asleep, or unreachable)",
-    );
-    let connected = match first {
-        net::DialResult::Connected(conn) => Ok(conn),
-        // The handshake gave up: quinn's idle timeout.
-        net::DialResult::Failed(e) if format!("{e:#}").contains("timed out") => Err(anyhow!(no_answer)),
-        net::DialResult::Failed(e) => Err(anyhow!("{}{e:#}", tr("连不上对方：", "Cannot connect: "))),
-        net::DialResult::TimedOut => Err(anyhow!(no_answer)),
+    let conn = match first {
+        net::DialResult::Connected(conn) => conn,
+        result => {
+            let why = match result {
+                net::DialResult::Failed(e) if !net::is_connect_timeout(&e) => format!("{}{e:#}", tr("连不上对方：", "Cannot connect: ")),
+                _ => {
+                    let reply = rt.block_on(while_open(None, local_node_reply(format!("meet-status\t{}", link.id))))?;
+                    desktop_timeout(meet_inbound_only(reply.as_deref())).to_owned()
+                }
+            };
+            if link.from_lobby { emit_event(ViewEvent::DesktopDial(Some(why.clone()))); }
+            bail!("{why}");
+        }
     };
-    connected.and_then(|conn| {
+    {
         let connected_at = Instant::now();
         let dial_ms = connected_at.duration_since(dial_start).as_millis() as u64;
         let (init_path, _, init_rtt_ms) = net::selected_path(&conn);
@@ -929,7 +1041,7 @@ fn run_core(
             caps & !crate::proto::CAN_LOCK_KEYS
         };
         let (_, mut initial_caps) = watch::channel(caps);
-        let hello = desktop_hello(&mut initial_caps, link.proof(), hello_quality, hello_display, restore);
+        let hello = desktop_hello(&mut initial_caps, lease.proof.clone(), hello_quality, hello_display, restore);
         let first_stream = rt.block_on(while_open(Some(&conn), super::session::send_hello(&conn, hello, primary)))?;
         log!("viewer startup: QUIC connected in {dial_ms} ms via {} (rtt {}), funnel: [{}]",
             net::path_label(init_path), format_rtt_log(init_path, init_rtt_ms), format_dial_funnel(&initial_dial.funnel, retried));
@@ -947,7 +1059,7 @@ fn run_core(
             #[cfg(windows)]
             precompile,
         )
-    })
+    }
     })();
     rt.block_on(lease.close_owned());
     r
@@ -1402,6 +1514,55 @@ mod tests {
         assert!(new_live_wan("ok\t8.8.8.8:1", &mut seen).is_empty());
         assert_eq!(new_live_wan("ok\t8.8.8.8:3,8.8.8.8:4,8.8.8.8:5,8.8.8.8:6,8.8.8.8:7", &mut seen).len(), 4);
         assert!(new_live_wan("ok\t8.8.8.8:8", &mut seen).is_empty());
+    }
+
+    #[test]
+    fn issue225_meet_status_distinguishes_inbound_online_and_missing() {
+        assert_eq!(meet_inbound_only(Some("ok\t1\t1")), Some(true));
+        assert_eq!(meet_inbound_only(Some("ok\t1\t0")), Some(false));
+        for reply in [None, Some("ok\t0\t0"), Some("err\tstarting up"), Some("ok\t1"), Some("ok\t0\t1")] {
+            assert_eq!(meet_inbound_only(reply), None);
+        }
+        assert_ne!(desktop_timeout(Some(true)), desktop_timeout(Some(false)));
+        assert_ne!(desktop_timeout(Some(false)), desktop_timeout(None));
+    }
+
+    #[tokio::test]
+    async fn issue225_reverse_accept_rejects_wrong_peer_and_allows_viewer_to_open_control() -> Result<()> {
+        let alpn = crate::proto::REVERSE_DESKTOP_ALPN;
+        let local_ep = |alpns| async move {
+            Endpoint::builder(iroh::endpoint::presets::Minimal).relay_mode(iroh::RelayMode::Disabled)
+                .clear_ip_transports().bind_addr("127.0.0.1:0")?.alpns(alpns).bind().await.map_err(anyhow::Error::from)
+        };
+        let viewer = local_ep(vec![alpn.to_vec()]).await?;
+        let host = local_ep(Vec::new()).await?;
+        let wrong = local_ep(Vec::new()).await?;
+        let addr = EndpointAddr::new(viewer.id()).with_ip_addr(viewer.bound_sockets()[0]);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (accepted, dial) = tokio::join!(accept_reverse_peer(&viewer, host.id()), async {
+                let other = wrong.connect(addr.clone(), alpn).await?;
+                assert!(matches!(other.closed().await, ConnectionError::ApplicationClosed(_)));
+                host.connect(addr, alpn).await.map_err(anyhow::Error::from)
+            });
+            let (accepted, dial) = (accepted?, dial?);
+            assert_eq!(accepted.remote_id(), host.id());
+            let device = SecretKey::generate();
+            let hello = Msg::Hello { caps: 0, proof: crate::ident::issue(&device, viewer.id()), quality: Default::default(), vdisplay: Default::default() };
+            let (sent, received) = tokio::join!(async {
+                let (mut send, _recv) = accepted.open_bi().await?;
+                send.write_all(&hello.encode()).await?;
+                send.finish()?;
+                Ok::<_, anyhow::Error>(())
+            }, async {
+                let (_send, mut recv) = dial.accept_bi().await?;
+                let Msg::Hello { proof, .. } = read_msg(&mut recv).await? else { bail!("expected desktop Hello") };
+                assert_eq!(crate::ident::identify(dial.remote_id(), &proof)?, device.public());
+                Ok::<_, anyhow::Error>(())
+            });
+            sent?;
+            received
+        }).await??;
+        Ok(())
     }
 
     fn cli_link(flags: &[&str]) -> Link {

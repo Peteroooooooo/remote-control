@@ -1475,6 +1475,7 @@ mod tests {
             auto: true,
             met: "-".into(),
             status,
+            desktop_failure: None,
             on_lan: false,
             name: "Device".into(),
             ask: Ask::None,

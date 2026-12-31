@@ -526,6 +526,25 @@ impl Node {
                 notify = false;
                 id(1).ok_or_else(|| anyhow!("bad id")).map(|i| self.dial(i))
             }
+            "meet-status" if f.len() == 2 => {
+                notify = false;
+                id(1).ok_or_else(|| anyhow!("bad id")).map(|peer| {
+                    let conn = self.active_meet(peer);
+                    format!("{}\t{}", u8::from(conn.is_some()), u8::from(conn.is_some_and(|c| c.side().is_server())))
+                })
+            }
+            "reverse-dial" if f.len() == 4 => {
+                notify = false;
+                (|| {
+                    let peer = id(1).context("bad peer id")?;
+                    let viewer = id(2).context("bad viewer id")?;
+                    let port: u16 = f[3].parse().context("invalid viewer port")?;
+                    let conn = self.active_meet(peer).context("no active Meet connection")?;
+                    let (ok, reason) = self.sh.rt.block_on(meet::ask_reverse_dial(&conn, *viewer.as_bytes(), port, Duration::from_secs(4)))?;
+                    anyhow::ensure!(ok, "{reason}");
+                    Ok(String::new())
+                })()
+            }
             "dial-live-wan" => {
                 notify = false;
                 id(1).ok_or_else(|| anyhow!("bad id")).map(|i| {
@@ -1059,6 +1078,10 @@ impl Node {
             }
         });
         Ok(format!("{addr}\t{}", term::encode_hex_32(&token)))
+    }
+
+    fn active_meet(&self, id: EndpointId) -> Option<Connection> {
+        self.sh.st.lock().unwrap().peers.get(&id)?.conn.as_ref().filter(|c| c.close_reason().is_none()).cloned()
     }
 
     fn admin_call(&self, id: EndpointId, kind: u8, payload: String, wait: Duration) -> Result<String> {
@@ -1724,6 +1747,7 @@ pub(crate) fn request_timeout(req: &str, default: Duration) -> Duration {
         #[cfg(all(win_mac_desktop, target_os = "macos"))]
         "privacy-recover-local" => 30,
         "easytier-room" | "easytier-save" => 5,
+        "reverse-dial" => 10,
         "admin-trigger-update" => 200,
         "gamepad-install" => 180,
         "admin-check-update" | "admin-get-config" | "admin-set-config" | "prepare-update" => 30,
