@@ -2352,6 +2352,11 @@ fn terminal_and_admin_writes_require_current_owner_and_lock_policy() -> Result<(
             st.settings.lock_control = lock_control;
             #[cfg(linux_desktop)]
             {
+                st.settings.allow_root_desktop = false;
+                let expected = if crate::vdisplay_driver::is_elevated() { Err(net::CLOSE_DENIED) } else { Ok(()) };
+                assert_eq!(check_access(&st, &paired, Access::Desktop, || false), expected);
+                assert_eq!(check_access(&st, &allowed, Access::Desktop, || false), expected);
+                st.settings.allow_root_desktop = true;
                 assert_eq!(check_access(&st, &paired, Access::Desktop, || false), Ok(()));
                 assert_eq!(check_access(&st, &allowed, Access::Desktop, || false), Ok(()));
                 assert_eq!(check_access(&st, &removed, Access::Desktop, || false), Err(net::CLOSE_NOT_MET));

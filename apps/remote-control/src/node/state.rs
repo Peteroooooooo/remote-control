@@ -238,6 +238,19 @@ impl Shared {
         Ok(())
     }
 
+    #[cfg(linux_desktop)]
+    pub(super) fn set_root_desktop(&self, on: bool) -> Result<()> {
+        let mut st = self.st.lock().unwrap();
+        let mut next = Settings { allow_root_desktop: on, ..st.settings.clone() };
+        next.save_node(&store::settings_path(&self.opts.key))?;
+        st.settings = next;
+        // Registration holds the same lock. Terminal streams can share this slot.
+        if !on && let Some(h) = &st.hosting {
+            crate::sessions::SESSIONS.lock().unwrap().close_desktop_slot(Arc::as_ptr(&h.cut) as usize);
+        }
+        Ok(())
+    }
+
     pub(super) fn settings_changed(self: &Arc<Self>, st: &mut St, before: net::Relays) {
         if let Err(e) = st.settings.save_node(&store::settings_path(&self.opts.key)) {
             let prefix = crate::i18n::tr("设置保存失败：", "Failed to save settings: ");

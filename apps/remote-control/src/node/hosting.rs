@@ -233,7 +233,10 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
         // Approval can race a local downgrade or removal. Either revocation
         // already cut this slot, or it must see our registered connection.
         let mut st = sh.st.lock().unwrap();
-        if !can_register(&st, device, &token) {
+        let allowed = can_register(&st, device, &token);
+        #[cfg(linux_desktop)]
+        let allowed = allowed && check_access(&st, &device, Access::Desktop, || false).is_ok();
+        if !allowed {
             end_use(&mut st, &token, false);
             drop(st);
             conn.close(net::CLOSE_DISCONNECTED.into(), b"permission revoked");
@@ -1559,7 +1562,13 @@ pub(super) fn check_access(
             }
         }
         #[cfg(linux_desktop)]
-        Access::Desktop => return st.store.get(device).map(|_| ()).ok_or(net::CLOSE_NOT_MET),
+        Access::Desktop => {
+            st.store.get(device).ok_or(net::CLOSE_NOT_MET)?;
+            if crate::vdisplay_driver::is_elevated() && !st.settings.allow_root_desktop {
+                return Err(net::CLOSE_DENIED);
+            }
+            return Ok(());
+        }
         #[cfg(win_mac_desktop)]
         Access::Desktop => {}
     }

@@ -46,6 +46,14 @@ Packages depend on the distribution's shared libraries and do not bundle them. T
 
 The Vulkan loader alone does not provide a device. The desktop package recommends `mesa-vulkan-drivers` for the software Vulkan fallback on Ubuntu VMs without a working native adapter. Installing the desktop package without recommended packages requires a compatible system graphics driver already present. Software-rendered startup is not a performance qualification.
 
+## Sharing a root desktop
+
+Start the desktop build from the active root graphical login. In **Settings → Background**, enable **Allow remote access to the root desktop**. This switch is off by default. Turning it off disconnects the current desktop and blocks new desktop requests.
+
+Every connection requires local approval through Zenity, even for a paired device with automatic acceptance. Approving control gives the peer root privileges through the desktop. Clipboard sync and unattended desktop access stay off for these sessions.
+
+Wayland also needs a running PipeWire session and desktop portal approval. Some distributions skip PipeWire for root. In that case, use a local Xorg login or provide PipeWire for that session.
+
 ## Updater
 
 The Linux updater stays disabled. Local SHA-256 checksums detect corruption but do not establish update authenticity or bind an update to an OS, architecture or package flavor. The package metadata is not `latest-linux.json` and must not be served as an updater manifest. Do not enable self-updates until signed metadata binds the intended Linux artifact fields, the installer rejects mismatches, and installation, rollback, and service behavior have been verified. Debian packages should be upgraded by their package manager.

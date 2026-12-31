@@ -454,11 +454,13 @@ pub(crate) enum Display {
 }
 
 impl Display {
+    // GUI automation and file approvals do not use the interactive desktop grant.
     pub(crate) fn current() -> Result<Self> {
-        ensure!(
-            unsafe { libc::geteuid() } != 0,
-            "desktop sharing requires a logged-in non-root user"
-        );
+        ensure!(unsafe { libc::geteuid() } != 0, "this operation requires a non-root user");
+        Self::for_sharing()
+    }
+
+    fn for_sharing() -> Result<Self> {
         ensure!(
             std::env::var_os("STATE_DIRECTORY").is_none(),
             "system services cannot share a desktop"
@@ -470,7 +472,14 @@ impl Display {
         }
     }
 
-    fn question(self, control: bool) -> &'static str {
+    fn question(self, control: bool, root: bool) -> &'static str {
+        if root {
+            return if control {
+                tr("允许对方查看并以 root 管理员权限控制此桌面吗？", "Allow this device to view and control the desktop with root privileges?")
+            } else {
+                tr("允许对方仅查看 root 管理员桌面吗？", "Allow this device to view the root desktop without control?")
+            };
+        }
         match (self, control) {
             (Self::Wayland, false) => tr("允许对方仅查看你选择的屏幕吗？", "Share the screen you select for viewing only?"),
             (Self::Wayland, true) => tr(
@@ -484,6 +493,11 @@ impl Display {
             ),
         }
     }
+}
+
+// A saved grant must never silently extend to an administrator's desktop.
+fn sharing_permissions(root: bool, auto_accept: bool, clipboard: bool) -> (bool, bool) {
+    if root { (false, false) } else { (auto_accept, clipboard) }
 }
 
 const SESSION_UNAVAILABLE: &str = "Cannot verify the local graphical session or its lock state.";
@@ -571,7 +585,7 @@ pub async fn session(
         conn.close(proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"desktop request not supported");
         bail!("a non-private primary display is required");
     }
-    let display = Display::current().inspect_err(|_| {
+    let display = Display::for_sharing().inspect_err(|_| {
         conn.close(proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"desktop display unavailable");
     })?;
     #[cfg(not(feature = "wayland-host"))]
@@ -600,6 +614,10 @@ pub async fn session(
     let (wayland_control, wayland_clipboard) = (false, false);
     let can_control = matches!(display, Display::X11) || wayland_control;
     let control = !hello.vdisplay.read_only && can_control;
+    let root = unsafe { libc::geteuid() } == 0;
+    let (auto_accept, clipboard) = sharing_permissions(
+        root, auto_accept, control && (matches!(display, Display::X11) || wayland_clipboard),
+    );
     let allow_lock_wait = auto_accept && lock_control;
     let setup_failed = |_: &_| {
         if conn.close_reason().is_none() {
@@ -615,7 +633,7 @@ pub async fn session(
         require_unlocked(conn, "pre-consent", crate::wayland::unlocked().await)?;
         if !auto_accept {
             send.write_all(&Msg::Waiting.encode()).await.inspect_err(setup_failed)?;
-            let approval = consent::approved(conn, &peer, display.question(control), None).await;
+            let approval = consent::approved(conn, &peer, display.question(control, root), None).await;
             if let Some((code, reason)) = approval_rejection(approval) {
                 if conn.close_reason().is_none() {
                     conn.close(code.into(), reason.as_bytes());
@@ -635,7 +653,6 @@ pub async fn session(
         )
         .await.inspect_err(setup_failed)?;
     }
-    let clipboard = control && (matches!(display, Display::X11) || wayland_clipboard);
     ensure!(conn.close_reason().is_none(), "desktop session closed before stream");
     let allow_privacy = auto_accept && control && crate::privacy::available();
     let auto_privacy = allow_privacy && hello.vdisplay.auto_privacy;
@@ -1678,6 +1695,16 @@ mod clipfiles_transport_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_desktop_requires_local_approval_without_clipboard() {
+        for auto in [false, true] {
+            for clipboard in [false, true] {
+                assert_eq!(sharing_permissions(true, auto, clipboard), (false, false));
+                assert_eq!(sharing_permissions(false, auto, clipboard), (auto, clipboard));
+            }
+        }
+    }
 
     #[test]
     fn losing_path_selection_keeps_the_public_pause_until_recovery() {

@@ -109,6 +109,19 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
     let peek = node.request("peek");
     let row = peek.lines().find(|line| line.starts_with("settings\t")).context("settings missing")?;
     assert_eq!(row.split('\t').count(), 16);
+    #[cfg(linux_desktop)]
+    if crate::vdisplay_driver::is_elevated() {
+        assert!(peek.lines().any(|line| line == "root-desktop\t0"));
+        assert!(node.request("set\troot-desktop\t1\textra").starts_with("err\t"));
+        for value in ["1", "0"] {
+            assert_eq!(node.request(&format!("set\troot-desktop\t{value}")), "ok\t");
+            assert!(node.request("peek").lines().any(|line| line == format!("root-desktop\t{value}")));
+            assert_eq!(Settings::load(&dir.join("settings.txt")).allow_root_desktop, value == "1");
+        }
+    } else {
+        assert!(!peek.contains("root-desktop"));
+        assert!(node.request("set\troot-desktop\t1").starts_with("err\t"));
+    }
     assert!(node.request("set\tfleet\t1").starts_with("err\tunknown settings key"));
     #[cfg(not(win_mac_desktop))]
     {
@@ -555,6 +568,11 @@ impl Node {
                     "lan" => Ok(self.settings(|s| s.lan_visible = on)),
                     "boot" => Ok(self.settings(|s| s.boot_online = on)),
                     "lock" => Ok(self.settings(|s| s.lock_control = on)),
+                    #[cfg(linux_desktop)]
+                    "root-desktop" if crate::vdisplay_driver::is_elevated() => match &f[2..] {
+                        ["0" | "1"] => self.sh.set_root_desktop(on).map(|()| String::new()),
+                        _ => Err(anyhow!("root-desktop expects 0 or 1")),
+                    },
                     "awake" => Ok(self.settings(|s| s.stay_awake = on)),
                     #[cfg(any(win_mac_desktop, linux_desktop))]
                     "wake-display" => match &f[2..] {
@@ -770,6 +788,10 @@ impl Node {
             out += "files-active\n";
         }
         let s = &st.settings;
+        #[cfg(linux_desktop)]
+        if crate::vdisplay_driver::is_elevated() {
+            out += &format!("root-desktop\t{}\n", s.allow_root_desktop as u8);
+        }
         out += &format!(
             "settings\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             s.shown_name(),
