@@ -550,8 +550,8 @@ fn close_reason_text_for(err: &ConnectionError, en: bool) -> String {
     match code {
         0 | CLOSE_USER_EXIT => tr_for(en, "已断开连接", "Disconnected"),
         CLOSE_PRIVACY_INTERRUPTED => tr_for(
-            en, "黑屏遮罩已停止（进入安全桌面或遮罩意外退出），本次连接已结束。UAC 期间如需遮蔽实体屏幕，请使用物理隐私模式；UAC 仍须在对方电脑上确认。",
-            "Session ended: the black-screen overlay stopped (secure desktop or unexpected exit). Use physical privacy mode to keep the display private during UAC. UAC confirmation stays on the host.",
+            en, "黑屏遮罩意外退出，本次连接已结束。",
+            "Session ended: the black-screen overlay exited unexpectedly.",
         ),
         CLOSE_PRIVACY_REBIND => tr_for(en, "隐私显示器正在重新绑定", "The privacy display is being rebound."),
         CLOSE_LAYOUT_BUSY => tr_for(en, "显示布局正在切换", "The display layout is changing."),
@@ -2806,8 +2806,8 @@ mod tests {
         });
         let interrupted = app_close(CLOSE_PRIVACY_INTERRUPTED);
         for (en, phrases) in [
-            (false, ["安全桌面", "黑屏遮罩", "连接已结束", "物理隐私模式", "在对方电脑上确认"]),
-            (true, ["secure desktop", "black-screen overlay", "Session ended", "physical privacy mode", "on the host"]),
+            (false, ["黑屏遮罩", "意外退出", "连接已结束"]),
+            (true, ["black-screen overlay", "exited unexpectedly", "Session ended"]),
         ] {
             let text = close_reason_text_for(&interrupted, en);
             for phrase in phrases { assert!(text.contains(phrase), "{text}"); }

@@ -103,7 +103,6 @@ enum OverlayHandle {
     #[cfg(test)]
     Fake {
         healthy: Arc<std::sync::atomic::AtomicBool>,
-        desktop_shown: Arc<std::sync::atomic::AtomicBool>,
         stopped: Arc<std::sync::atomic::AtomicBool>,
         cursor_hidden: Arc<std::sync::atomic::AtomicBool>,
     },
@@ -115,13 +114,6 @@ impl OverlayHandle {
             Self::Real(g) => g.is_alive(),
             #[cfg(test)]
             Self::Fake { healthy, .. } => healthy.load(Ordering::SeqCst),
-        }
-    }
-    fn is_healthy(&self) -> bool {
-        match self {
-            Self::Real(g) => g.is_healthy(),
-            #[cfg(test)]
-            Self::Fake { healthy, desktop_shown, .. } => healthy.load(Ordering::SeqCst) && desktop_shown.load(Ordering::SeqCst),
         }
     }
     fn hide_cursor(&mut self) {
@@ -299,13 +291,7 @@ impl PrivacyController {
 
     pub fn overlay_healthy(&self) -> bool {
         self.inner.lease.lock().unwrap().as_ref().is_some_and(|l| {
-            matches!(&l.backend, PrivacyBackend::Overlay { guard } if guard.is_healthy())
-        })
-    }
-
-    pub fn is_overlay_broken(&self) -> bool {
-        self.inner.lease.lock().unwrap().as_ref().is_some_and(|l| {
-            matches!(&l.backend, PrivacyBackend::Overlay { guard } if !guard.is_healthy())
+            matches!(&l.backend, PrivacyBackend::Overlay { guard } if guard.is_alive())
         })
     }
 
@@ -397,7 +383,7 @@ impl PrivacyController {
         }
         let probe = match self.inner.lease.lock().unwrap().as_ref() {
             Some(l) => match &l.backend {
-                PrivacyBackend::Overlay { guard } if !guard.is_healthy() || l.console_session_id.is_none()
+                PrivacyBackend::Overlay { guard } if !guard.is_alive() || l.console_session_id.is_none()
                     || l.console_session_id != active_console() => LeaseProbe::OverlayBroken(l.lease_id),
                 PrivacyBackend::Physical => LeaseProbe::Physical(l.lease_id),
                 _ => LeaseProbe::Healthy,
@@ -520,7 +506,7 @@ impl PrivacyController {
                         if prefer_physical && request != PrivacyRequest::Automatic {
                             bail!("{}", tr("请先关闭隐私屏再切换模式", "Please turn off privacy screen before switching mode"));
                         }
-                        let healthy = guard.is_healthy();
+                        let healthy = guard.is_alive();
                         if healthy { a.lock_failed = false; }
                         Some(ExistingLease::Overlay { lease_id: a.lease_id, healthy })
                     }
@@ -1200,24 +1186,19 @@ impl PrivacyController {
             ScheduledAction::PrivacyDisconnect { lease_id, owner_peer_id, retries_left } => {
                 let _op = self.inner.op_lock.lock().unwrap();
                 let interrupted = self.was_overlay_lease_broken(lease_id);
-                let (exited, defer_lock) = {
+                let exited = {
                     let st = self.inner.lease.lock().unwrap();
                     let Some(l) = st.as_ref().filter(|l| l.lease_id == lease_id && l.owner_peer_id == owner_peer_id) else { return };
                     if !interrupted && crate::host::peer_has_primary(&owner_peer_id) { return; }
-                    match &l.backend {
-                        PrivacyBackend::Overlay { guard } if interrupted => (!guard.is_alive(), !guard.is_healthy()),
-                        _ => (false, false),
-                    }
+                    matches!(&l.backend, PrivacyBackend::Overlay { guard } if interrupted && !guard.is_alive())
                 };
                 if exited {
                     self.disable_overlay_on_break_locked(lease_id, "overlay_exited");
                     return;
                 }
-                if !defer_lock {
-                    match self.disable_locked_with(true, || self.disable_physical_topology(), lock_fn) {
-                        Ok(()) => return,
-                        Err(e) => log!("privacy: disconnect lock/unmask failed (lease={lease_id}, retries_left={retries_left}): {e:#}"),
-                    }
+                match self.disable_locked_with(true, || self.disable_physical_topology(), lock_fn) {
+                    Ok(()) => return,
+                    Err(e) => log!("privacy: disconnect lock/unmask failed (lease={lease_id}, retries_left={retries_left}): {e:#}"),
                 }
                 if retries_left > 0
                     && let Err(e) = self.queue_action(Duration::from_secs(5), ScheduledAction::PrivacyDisconnect {
@@ -1268,7 +1249,6 @@ mod pending_overlay_tests {
         (
             OverlayHandle::Fake {
                 healthy: healthy.clone(),
-                desktop_shown: Arc::new(AtomicBool::new(true)),
                 stopped: stopped.clone(),
                 cursor_hidden: cursor_hidden.clone(),
             },

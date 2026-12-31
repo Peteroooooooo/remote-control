@@ -129,8 +129,8 @@ pub fn close_text(code: u32) -> &'static str {
         ),
         CLOSE_DISCONNECTED => tr("对方已断开连接", "Disconnected by remote PC"),
         CLOSE_PRIVACY_INTERRUPTED => tr(
-            "黑屏遮罩已停止（进入安全桌面或遮罩意外退出），本次连接已结束。UAC 期间如需遮蔽实体屏幕，请使用物理隐私模式；UAC 仍须在对方电脑上确认。",
-            "Session ended: the black-screen overlay stopped (secure desktop or unexpected exit). Use physical privacy mode to keep the display private during UAC. UAC confirmation stays on the host.",
+            "黑屏遮罩意外退出，本次连接已结束。",
+            "Session ended: the black-screen overlay exited unexpectedly.",
         ),
         CLOSE_PRIVACY_REBIND => tr("隐私显示器正在重新绑定", "The privacy display is being rebound."),
         CLOSE_LAYOUT_BUSY => tr("显示布局正在切换", "The display layout is changing."),

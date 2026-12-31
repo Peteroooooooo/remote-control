@@ -1448,7 +1448,7 @@ mod tests {
             error_code: code.into(), reason: bytes::Bytes::from_static(b"stale detail\n@status connected"),
         });
         let text = close_text(code);
-        assert!(text.contains(tr("物理隐私模式", "physical privacy mode")));
+        assert!(text.contains(tr("黑屏遮罩", "black-screen overlay")));
         assert_eq!(text.lines().count(), 1);
         assert_eq!(why_closed(&reason).as_deref(), Some(text));
         assert_eq!(refusal(reason.clone(), Some(text)).as_deref(), Some(text));

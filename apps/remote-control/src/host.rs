@@ -2161,7 +2161,7 @@ async fn display_op_worker(
                                 let has_target = !target_id.is_empty();
                                 #[cfg(windows)]
                                 if !has_target && (sh.stop.load(Ordering::Acquire) || !privacy.is_overlay_active()
-                                    || !privacy.overlay_healthy() || !crate::desktop::user_desktop_shown()) {
+                                    || !privacy.overlay_healthy()) {
                                     return Err(pipeline::fail_overlay_privacy(&sh, &wtx, &conn, "Overlay enable post-check failed",
                                         crate::i18n::tr("黑屏遮罩隐私保护已中断，画面已停止",
                                             "Black-screen overlay privacy protection ended; streaming stopped").into(),

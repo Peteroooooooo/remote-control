@@ -253,7 +253,6 @@ pub(crate) fn check_overlay_integrity(
     sh: &PipeShared,
     info: &UnboundedSender<Msg>,
     conn: &iroh::endpoint::Connection,
-    users_desktop: bool,
     bound_overlay_lease: &mut Option<u64>,
 ) -> Result<()> {
     let Some(p) = &sh.privacy else { return Ok(()); };
@@ -265,29 +264,18 @@ pub(crate) fn check_overlay_integrity(
     }
     *bound_overlay_lease = current_overlay;
     let Some(lease_id) = current_overlay else { return Ok(()); };
-    let broken = if !users_desktop || !crate::desktop::user_desktop_shown() {
-        Some((
-            "secure_desktop",
-            "Overlay privacy ended on secure desktop",
-            crate::i18n::tr(
-                "已切换到锁屏或安全桌面，远程画面已停止",
-                "Switched to the lock screen or a secure desktop; streaming stopped",
-            ),
-        ))
-    } else if !p.overlay_healthy() {
-        Some((
-            "overlay_exited",
+    if !p.overlay_healthy() {
+        return Err(fail_overlay_privacy(
+            sh,
+            info,
+            conn,
             "Overlay privacy process exited",
             crate::i18n::tr(
                 "黑屏遮罩窗口异常退出，隐私保护已中断并停止画面",
                 "Black-screen overlay exited unexpectedly; privacy protection stopped",
-            ),
-        ))
-    } else {
-        None
-    };
-    if let Some((reason, code, user_msg)) = broken {
-        return Err(fail_overlay_privacy(sh, info, conn, code, user_msg.into(), Some((lease_id, reason))));
+            ).into(),
+            Some((lease_id, "overlay_exited")),
+        ));
     }
     Ok(())
 }
@@ -554,15 +542,11 @@ impl Recovery {
     fn wait_for_output(
         &self,
         exact: bool,
-        overlay: bool,
         state: crate::desktop::DesktopState,
         rdp: bool,
         backend: Option<Backend>,
         e: &anyhow::Error,
     ) -> bool {
-        if overlay {
-            return false;
-        }
         if !exact && (!state.is_user() || rdp) {
             return true;
         }
@@ -697,7 +681,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
             private_blocked = Some(hold);
             sh.wake_win_watch();
         }
-        if let Err(err) = check_overlay_integrity(&sh, &info, &tx.conn, true, &mut bound_overlay_lease) {
+        if let Err(err) = check_overlay_integrity(&sh, &info, &tx.conn, &mut bound_overlay_lease) {
             result = Err(err);
             break;
         }
@@ -719,12 +703,11 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
         }
         let state = crate::desktop::DesktopState::current();
         let rdp = crate::desktop::active_rdp_session();
-        let next = backend.and_then(|b| recovery.fallback(b, exact || overlay, &e));
+        let next = backend.and_then(|b| recovery.fallback(b, exact || (overlay && state.is_user()), &e));
         if let Some(next_backend) = next
             && !state.is_user()
             && crate::desktop::enabled()
             && !exact
-            && !overlay
         {
             log!("capture: {e:#}; trying {next_backend}");
             recovery.retry = Some(next_backend);
@@ -734,7 +717,7 @@ pub fn run(cfg: PipeConfig, tx: Arc<VideoTx>, sh: Arc<PipeShared>, info: Unbound
         if matches!(code, Some(E_ACCESSDENIED | DXGI_ERROR_ACCESS_DENIED | DXGI_ERROR_SESSION_DISCONNECTED)) {
             cached_gpu = None;
         }
-        if recovery.wait_for_output(exact, overlay, state, rdp, backend, &e) {
+        if recovery.wait_for_output(exact, state, rdp, backend, &e) {
             sh.capture_waiting.store(!rdp, Ordering::Release);
             loop {
                 std::thread::sleep(Duration::from_millis(500));
@@ -1371,7 +1354,7 @@ fn run_once(
     let desktop = match crate::desktop::follow() {
         Ok(d) => d,
         Err(e) => {
-            check_overlay_integrity(sh, info, &tx.conn, false, bound_overlay_lease)?;
+            check_overlay_integrity(sh, info, &tx.conn, bound_overlay_lease)?;
             return Err(e);
         }
     };
@@ -1379,7 +1362,7 @@ fn run_once(
     if users_desktop {
         sh.capture_waiting.store(false, Ordering::Release);
     }
-    check_overlay_integrity(sh, info, &tx.conn, users_desktop, bound_overlay_lease)?;
+    check_overlay_integrity(sh, info, &tx.conn, bound_overlay_lease)?;
     let returned_from_non_default = previous_desktop
         .as_deref()
         .is_some_and(|d| !d.eq_ignore_ascii_case("Default"));
@@ -1449,8 +1432,8 @@ fn run_once(
     let target_hwnd = sh.target_window.load(Ordering::Acquire);
     let bound = sh.monitors.needs_output_bound_capture();
     let exact = sh.monitors.requires_exact_output() || bound;
-    check_overlay_integrity(sh, info, &tx.conn, users_desktop, bound_overlay_lease)?;
-    let overlay_on = overlay_active(sh);
+    check_overlay_integrity(sh, info, &tx.conn, bound_overlay_lease)?;
+    let overlay_on = users_desktop && overlay_active(sh);
     let wgc_target = recovery.wgc_target(&sh.monitors, &snapshot, exact, target_hwnd,
         users_desktop && (desktop.is_some() || crate::desktop::user_desktop_shown()));
     recovery.prepare_wgc(wgc_target.as_ref(), &display_name)?;
@@ -1890,13 +1873,7 @@ fn stream(
         // switch (the Winlogon desktop is often still); look every 200 ms.
         if desktop_checked.elapsed() >= Duration::from_millis(200) {
             desktop_checked = Instant::now();
-            check_overlay_integrity(
-                sh,
-                info,
-                &tx.conn,
-                desktop.is_none_or(|d| d.eq_ignore_ascii_case("Default")),
-                bound_overlay_lease,
-            )?;
+            check_overlay_integrity(sh, info, &tx.conn, bound_overlay_lease)?;
             if crate::desktop::switched() {
                 return Ok(Next::Capture);
             }
@@ -3188,28 +3165,25 @@ mod tests {
         assert!(!Recovery::is_no_display_wait(false, true, &absent));
         assert!(!Recovery::is_no_display_wait(false, false, &timeout));
 
-        // Non-User (Uac/Locked) or active RDP waits when !exact && !overlay.
+        // Non-User (Uac/Locked) or active RDP waits when !exact (including overlay mode).
         for state in [DesktopState::Uac, DesktopState::Locked] {
-            assert!(recovery.wait_for_output(false, false, state, false, Some(Backend::Dxgi), &denied));
-            assert!(recovery.wait_for_output(false, false, state, false, Some(Backend::Dxgi), &timeout));
-            assert!(!recovery.wait_for_output(false, true, state, false, Some(Backend::Dxgi), &denied));
-            // exact=true static Winlogon DXGI TimedOut waits non-fatally when !overlay.
-            assert!(recovery.wait_for_output(true, false, state, false, Some(Backend::Dxgi), &timeout));
-            assert!(!recovery.wait_for_output(true, true, state, false, Some(Backend::Dxgi), &timeout));
-            assert!(!recovery.wait_for_output(true, false, state, false, Some(Backend::Wgc), &timeout));
-            assert!(!recovery.wait_for_output(true, false, state, false, Some(Backend::Dxgi), &denied));
-            assert!(!recovery.wait_for_output(true, false, state, false, Some(Backend::Dxgi), &unavailable));
+            assert!(recovery.wait_for_output(false, state, false, Some(Backend::Dxgi), &denied));
+            assert!(recovery.wait_for_output(false, state, false, Some(Backend::Dxgi), &timeout));
+            // exact=true static Winlogon DXGI TimedOut waits non-fatally.
+            assert!(recovery.wait_for_output(true, state, false, Some(Backend::Dxgi), &timeout));
+            assert!(!recovery.wait_for_output(true, state, false, Some(Backend::Wgc), &timeout));
+            assert!(!recovery.wait_for_output(true, state, false, Some(Backend::Dxgi), &denied));
+            assert!(!recovery.wait_for_output(true, state, false, Some(Backend::Dxgi), &unavailable));
         }
 
-        // Active RDP waits even on User state when !exact && !overlay.
-        assert!(recovery.wait_for_output(false, false, DesktopState::User, true, Some(Backend::Dxgi), &denied));
-        assert!(!recovery.wait_for_output(true, false, DesktopState::User, true, Some(Backend::Dxgi), &timeout));
-        assert!(!recovery.wait_for_output(false, true, DesktopState::User, true, Some(Backend::Dxgi), &denied));
+        // Active RDP waits even on User state when !exact.
+        assert!(recovery.wait_for_output(false, DesktopState::User, true, Some(Backend::Dxgi), &denied));
+        assert!(!recovery.wait_for_output(true, DesktopState::User, true, Some(Backend::Dxgi), &timeout));
 
         // Normal User desktop without RDP never enters output-wait.
-        assert!(!recovery.wait_for_output(false, false, DesktopState::User, false, Some(Backend::Dxgi), &denied));
-        assert!(!recovery.wait_for_output(false, false, DesktopState::User, false, Some(Backend::Dxgi), &timeout));
-        assert!(!recovery.wait_for_output(true, false, DesktopState::User, false, Some(Backend::Dxgi), &timeout));
+        assert!(!recovery.wait_for_output(false, DesktopState::User, false, Some(Backend::Dxgi), &denied));
+        assert!(!recovery.wait_for_output(false, DesktopState::User, false, Some(Backend::Dxgi), &timeout));
+        assert!(!recovery.wait_for_output(true, DesktopState::User, false, Some(Backend::Dxgi), &timeout));
     }
 
     #[test]
@@ -3224,8 +3198,8 @@ mod tests {
             assert_eq!(r.fallback(Wgc, false, &err), None);
             assert_eq!(r.fallback(Dxgi, false, &err), None);
             assert!(r.recheck(&err));
-            assert!(r.wait_for_output(false, false, DesktopState::Locked, false, Some(Dxgi), &err));
-            assert!(!r.wait_for_output(false, false, DesktopState::User, false, Some(Dxgi), &err));
+            assert!(r.wait_for_output(false, DesktopState::Locked, false, Some(Dxgi), &err));
+            assert!(!r.wait_for_output(false, DesktopState::User, false, Some(Dxgi), &err));
             assert_eq!(r.retry, Some(Dxgi));
             assert_eq!(r.begin(now + Duration::from_secs(2)), deadline);
             assert!(r.check(now + Duration::from_secs(7)).is_ok());

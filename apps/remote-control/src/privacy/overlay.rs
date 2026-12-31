@@ -598,10 +598,6 @@ impl OverlayGuard {
         self.alive.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn is_healthy(&self) -> bool {
-        self.is_alive() && crate::desktop::user_desktop_shown()
-    }
-
     pub(crate) fn hide_cursor(&mut self) {
         self.child.hide_cursor();
     }
