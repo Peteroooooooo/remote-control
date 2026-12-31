@@ -226,7 +226,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
     #[cfg(linux_desktop)]
     let _ = (allow_privacy, new_slot);
     #[cfg(linux_desktop)]
-    let (grant, lock_control);
+    let lock_control;
     #[cfg(win_mac_desktop)]
     let peer_id = device.to_string();
     {
@@ -248,14 +248,6 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
         let slot = Arc::as_ptr(&token) as usize;
         #[cfg(linux_desktop)]
         {
-            // A later promotion must not upgrade this connection's admission.
-            grant = if crate::vdisplay_driver::is_elevated() {
-                LinuxDesktopGrant::RootPrompt
-            } else if auto_accept {
-                LinuxDesktopGrant::UserAuto
-            } else {
-                LinuxDesktopGrant::UserPrompt
-            };
             lock_control = st.settings.lock_control;
             crate::sessions::track_slot(&conn, slot);
         }
@@ -312,7 +304,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
     };
     #[cfg(linux_desktop)]
     let r = host::session(
-        conn.clone(), send, recv, hello, sh.opts.key.clone(), format!("{name} ({device})"), device, grant, lock_control,
+        conn.clone(), send, recv, hello, sh.opts.key.clone(), format!("{name} ({device})"), device, auto_accept, lock_control,
     ).await;
     #[cfg(win_mac_desktop)]
     let r = host::session(
@@ -356,9 +348,6 @@ fn end_desktop_use(
     st: &mut St, device: EndpointId, token: &HostingToken, reason: Option<&iroh::endpoint::ConnectionError>,
 ) -> bool {
     // Linux may have promoted this peer to "My devices" in the session prompt.
-    #[cfg(linux_desktop)]
-    let stored_auto = current_linux_desktop_grant(st, &device) == Ok(LinuxDesktopGrant::UserAuto);
-    #[cfg(not(linux_desktop))]
     let stored_auto = st.store.get(&device).is_some_and(|d| d.auto_accept);
     let lost = stored_auto && transport_lost(reason);
     let keep_term = st.hosting.as_ref().is_some_and(|h| Arc::ptr_eq(&h.cut, token) && h.term_granted);
@@ -1573,7 +1562,11 @@ pub(super) fn check_access(
             }
         }
         #[cfg(linux_desktop)]
-        Access::Desktop => return current_linux_desktop_grant(st, device).map(|_| ()),
+        Access::Desktop => return linux_desktop_access(
+            st.store.get(device).is_some(),
+            crate::vdisplay_driver::is_elevated(),
+            st.settings.allow_root_desktop,
+        ),
         #[cfg(win_mac_desktop)]
         Access::Desktop => {}
     }
@@ -1582,29 +1575,12 @@ pub(super) fn check_access(
 }
 
 #[cfg(any(linux_desktop, test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LinuxDesktopGrant { UserPrompt, UserAuto, RootPrompt }
-
-#[cfg(any(linux_desktop, test))]
-pub(super) fn linux_desktop_grant(
-    paired: bool, stored_auto: bool, elevated: bool, allow_root_desktop: bool,
-) -> Result<LinuxDesktopGrant, u32> {
-    match (paired, elevated, allow_root_desktop, stored_auto) {
-        (false, ..) => Err(net::CLOSE_NOT_MET),
-        (true, true, false, _) => Err(net::CLOSE_DENIED),
-        (true, true, true, _) => Ok(LinuxDesktopGrant::RootPrompt),
-        (true, false, _, true) => Ok(LinuxDesktopGrant::UserAuto),
-        (true, false, _, false) => Ok(LinuxDesktopGrant::UserPrompt),
-    }
-}
-
-#[cfg(linux_desktop)]
-fn current_linux_desktop_grant(st: &St, device: &EndpointId) -> Result<LinuxDesktopGrant, u32> {
-    let saved = st.store.get(device);
-    linux_desktop_grant(
-        saved.is_some(), saved.is_some_and(|d| d.auto_accept),
-        crate::vdisplay_driver::is_elevated(), st.settings.allow_root_desktop,
-    )
+pub(super) fn linux_desktop_access(
+    paired: bool, elevated: bool, allow_root_desktop: bool,
+) -> Result<(), u32> {
+    if !paired { return Err(net::CLOSE_NOT_MET); }
+    if elevated && !allow_root_desktop { return Err(net::CLOSE_DENIED); }
+    Ok(())
 }
 
 #[cfg(win_mac_desktop)]
@@ -1730,12 +1706,6 @@ async fn admit_inner(
         let name = sh.shown_name(&st, &device);
         let listed = st.store.get(&device).cloned();
         let auto_accept = listed.as_ref().is_some_and(|d| d.auto_accept);
-        #[cfg(linux_desktop)]
-        let auto_accept = if access == Access::Desktop {
-            current_linux_desktop_grant(&st, &device) == Ok(LinuxDesktopGrant::UserAuto)
-        } else {
-            auto_accept
-        };
         hosting_over(&mut st);
         // Decouple trusted headless CLI (exec / cp / shell) from the exclusive desktop slot so
         // viewing a remote desktop on one device never blocks another trusted device's CLI.

@@ -75,8 +75,6 @@ mod relay;
 mod request;
 mod state;
 
-#[cfg(linux_desktop)]
-pub(crate) use hosting::LinuxDesktopGrant;
 pub use lifecycle::run_headless;
 #[cfg(linux_desktop)]
 pub(crate) use lifecycle::start_local;

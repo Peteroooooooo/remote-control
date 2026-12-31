@@ -918,8 +918,8 @@ impl App {
                 let title = tr("允许 root 桌面被控", "Allow remote access to the root desktop");
                 Item::new(Lead::Icon(ic::SHIELD), title)
                     .desc(tr(
-                        "每次连接都需本机确认。关闭后立即断开当前远程桌面。",
-                        "Each connection needs local approval. Turning this off ends the current desktop session.",
+                        "开启后可远程访问当前 root 桌面，「我的设备」可直接免确认连入。关闭后立即断开当前远程桌面。",
+                        "Allow remote access to the current root desktop; \"My Devices\" can connect unattended. Turning this off ends the current desktop session.",
                     ))
                     .show(ui, |ui| {
                         if switch(ui, &mut enabled, true, title).changed() {

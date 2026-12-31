@@ -50,9 +50,9 @@ The Vulkan loader alone does not provide a device. The desktop package recommend
 
 Start the desktop build from the active root graphical login. In **Settings → Background**, enable **Allow remote access to the root desktop**. This switch is off by default. Turning it off disconnects the current desktop and blocks new desktop requests.
 
-Every connection requires local approval through Zenity, even for a paired device with automatic acceptance (and incoming auto-accept peers cannot preempt an active root desktop session). Approving control gives the peer root privileges through the desktop. Clipboard sync and unattended desktop access stay off for these sessions.
+Once enabled, root desktop sharing follows the same access rules as a normal user session: paired "My Devices" with automatic acceptance can connect unattended (including clipboard sync and lock-screen handling), while other paired devices require local approval through Zenity with a root-privilege warning. Unpaired devices and background systemd services (`STATE_DIRECTORY`) remain blocked.
 
-Wayland also needs a running PipeWire session and desktop portal approval, and portal restore tokens are not persisted for root sessions. Some distributions skip PipeWire for root. In that case, use a local Xorg login or provide PipeWire for that session.
+Wayland also needs a running PipeWire session and desktop portal. Some distributions skip PipeWire for root. In that case, use a local Xorg login or provide PipeWire for that session.
 
 ## Updater
 

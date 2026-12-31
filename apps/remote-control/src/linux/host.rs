@@ -16,7 +16,6 @@ use tokio::sync::{Notify, mpsc::{self, error::TryRecvError}, watch};
 use crate::{
     i18n::tr,
     net,
-    node::LinuxDesktopGrant,
     proto::{self, Msg, Quality, VdisplayHello, VdisplaySpec, read_msg},
     sessions,
     video_tx::{OutputFence, OutputHold, VideoTx},
@@ -480,16 +479,16 @@ impl Display {
                 "Allow this device to view the selected screen on the root desktop without control?",
             ),
             (Self::Wayland, true, true) => tr(
-                "允许对方查看并以 root 管理员权限控制你选择的屏幕吗？",
-                "Allow this device to view and control the selected screen with root privileges?",
+                "允许对方查看并以 root 管理员权限控制你选择的屏幕，并在授权后双向同步剪贴板文字吗？",
+                "Allow this device to view and control the selected screen with root privileges, and sync text clipboard two-way if granted?",
             ),
             (Self::X11, false, true) => tr(
                 "允许对方仅查看整个 root 管理员 X11 桌面（所有显示器）吗？",
                 "Allow this device to view the entire root X11 desktop (all monitors) without control?",
             ),
             (Self::X11, true, true) => tr(
-                "允许对方查看并以 root 管理员权限控制整个 X11 桌面（所有显示器）吗？",
-                "Allow this device to view and control the entire X11 desktop (all monitors) with root privileges?",
+                "允许对方查看并以 root 管理员权限控制整个 X11 桌面（所有显示器），并双向分享剪贴板文字以及复制的文件和文件夹内容吗？文件管理器可能在粘贴前读取文件。",
+                "Allow this device to view and control the entire X11 desktop (all monitors) with root privileges, and share clipboard text and copied files and folders two-way? File managers may read files before paste.",
             ),
             (Self::Wayland, false, false) => tr("允许对方仅查看你选择的屏幕吗？", "Share the screen you select for viewing only?"),
             (Self::Wayland, true, false) => tr(
@@ -503,10 +502,6 @@ impl Display {
             ),
         }
     }
-}
-
-fn clipboard_allowed(grant: LinuxDesktopGrant, control: bool, backend_clipboard: bool) -> bool {
-    grant != LinuxDesktopGrant::RootPrompt && control && backend_clipboard
 }
 
 const SESSION_UNAVAILABLE: &str = "Cannot verify the local graphical session or its lock state.";
@@ -551,7 +546,7 @@ pub async fn session(
     key_path: std::path::PathBuf,
     peer: String,
     device: EndpointId,
-    grant: LinuxDesktopGrant,
+    auto_accept: bool,
     lock_control: bool,
 ) -> Result<()> {
     // The node registered this connection under its admission mutex. The
@@ -618,9 +613,8 @@ pub async fn session(
     let (wayland_control, wayland_clipboard) = (false, false);
     let can_control = matches!(display, Display::X11) || wayland_control;
     let control = !hello.vdisplay.read_only && can_control;
-    let root = grant == LinuxDesktopGrant::RootPrompt;
-    let auto_accept = grant == LinuxDesktopGrant::UserAuto;
-    let clipboard = clipboard_allowed(grant, control, matches!(display, Display::X11) || wayland_clipboard);
+    let root = crate::vdisplay_driver::is_elevated();
+    let clipboard = control && (matches!(display, Display::X11) || wayland_clipboard);
     let allow_lock_wait = auto_accept && lock_control;
     let setup_failed = |_: &_| {
         if conn.close_reason().is_none() {
@@ -1700,18 +1694,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn root_desktop_requires_local_approval_without_clipboard() {
-        use LinuxDesktopGrant::{RootPrompt, UserAuto, UserPrompt};
+    fn root_desktop_prompt_distinguishes_display_and_privilege() {
         for control in [false, true] {
-            for backend in [false, true] {
-                assert!(!clipboard_allowed(RootPrompt, control, backend));
-                for grant in [UserPrompt, UserAuto] {
-                    assert_eq!(clipboard_allowed(grant, control, backend), control && backend);
-                }
-            }
+            assert_ne!(Display::Wayland.question(control, true), Display::X11.question(control, true));
+            assert_ne!(Display::Wayland.question(control, true), Display::Wayland.question(control, false));
+            assert_ne!(Display::X11.question(control, true), Display::X11.question(control, false));
         }
-        assert_ne!(Display::Wayland.question(true, true), Display::X11.question(true, true));
-        assert_ne!(Display::Wayland.question(false, true), Display::X11.question(false, true));
     }
 
     #[test]
