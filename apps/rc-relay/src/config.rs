@@ -18,7 +18,7 @@
 //! https_bind_addr = "[::]:7843"           # relay, /rc/claim, /rc/guests, /rc/invites, /rc/meet
 //! quic_bind_addr = "[::]:7842"            # QUIC address discovery
 //! cert_mode = "Reloading"                 # or "Manual" (read once); default "SelfSigned"
-//! manual_cert_path = "/etc/rc-relay/tls/cert.pem"
+//! manual_cert_path = "/etc/rc-relay/tls/fullchain.pem"
 //! manual_key_path = "/etc/rc-relay/tls/key.pem"
 //! ```
 

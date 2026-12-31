@@ -39,9 +39,9 @@ volumes:
 ## 地址、域名与证书
 
 - **默认（固定公网 IPv4 / IPv6）**：零配置。自动探测公网 IP 并生成自签证书，地址与证书指纹编码在中转码中（服务器 IP 变更后需重新贴码）。
-- **动态 IP / 绑定域名**：添加环境变量 `RC_RELAY_PUBLIC: "relay.example.com"`（若使用 Cloudflare DNS，需设为仅 DNS 灰云）。
+- **动态 IP / 绑定域名**：无需 `config.toml` 或额外证书，直接添加环境变量 `RC_RELAY_PUBLIC: "relay.example.com"` 即可继续使用默认自签证书（若使用 Cloudflare DNS，需设为仅 DNS 灰云）。
 - **非 `host` 网络模式**：映射 `7843:7843/tcp`、`7843:7843/udp` 与 `7842:7842/udp`，并通过 `RC_RELAY_PUBLIC` 指定公网 IP 或域名。
-- **自定义 TLS 证书**：创建 `/etc/rc-relay/config.toml`（参考 [deploy/config.example.toml](deploy/config.example.toml)）并挂载证书目录（容器默认以 `uid 10001` 运行，需具备私钥读取权限）：
+- **自定义 TLS 证书（仅用于公共 CA 证书）**：仅当你有 Let's Encrypt 等公共 CA 签发的证书时才需创建 `/etc/rc-relay/config.toml`（参考 [deploy/config.example.toml](deploy/config.example.toml)）并挂载证书目录（容器默认以 `uid 10001` 运行，需具备私钥读取权限）。此模式生成的短中转码不含证书指纹，客户端会通过内置公共根证书校验，`manual_cert_path` **必须指向包含中间证书的完整证书链（如 `fullchain.pem`）**，填单张叶子证书（`cert.pem`）或自签证书会报 `UnknownIssuer`：
 
   ```toml
   state_dir = "/var/lib/rc-relay"
@@ -49,7 +49,7 @@ volumes:
 
   [tls]
   cert_mode = "Reloading"      # 定期重读证书，续期无需重启
-  manual_cert_path = "/etc/rc-relay/tls/cert.pem"
+  manual_cert_path = "/etc/rc-relay/tls/fullchain.pem"
   manual_key_path = "/etc/rc-relay/tls/key.pem"
   ```
 

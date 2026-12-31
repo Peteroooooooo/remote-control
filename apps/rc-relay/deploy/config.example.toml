@@ -9,5 +9,7 @@ enable_quic_addr_discovery = true
 https_bind_addr = "[::]:7843"
 quic_bind_addr = "[::]:7842"
 cert_mode = "Reloading"
-manual_cert_path = "/etc/rc-relay/tls/cert.pem"
+# Must be the full certificate chain (leaf + intermediate CA) from a publicly trusted CA
+# (e.g. Let's Encrypt fullchain.pem); leaf-only or self-signed certs will fail with UnknownIssuer.
+manual_cert_path = "/etc/rc-relay/tls/fullchain.pem"
 manual_key_path = "/etc/rc-relay/tls/key.pem"

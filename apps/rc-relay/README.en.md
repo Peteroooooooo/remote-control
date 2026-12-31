@@ -37,9 +37,9 @@ Persistent state (relay codes, members, self-signed certificate) is stored in `/
 ## Addresses, Domains & TLS
 
 - **Default (Static Public IPv4 / IPv6)**: Zero config. Automatically detects public IPs, generates a self-signed certificate, and encodes the address and certificate fingerprint into the relay code (re-paste the code if the server IP changes).
-- **Dynamic IP / Custom Domain**: Set environment variable `RC_RELAY_PUBLIC: "relay.example.com"` (use DNS-only gray cloud if on Cloudflare).
+- **Dynamic IP / Custom Domain**: No `config.toml` or custom certificate is needed—just set `RC_RELAY_PUBLIC: "relay.example.com"` to keep using the default self-signed certificate (use DNS-only gray cloud if on Cloudflare).
 - **Non-`host` Network Mode**: Map `7843:7843/tcp`, `7843:7843/udp`, and `7842:7842/udp`, and set `RC_RELAY_PUBLIC` to your public IP or domain.
-- **Custom TLS Certificate**: Mount `/etc/rc-relay/config.toml` (see [deploy/config.example.toml](deploy/config.example.toml)) and your certificate directory (container runs as `uid 10001` by default and needs read access to the private key):
+- **Custom TLS Certificate (Public CA Only)**: Only needed if you use a certificate issued by a publicly trusted CA (e.g. Let's Encrypt). Mount `/etc/rc-relay/config.toml` (see [deploy/config.example.toml](deploy/config.example.toml)) and your certificate directory (container runs as `uid 10001` by default and needs read access to the private key). Relay codes in this mode omit the certificate fingerprint and are verified against embedded Mozilla roots, so `manual_cert_path` **must point to the full certificate chain (e.g. `fullchain.pem`, including intermediate CA certs)**—a leaf-only `cert.pem` or self-signed certificate will fail with `UnknownIssuer`:
 
   ```toml
   state_dir = "/var/lib/rc-relay"
@@ -47,7 +47,7 @@ Persistent state (relay codes, members, self-signed certificate) is stored in `/
 
   [tls]
   cert_mode = "Reloading"      # Periodically reloads certs without restart
-  manual_cert_path = "/etc/rc-relay/tls/cert.pem"
+  manual_cert_path = "/etc/rc-relay/tls/fullchain.pem"
   manual_key_path = "/etc/rc-relay/tls/key.pem"
   ```
 
