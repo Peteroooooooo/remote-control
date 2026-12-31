@@ -121,6 +121,7 @@ pub struct VdisplayHook {
 }
 
 pub struct AudioHook {
+    pub sink: Option<Box<dyn crate::audio::AudioSink>>,
     pub build_cfg: Arc<dyn Fn() -> AudioCfg + Send + Sync>,
     pub runtime: Arc<crate::audio::AudioRuntime>,
     pub on_active_rate: Arc<dyn Fn(u32) + Send + Sync>,
@@ -1163,6 +1164,7 @@ impl Drop for AbortOnDrop {
 }
 
 struct ConnTasks {
+    native_audio_live: Arc<AtomicBool>,
     first_video: FirstVideo,
     out_tx: mpsc::UnboundedSender<Msg>,
     rx_ev_tx: mpsc::UnboundedSender<RxEvent>,
@@ -1178,6 +1180,7 @@ struct ConnTasks {
 
 impl ConnTasks {
     fn abort_all(&self) {
+        self.native_audio_live.store(false, Ordering::Release);
         self.clip.abort_pending();
         self.reader.abort();
         self.pinger.abort();
@@ -1451,6 +1454,7 @@ fn spawn_conn_tasks(
     frame_q: &Arc<FrameQueue>,
     audio_tx: &std::sync::mpsc::SyncSender<crate::audio::AudioPacket>,
     audio_runtime: &Arc<crate::audio::AudioRuntime>,
+    native_audio_live: Arc<AtomicBool>,
     away: &Arc<watch::Sender<bool>>,
     cb: &Arc<dyn Callback>,
     token: u64,
@@ -1570,6 +1574,7 @@ fn spawn_conn_tasks(
     ));
 
     ConnTasks {
+        native_audio_live,
         first_video,
         out_tx,
         rx_ev_tx,
@@ -1689,6 +1694,8 @@ async fn run_session(
 
     // Dedicated OS audio decode/jitter/output worker so platform audio output never stalls QUIC.
     let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<crate::audio::AudioPacket>(32);
+    // The native path no longer passes through the UI's connected-session guard.
+    let native_audio_live = Arc::new(AtomicBool::new(false));
     crate::audio::spawn_audio_worker(
         audio_rx,
         peer.audio.runtime.clone(),
@@ -1696,6 +1703,8 @@ async fn run_session(
         cb.clone(),
         peer.audio.on_active_rate.clone(),
         token,
+        peer.audio.sink.take(),
+        native_audio_live.clone(),
     );
 
     let touch_supported = Arc::new(AtomicBool::new(false));
@@ -1709,6 +1718,7 @@ async fn run_session(
         &frame_q,
         &audio_tx,
         &peer.audio.runtime,
+        native_audio_live.clone(),
         &peer.away,
         &cb,
         token,
@@ -1907,6 +1917,7 @@ async fn run_session(
                 }
             }
             LoopEvent::Inbound(None) => {
+                native_audio_live.store(false, Ordering::Release);
                 if fail_pending_display(&initial_display) {
                     tasks.abort_all();
                     let reason = conn.close_reason().as_ref().map(close_reason_text)
@@ -1940,11 +1951,13 @@ async fn run_session(
                     return;
                 }
                 Msg::Waiting => {
+                    native_audio_live.store(false, Ordering::Release);
                     consent = true;
                     cb.on_session_state(token, "waiting_consent", tr("等待对方在电脑上点击「允许」…", "Waiting for someone to click Allow on the computer…"));
                 }
                 Msg::Paused { on } => {
                     paused = on;
+                    native_audio_live.store(live && !consent && !paused, Ordering::Release);
                     if on {
                         cb.on_session_state(token, "paused", tr("正在尝试建立直连，画面已暂停…", "Video paused while trying a direct connection…"));
                     } else if connected_notified {
@@ -1959,6 +1972,7 @@ async fn run_session(
                     cb.on_stream_info(token, width as i32, height as i32, &encoder, s.fps as i32, s.max_kbps as i32, s.software_encoder);
                     live = true;
                     consent = false;
+                    native_audio_live.store(!paused, Ordering::Release);
                     if rejoin_since.take().is_some() {
                         cb.on_notice(token, tr("已重连", "Reconnected."));
                     }
@@ -2250,7 +2264,7 @@ async fn run_session(
             req.finish(false);
         }
         touch_supported.store(false, Ordering::Relaxed);
-        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &writer_tx, &frame_q, &audio_tx, &peer.audio.runtime, &peer.away, &cb, token);
+        tasks = spawn_conn_tasks(&conn, new_send, new_recv, &writer_tx, &frame_q, &audio_tx, &peer.audio.runtime, native_audio_live.clone(), &peer.away, &cb, token);
         flush_takeover_ctrl(&mut ctrl_rx, &peer, &tasks.out_tx, &cb, token);
         last_heard = tokio::time::Instant::now();
         live = false;
@@ -2507,6 +2521,7 @@ mod tests {
                 on_vdisplay_error: Arc::new(|| {}),
             },
             audio: AudioHook {
+                sink: None,
                 build_cfg: Arc::new(AudioCfg::default),
                 runtime: Arc::new(crate::audio::AudioRuntime::new(true, 100)),
                 on_active_rate: Arc::new(|_| {}),
@@ -3029,7 +3044,7 @@ mod tests {
             assert!(line.shared && !line.route.relay_only && slot.lock().unwrap().is_none());
             let (writer_tx, _writer_rx) = mpsc::unbounded_channel();
             let (audio, _audio_rx) = std::sync::mpsc::sync_channel(32);
-            let mut tasks = spawn_conn_tasks(&conn, send, recv, &writer_tx, &Arc::new(FrameQueue::new()), &audio, &peer.audio.runtime, &peer.away, &cb, 1);
+            let mut tasks = spawn_conn_tasks(&conn, send, recv, &writer_tx, &Arc::new(FrameQueue::new()), &audio, &peer.audio.runtime, Arc::default(), &peer.away, &cb, 1);
             let mut aux = remote.open_uni().await.unwrap();
             aux.write_all(&[STREAM_AUX]).await.unwrap();
             let icon = Msg::AppIcon { app_key: "app".into(), png: vec![1] }.encode();
@@ -3259,6 +3274,7 @@ mod tests {
                 on_vdisplay_error: Arc::new(|| {}),
             },
             audio: AudioHook {
+                sink: None,
                 build_cfg: Arc::new(|| AudioCfg { enabled: true, channels: 1, lossless: true, max_rate_hz: 48000, host_volume: 55 }),
                 runtime: Arc::new(crate::audio::AudioRuntime::new(true, 100)),
                 on_active_rate: Arc::new(|_| {}),

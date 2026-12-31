@@ -90,7 +90,8 @@ internal class VideoGl(private val hub: Boolean) {
             context = EGL_NO_CONTEXT
         }
         if (context == EGL_NO_CONTEXT) return false
-        eglSwapInterval(display, 1)
+        // Swaps are coalesced per display period in GlVideoRenderer; interval 0 avoids blocking an extra VSync.
+        eglSwapInterval(display, 0)
         video = try {
             VideoProgram(VIDEO_VERTEX, VIDEO_FRAGMENT + if (hub) HUB_FRAGMENT else FULL_FRAGMENT)
         } catch (e: IllegalStateException) {

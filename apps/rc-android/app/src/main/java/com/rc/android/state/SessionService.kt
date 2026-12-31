@@ -10,6 +10,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -34,6 +35,8 @@ import kotlin.concurrent.thread
  * it needs one of the listed permissions, here CHANGE_WIFI_MULTICAST_STATE (LAN discovery).
  */
 class SessionService : Service() {
+    private var wifiLock: WifiManager.WifiLock? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -88,14 +91,26 @@ class SessionService : Service() {
         } catch (e: Exception) {
             Log.w(TAG, "startForeground failed: ${e.message}")
             stopSelf()
+            return START_NOT_STICKY
         }
         if (!startedHere) {
             // The same restart with its start delivered (see onCreate). Stopping only after
             // startForeground, as a start that asked for one must get it first.
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             stopSelf()
+        } else if (wifiLock == null) {
+            wifiLock = applicationContext.getSystemService(WifiManager::class.java)
+                ?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, TAG)?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
         }
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        wifiLock?.release()
+        super.onDestroy()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {

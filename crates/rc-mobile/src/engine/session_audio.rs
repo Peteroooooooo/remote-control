@@ -210,6 +210,7 @@ impl Engine {
         let inner_audio_rate = self.inner.clone();
         let inner_host_audio = self.inner.clone();
         AudioHook {
+            sink: crate::create_audio_sink(),
             build_cfg: Arc::new(move || inner_audio_cfg.audio.lock().unwrap().to_cfg()),
             runtime: self.inner.audio_runtime.clone(),
             on_active_rate: Arc::new(move |rate_hz| {

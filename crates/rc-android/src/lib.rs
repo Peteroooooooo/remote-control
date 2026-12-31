@@ -1,6 +1,12 @@
 //! Thin JNI adapter over `rc-mobile-ffi` for the Android controller app
 //! (`com.rc.android.nativebridge.RcNative`).
 
+#[cfg(target_os = "android")]
+mod aaudio;
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "aaudio/ring.rs"]
+mod aaudio_ring;
+
 use std::{
     cell::RefCell,
     ffi::{CStr, CString, c_char, c_void},
@@ -43,7 +49,8 @@ struct Binding {
     binary: JMethodID,
     cursor_pos: JMethodID,
     video: JMethodID,
-    pcm: JMethodID,
+    #[cfg(target_os = "android")]
+    audio_route: JMethodID,
 }
 
 impl Binding {
@@ -54,7 +61,8 @@ impl Binding {
             binary: env.get_method_id(&class, "onBinary", "(JILjava/lang/String;[B)V")?,
             cursor_pos: env.get_method_id(&class, "onCursorPos", "(JFFZ)V")?,
             video: env.get_method_id(&class, "onVideoFrame", "(JIZIIJIILjava/nio/ByteBuffer;)V")?,
-            pcm: env.get_method_id(&class, "onAudioPcm", "(JIILjava/nio/ByteBuffer;)V")?,
+            #[cfg(target_os = "android")]
+            audio_route: env.get_method_id(&class, "onAudioRouteChanged", "()V")?,
             _class: env.new_global_ref(class)?,
             obj: env.new_global_ref(obj)?,
         })
@@ -68,8 +76,7 @@ thread_local! {
 impl JniCallback {
     fn with_binding<F: FnOnce(&mut JNIEnv<'_>, &Binding)>(&self, f: F) {
         // Stays attached until the thread exits: attaching and detaching on every
-        // callback is a full ART thread registration, ~200 times a second while
-        // video and audio play.
+        // callback would repeatedly register the video worker with ART.
         let Ok(mut env) = self.vm.attach_current_thread_as_daemon() else {
             return;
         };
@@ -224,39 +231,12 @@ extern "C" fn cb_video_frame(
     });
 }
 
-extern "C" fn cb_audio_pcm(
-    _ctx: *mut c_void,
-    token: u64,
-    rate: u32,
-    channels: u8,
-    pcm_le: *const u8,
-    len: usize,
-) {
+#[cfg(target_os = "android")]
+fn on_audio_route_changed() {
     let Some(cb) = CALLBACK.get() else { return };
-    let buf_ptr = if len == 0 || pcm_le.is_null() {
-        NonNull::<u8>::dangling().as_ptr()
-    } else {
-        pcm_le as *mut u8
-    };
     cb.with_binding(|env, b| {
-        // SAFETY: Kotlin only reads this slice, synchronously, before the callback returns.
-        if let Ok(arr) = unsafe { env.new_direct_byte_buffer(buf_ptr, len) } {
-            // SAFETY: Binding::new resolved this exact signature on b.obj's class.
-            let _ = unsafe {
-                env.call_method_unchecked(
-                    b.obj.as_obj(),
-                    b.pcm,
-                    ReturnType::Primitive(Primitive::Void),
-                    &[
-                        JValue::Long(token as jlong),
-                        JValue::Int(rate as jint),
-                        JValue::Int(channels as jint),
-                        JValue::Object(&arr),
-                    ]
-                    .map(|v| v.as_jni()),
-                )
-            };
-        }
+        // Binding::new resolved this no-argument void method on b.obj's class.
+        let _ = unsafe { env.call_method_unchecked(b.obj.as_obj(), b.audio_route, ReturnType::Primitive(Primitive::Void), &[]) };
     });
 }
 
@@ -328,6 +308,8 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeInit(
         Err(e) => return to_jstring(&mut env, &format!("failed to bind callback: {e}")),
     };
     let cb = CALLBACK.get_or_init(|| {
+        #[cfg(target_os = "android")]
+        rc_mobile::set_audio_sink_factory(Arc::new(|| Box::new(aaudio::Sink::default())));
         Arc::new(JniCallback {
             vm,
             binding: RwLock::new(binding.clone()),
@@ -357,7 +339,7 @@ pub extern "system" fn Java_com_rc_android_nativebridge_RcNative_nativeInit(
         on_binary: Some(cb_binary),
         on_cursor_pos: Some(cb_cursor_pos),
         on_video_frame: Some(cb_video_frame),
-        on_audio_pcm: Some(cb_audio_pcm),
+        on_audio_pcm: None,
     };
     let rc = unsafe { rc_init(c_cfg.as_ptr(), callbacks) };
     if rc == RC_OK {

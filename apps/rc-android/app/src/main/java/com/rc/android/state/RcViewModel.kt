@@ -34,7 +34,6 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.rc.android.MainActivity
 import com.rc.android.R
-import com.rc.android.audio.AudioPlayer
 import com.rc.android.input.ExternalMouseState
 import com.rc.android.input.GamepadController
 import com.rc.android.input.KbmBlankTapMode
@@ -507,9 +506,6 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
     }
 
-    private val audioPlayer = AudioPlayer {
-        viewModelScope.launch(lifecycleDispatcher) { refreshAudioDeviceRate() }
-    }
     private val sessionGen = AtomicLong(0L)
     // The native IME emits chord text synchronously on the submitting editor's thread.
     internal var activeKeyboard: com.rc.android.ui.KeyboardBinding? = null
@@ -1317,7 +1313,6 @@ class RcViewModel : ViewModel(), NativeCallback {
         if (_ui.value.hostSupportsMultiTouch) sendTouchFrame(IntArray(0))
         onGamepadPause()
         releaseMulticastLock()
-        audioPlayer.stopAndRelease()
         lifecycleExecutor.execute { RcNative.onBackground() }
     }
 
@@ -1650,7 +1645,6 @@ class RcViewModel : ViewModel(), NativeCallback {
         val gen = beginSessionGeneration()
         clipboardSync?.session(null)
         decoder.resetSession(gen)
-        audioPlayer.stopAndRelease()
         val phoneSpec = normalizePhoneDisplaySpec(screenWidthPx, screenHeightPx, screenHz)
         // Mobile users routinely zoom in to inspect desktop text: start at native resolution
         // up to 4K (avoiding blurry non-integer downscaling like 2560x1440 -> 2260x1272) while
@@ -1773,7 +1767,6 @@ class RcViewModel : ViewModel(), NativeCallback {
         gamepadController?.disconnectAll()
         decoder.setActiveLayer(AppLayer.Devices.ordinal)
         decoder.resetSession(gen)
-        audioPlayer.stopAndRelease()
         _ui.update { it.withoutSession() }
         _liveStats.value = LiveStats()
         _hostCursor.value = HostCursor()
@@ -2048,9 +2041,6 @@ class RcViewModel : ViewModel(), NativeCallback {
         }
         _ui.update { st ->
             st.copy(audio = st.audio.copy(enabled = nextEnabled, volume = nextVol))
-        }
-        if (!nextEnabled) {
-            audioPlayer.stopAndRelease()
         }
         audioExecutor.execute { RcNative.toggleAudioEnabled() }
     }
@@ -2865,8 +2855,6 @@ class RcViewModel : ViewModel(), NativeCallback {
         if (phase == SessionPhase.Connected) {
             syncHostQuality()
             syncWatchWindows()
-        } else {
-            audioPlayer.stopAndRelease()
         }
     }
 
@@ -3388,9 +3376,6 @@ class RcViewModel : ViewModel(), NativeCallback {
             hostLastNonzeroVol = hostLastNonzeroVol,
         )
         _ui.update { it.copy(audio = next) }
-        if (!enabled || volume <= 0) {
-            audioPlayer.stopAndRelease()
-        }
     }
 
     private fun refreshAudioDeviceRate() {
@@ -3400,13 +3385,8 @@ class RcViewModel : ViewModel(), NativeCallback {
         RcNative.setAudioDeviceRate(nativeRate)
     }
 
-    override fun onAudioPcm(sessionToken: Long, sampleRate: Int, channels: Int, pcm16: ByteBuffer) {
-        val gen = audioPlayer.currentGeneration()
-        if (sessionGen.get() != sessionToken) return
-        val st = _ui.value
-        audioPlayer.writePcm(sampleRate, channels, pcm16, gen,
-            audible = appInForeground && st.sessionPhase == SessionPhase.Connected &&
-                st.audio.enabled && st.audio.volume > 0)
+    override fun onAudioRouteChanged() {
+        refreshAudioDeviceRate()
     }
 
     override fun onCleared() {
@@ -3435,7 +3415,6 @@ class RcViewModel : ViewModel(), NativeCallback {
         gamepadController?.disconnectAll()
         gamepadController?.stop()
         gamepadController = null
-        audioPlayer.stopAndRelease()
         decoder.destroy()
         ioExecutor.shutdown()
         lifecycleExecutor.shutdown()

@@ -22,6 +22,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::session::Callback;
 
+/// A single decode worker owns the producer; the platform callback consumes its ring.
+pub trait AudioSink: Send + Sync {
+    fn ensure_stream(&mut self, rate: u32, ch: u8) -> bool;
+    fn queued_frames(&self) -> usize;
+    fn min_headroom_ms(&self) -> u32;
+    /// Returns the number of complete frames published.
+    fn push_f32(&mut self, interleaved: &[f32]) -> usize;
+    fn stop(&mut self);
+    fn check_health(&mut self, now: Instant) -> bool;
+}
+
+pub type AudioSinkFactory = Arc<dyn Fn() -> Box<dyn AudioSink> + Send + Sync>;
+
 /// Maximum lossless audio frame payload size accepted over the uni-stream (64 KB).
 const MAX_LOSSLESS_FRAME: usize = 65_536;
 /// Playback buffer kept beyond the jitter target.
@@ -294,8 +307,7 @@ pub(crate) fn set_thread_nice(nice: i32) {
 }
 
 /// Spawns the dedicated OS thread that consumes queued audio packets, decodes Opus / PCM24,
-/// applies adaptive jitter buffering / PLC / volume scaling, and delivers PCM16 LE chunks
-/// via `cb.on_audio_pcm`. It ends with `stop` or once every sender of `rx` is gone.
+/// applies jitter buffering / PLC / gain and feeds a native sink or the PCM16 callback.
 pub fn spawn_audio_worker(
     rx: Receiver<AudioPacket>,
     runtime: Arc<AudioRuntime>,
@@ -303,44 +315,54 @@ pub fn spawn_audio_worker(
     cb: Arc<dyn Callback>,
     on_rate_changed: Arc<dyn Fn(u32) + Send + Sync>,
     session_token: u64,
+    sink: Option<Box<dyn AudioSink>>,
+    native_live: Arc<AtomicBool>,
 ) {
     let _ = std::thread::Builder::new()
         .name("rc-audio-worker".into())
         .spawn(move || {
             #[cfg(any(target_os = "android", target_env = "ohos"))]
             set_thread_nice(-16);
-            run_audio_worker(rx, runtime, stop, cb, on_rate_changed, session_token);
+            run_audio_worker(rx, &runtime, &stop, &native_live, sink,
+                |rate, ch, bytes| cb.on_audio_pcm(session_token, rate as i32, ch as i32, bytes),
+                |rate| on_rate_changed(rate));
         });
 }
 
 fn run_audio_worker(
     rx: Receiver<AudioPacket>,
-    runtime: Arc<AudioRuntime>,
-    stop: Arc<AtomicBool>,
-    cb: Arc<dyn Callback>,
-    on_rate_changed: Arc<dyn Fn(u32) + Send + Sync>,
-    session_token: u64,
+    runtime: &AudioRuntime,
+    stop: &AtomicBool,
+    native_live: &AtomicBool,
+    mut sink: Option<Box<dyn AudioSink>>,
+    pcm_callback: impl Fn(u32, u8, &[u8]),
+    on_rate_changed: impl Fn(u32),
 ) {
     let Ok(mut playout) = AudioPlayout::new(true) else {
         tracing::warn!("failed to initialize Opus decoder");
         return;
     };
 
+    let native = sink.is_some();
+    let active = || runtime.is_enabled() && !runtime.is_away()
+        && (!native || (native_live.load(Ordering::Acquire) && runtime.volume() > 0));
+    let mut pcm_f32 = Vec::new();
     let mut pcm16_out: Vec<u8> = Vec::new();
     let mut playout_end: Option<Instant> = None;
     let mut cur_gain: f32 = 0.0;
     // A packet the wait at the end of the loop already took off the channel.
     let mut next_pkt: Option<AudioPacket> = None;
 
-    while !stop.load(Ordering::Relaxed) {
+    'worker: while !stop.load(Ordering::Relaxed) {
         if runtime.take_reset() {
+            if let Some(s) = &mut sink { s.stop(); }
             playout.reset();
             playout_end = None;
             cur_gain = 0.0;
         }
 
-        let active = runtime.is_enabled() && !runtime.is_away();
-        if !active {
+        if !active() {
+            if let Some(s) = &mut sink { s.stop(); }
             if !drain_rx(&rx, &runtime.slot_freed) {
                 break;
             }
@@ -392,7 +414,9 @@ fn run_audio_worker(
                         },
                     };
                     let now = Instant::now();
-                    match playout.push_packet(pkt, now, true) {
+                    let event = playout.push_packet(pkt, now, sink.as_ref().is_none_or(|s| s.queued_frames() == 0));
+                    if !matches!(event, PushEvent::None) && let Some(s) = &mut sink { s.stop(); }
+                    match event {
                         PushEvent::None => {}
                         PushEvent::RateChanged(new_rate) => {
                             if runtime.set_active_rate_hz(new_rate) {
@@ -411,24 +435,34 @@ fn run_audio_worker(
                     }
                 }
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Disconnected) => break 'worker,
             }
         }
 
         let now = Instant::now();
         playout.tick_and_prime(now);
         let playout_ceiling_ms = playout.target_ms() + PLAYOUT_HEADROOM_MS;
+        let rate = playout.active_rate();
 
         if playout.is_primed() {
+            if let Some(s) = &mut sink && !s.check_health(now) {
+                s.stop();
+                cur_gain = 0.0;
+                continue;
+            }
             let mut emitted_any = false;
             loop {
-                if stop.load(Ordering::Relaxed) || !runtime.is_enabled() || runtime.is_away() {
+                if stop.load(Ordering::Relaxed) || !active() {
                     break;
                 }
                 let now = Instant::now();
-                let buffered_ms = playout_end
-                    .map_or(0, |t| t.saturating_duration_since(now).as_millis() as u32);
-                if buffered_ms >= playout_ceiling_ms {
+                let (buffered_ms, ceiling_ms) = match sink.as_ref() {
+                    Some(s) => ((s.queued_frames() as u64 * 1000 / u64::from(rate)) as u32,
+                                (playout.target_ms() + 10).max(s.min_headroom_ms())),
+                    None => (playout_end.map_or(0, |t| t.saturating_duration_since(now).as_millis() as u32),
+                             playout_ceiling_ms),
+                };
+                if buffered_ms >= ceiling_ms {
                     break;
                 }
 
@@ -436,40 +470,46 @@ fn run_audio_worker(
                 let Some(frame) = playout.next_frame(now, buffered_ms) else {
                     break;
                 };
-                match frame {
-                    DecodedFrame::Pcm24 { ch, rate, payload } => {
-                        let n_frames = pcm24_to_pcm16(
-                            &payload,
-                            ch as usize,
-                            rate,
-                            &mut cur_gain,
-                            target_gain,
-                            &mut pcm16_out,
-                        );
-                        if n_frames > 0 {
-                            cb.on_audio_pcm(session_token, rate as i32, ch as i32, &pcm16_out);
-                            let dur = Duration::from_secs_f64(n_frames as f64 / rate as f64);
-                            let base = playout_end.filter(|&t| t > now).unwrap_or(now);
-                            playout_end = Some(base + dur);
-                            emitted_any = true;
+                if let Some(s) = &mut sink {
+                    let (ch, samples) = match frame {
+                        DecodedFrame::Pcm24 { ch, payload, .. } => {
+                            rc_audio::decode_pcm24(&payload, &mut pcm_f32);
+                            pcm_f32.truncate(pcm_f32.len() / ch as usize * ch as usize);
+                            (ch, pcm_f32.as_mut_slice())
                         }
-                    }
-                    DecodedFrame::Opus { ch, samples } => {
-                        let n_frames = samples.len() / ch as usize;
-                        apply_gain_ramp(samples, ch as usize, SAMPLE_RATE, &mut cur_gain, target_gain);
-                        pcm_f32_to_i16_le(samples, &mut pcm16_out);
-                        cb.on_audio_pcm(session_token, SAMPLE_RATE as i32, ch as i32, &pcm16_out);
-                        let dur = Duration::from_secs_f64(n_frames as f64 / SAMPLE_RATE as f64);
-                        let base = playout_end.filter(|&t| t > now).unwrap_or(now);
-                        playout_end = Some(base + dur);
+                        DecodedFrame::Opus { ch, samples } => (ch, samples),
+                    };
+                    if !s.ensure_stream(rate, ch) { cur_gain = 0.0; break; }
+                    apply_gain_ramp(samples, ch as usize, rate, &mut cur_gain, target_gain);
+                    emitted_any |= s.push_f32(samples) != 0;
+                } else {
+                    let (ch, n) = match frame {
+                        DecodedFrame::Pcm24 { ch, payload, .. } => (ch, pcm24_to_pcm16(
+                            &payload, ch as usize, rate, &mut cur_gain, target_gain, &mut pcm16_out)),
+                        DecodedFrame::Opus { ch, samples } => {
+                            apply_gain_ramp(samples, ch as usize, rate, &mut cur_gain, target_gain);
+                            pcm_f32_to_i16_le(samples, &mut pcm16_out);
+                            (ch, samples.len() / ch as usize)
+                        }
+                    };
+                    if n > 0 {
+                        pcm_callback(rate, ch, &pcm16_out);
+                        let dur = Duration::from_secs_f64(n as f64 / rate as f64);
+                        playout_end = Some(playout_end.filter(|&t| t > now).unwrap_or(now) + dur);
                         emitted_any = true;
                     }
                 }
             }
 
             let now_after = Instant::now();
-            let playout_empty = playout_end.is_none_or(|t| t <= now_after);
-            match playout.check_idle(now_after, true, playout_empty) {
+            let playout_empty = sink.as_ref().map_or_else(|| playout_end.is_none_or(|t| t <= now_after),
+                                                          |s| s.queued_frames() == 0);
+            let idle = playout.check_idle(now_after, true, playout_empty);
+            if !matches!(idle, IdleAction::None) && let Some(s) = &mut sink {
+                s.stop();
+                cur_gain = 0.0;
+            }
+            match idle {
                 IdleAction::FullReset => {
                     playout_end = None;
                     cur_gain = 0.0;
@@ -508,6 +548,10 @@ fn run_audio_worker(
         } else {
             None
         };
+        let wake_at = if native && playout.is_primed() {
+            let poll = now + Duration::from_millis(20);
+            Some(wake_at.map_or(poll, |t| t.min(poll)))
+        } else { wake_at };
         let got = match wake_at {
             Some(t) => rx.recv_timeout(t - now),
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -518,9 +562,10 @@ fn run_audio_worker(
                 next_pkt = Some(pkt);
             }
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
+    if let Some(s) = &mut sink { s.stop(); }
     drop(rx);
     runtime.slot_freed.notify_waiters();
 }
@@ -528,6 +573,113 @@ fn run_audio_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug)]
+    enum SinkEvent { Open, Pcm(f32), Stop }
+
+    struct TestSink {
+        events: Sender<SinkEvent>,
+        queued: Arc<std::sync::atomic::AtomicUsize>,
+        failed: Arc<AtomicBool>,
+        open: bool,
+        floor: u32,
+    }
+
+    impl AudioSink for TestSink {
+        fn ensure_stream(&mut self, rate: u32, ch: u8) -> bool {
+            assert_eq!((rate, ch), (48_000, 1));
+            if !self.open {
+                self.open = true;
+                self.events.send(SinkEvent::Open).unwrap();
+            }
+            true
+        }
+        fn queued_frames(&self) -> usize { self.queued.load(Ordering::Acquire) }
+        fn min_headroom_ms(&self) -> u32 { self.floor }
+        fn push_f32(&mut self, samples: &[f32]) -> usize {
+            self.queued.fetch_add(samples.len(), Ordering::Release);
+            self.events.send(SinkEvent::Pcm(*samples.last().unwrap())).unwrap();
+            samples.len()
+        }
+        fn stop(&mut self) {
+            if self.open {
+                self.open = false;
+                self.queued.store(0, Ordering::Release);
+                self.events.send(SinkEvent::Stop).unwrap();
+            }
+        }
+        fn check_health(&mut self, _: Instant) -> bool { !self.failed.swap(false, Ordering::AcqRel) }
+    }
+
+    fn packet(seq: u16) -> AudioPacket {
+        // One PCM24 LSB: a PCM16 round-trip would lose the entire signal.
+        AudioPacket::Pcm24 { seq, ch: 1, rate: 48_000, payload: [1,0,0].repeat(480).into() }
+    }
+
+    #[test]
+    fn native_ring_paces_pcm24_and_reopens_after_health_failure() {
+        use std::sync::mpsc::channel;
+        for (floor, ceiling_packets) in [(0, 2), (60, 6)] {
+            let (tx, rx) = channel();
+            let (events, ev) = channel();
+            let queued = Arc::default();
+            let failed = Arc::default();
+            let sink = TestSink { events, queued: Arc::clone(&queued), failed: Arc::clone(&failed), open: false, floor };
+            for seq in 0..10 { tx.send(packet(seq)).unwrap(); }
+            let worker = std::thread::spawn(move || run_audio_worker(rx, &AudioRuntime::new(true, 100),
+                &false.into(), &true.into(), Some(Box::new(sink)), |_,_,_| panic!("unexpected PCM16"), |_| {}));
+            let next = || ev.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(next(), SinkEvent::Open));
+            for i in 0..ceiling_packets {
+                let SinkEvent::Pcm(last) = next() else { panic!("expected PCM"); };
+                if i > 0 { assert_eq!(last, 1.0 / 8_388_608.0); }
+            }
+            assert!(matches!(ev.recv_timeout(Duration::from_millis(45)), Err(RecvTimeoutError::Timeout)));
+            assert_eq!(queued.fetch_sub(480, Ordering::AcqRel), 480 * ceiling_packets);
+            assert!(matches!(next(), SinkEvent::Pcm(_)));
+            failed.store(true, Ordering::Release);
+            assert!(matches!(next(), SinkEvent::Stop));
+            assert!(matches!(next(), SinkEvent::Open));
+            assert!(matches!(next(), SinkEvent::Pcm(x) if x > 0.0 && x < 1.0 / 8_388_608.0));
+            drop(tx);
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn native_stops_without_another_packet_on_mute_away_pause_disable_or_idle() {
+        use std::sync::mpsc::channel;
+        let runtime = AudioRuntime::new(true, 100);
+        let live = AtomicBool::new(true);
+        for gate in 0..5 {
+            let (tx, rx) = channel();
+            let (events, ev) = channel();
+            let queued = Arc::default();
+            let sink = TestSink { events, queued: Arc::clone(&queued), failed: Arc::default(), open: false, floor: 0 };
+            runtime.set_volume(100);
+            runtime.set_away(false);
+            runtime.set_enabled(true);
+            live.store(true, Ordering::Release);
+            std::thread::scope(|scope| {
+                scope.spawn(|| run_audio_worker(rx, &runtime, &false.into(), &live, Some(Box::new(sink)),
+                    |_,_,_| panic!("unexpected PCM16"), |_| {}));
+                tx.send(packet(1)).unwrap();
+                let next = || ev.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(matches!(next(), SinkEvent::Open));
+                assert!(matches!(next(), SinkEvent::Pcm(_)));
+                match gate {
+                    0 => runtime.set_volume(0),
+                    1 => runtime.set_away(true),
+                    2 => live.store(false, Ordering::Release),
+                    3 => runtime.set_enabled(false),
+                    _ => queued.store(0, Ordering::Release),
+                }
+                let timeout = Duration::from_millis(if gate == 4 { 500 } else { 110 });
+                assert!(matches!(ev.recv_timeout(timeout), Ok(SinkEvent::Stop)), "gate {gate}");
+                drop(tx);
+            });
+        }
+    }
 
     #[test]
     fn fused_pcm24_matches_reference_for_partial_stereo_and_gain_changes() {

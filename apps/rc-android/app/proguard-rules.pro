@@ -6,7 +6,7 @@
     public void onBinary(long, int, java.lang.String, byte[]);
     public void onCursorPos(long, float, float, boolean);
     public void onVideoFrame(long, int, boolean, int, int, long, int, int, java.nio.ByteBuffer);
-    public void onAudioPcm(long, int, int, java.nio.ByteBuffer);
+    public void onAudioRouteChanged();
 }
 
 -assumenosideeffects class android.util.Log {

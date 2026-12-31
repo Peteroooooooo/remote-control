@@ -686,15 +686,16 @@ class VideoDecoder(
         val targetInputBytes = maxOf(requiredInputBytes, (w * h) / 2, 1_572_864)
         var lastError: String? = null
 
-        // Tier 1: Default hardware decoder with feature-checked low-latency + size-checked adaptive playback
+        // Tier 1: Prefer a hardware decoder advertising FEATURE_LowLatency (e.g. c2.qti.*.decoder.low_latency,
+        // which shares rank with the non-low-latency decoder so createDecoderByType skips it).
         if (minDecoderTier <= 0) {
             try {
-                val mc = MediaCodec.createDecoderByType(mime)
+                val mc = createPreferredDecoder(mime)
                 val caps = runCatching { mc.codecInfo.getCapabilitiesForType(mime) }.getOrNull()
+                val lowLatency = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    caps?.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency) == true
                 val format = MediaFormat.createVideoFormat(mime, w, h).apply {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                        caps?.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency) == true
-                    ) {
+                    if (lowLatency) {
                         setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     }
                     val displayHz = (surface as? DecoderRenderSurface)?.renderer?.displayHz ?: 60f
@@ -729,7 +730,7 @@ class VideoDecoder(
                     }
                 }
                 if (tryConfigureAndStart(mc, format, surface, codecType, w, h, usedAdaptive, maxW, maxH, tier = 0)) {
-                    Log.i(TAG, "Configured $mime (${mc.name}) ${w}x${h} (adaptive=$usedAdaptive max=${maxW}x${maxH})")
+                    Log.i(TAG, "Configured $mime (${mc.name}) ${w}x${h} (lowLatency=$lowLatency adaptive=$usedAdaptive max=${maxW}x${maxH})")
                     return true
                 }
             } catch (e: Throwable) {
@@ -940,16 +941,22 @@ class VideoDecoder(
     }
 
     private fun drainOutputPass(c: MediaCodec, token: Long) {
-        // Block natively inside MediaCodec for up to 8 ms so each decoded frame is
-        // rendered the instant the hardware finishes (eliminating the +1 frame delay
-        // and frozen final frame before still screens) while keeping lifecycle pauses
-        // responsive within <= 8 ms.
-        var timeoutUs = OUTPUT_POLL_TIMEOUT_US
+        var latestIdx = -1
+        var latestPtsUs = 0L
+        var fallbackW = 0
+        var fallbackH = 0
         while (true) {
+            // Wait for the first frame only; coalesce any frames already ready behind it.
+            val timeoutUs = if (latestIdx < 0) OUTPUT_POLL_TIMEOUT_US else 0L
             val outIdx = c.dequeueOutputBuffer(outBufferInfo, timeoutUs)
             when {
                 outIdx >= 0 -> {
-                    timeoutUs = 0L
+                    if (latestIdx >= 0) c.releaseOutputBuffer(latestIdx, false)
+                    latestIdx = outIdx
+                    latestPtsUs = outBufferInfo.presentationTimeUs
+                    // A format change may follow the buffer without a new frame in this pass.
+                    fallbackW = if (outputFormatWidth > 0) outputFormatWidth else configuredWidth
+                    fallbackH = if (outputFormatHeight > 0) outputFormatHeight else configuredHeight
                     outputLock.withLock {
                         if (inFlightFrames > 0) {
                             inFlightFrames -= 1
@@ -957,58 +964,6 @@ class VideoDecoder(
                         if (inFlightFrames > 0) {
                             lastInputAtMs = SystemClock.uptimeMillis()
                         }
-                    }
-                    val ptsNs = outBufferInfo.presentationTimeUs * 1000L
-                    val packed = DecodedFrameSizeLedger.lookupPacked(ptsNs)
-                    val stampedW = (packed ushr 32).toInt()
-                    val stampedH = (packed and 0xffffffffL).toInt()
-                    val frameW = when {
-                        stampedW > 0 -> stampedW
-                        outputFormatWidth > 0 -> outputFormatWidth
-                        else -> configuredWidth
-                    }
-                    val frameH = when {
-                        stampedH > 0 -> stampedH
-                        outputFormatHeight > 0 -> outputFormatHeight
-                        else -> configuredHeight
-                    }
-
-                    // Ensure ledger has exact (frameW, frameH) BEFORE releasing to SurfaceTexture
-                    // so GlVideoSurfaceView.RenderThread renders this GPU texture with the exact
-                    // aspect ratio on Frame 0 (zero Compose recomposition lag).
-                    if ((stampedW != frameW || stampedH != frameH) &&
-                        ptsNs > 0L && frameW > 0 && frameH > 0
-                    ) {
-                        DecodedFrameSizeLedger.record(ptsNs, frameW, frameH)
-                    }
-                    if (token != sessionGen.get()) {
-                        c.releaseOutputBuffer(outIdx, false)
-                        return
-                    }
-                    c.releaseOutputBuffer(outIdx, true)
-                    inputsWithoutOutput.set(0)
-                    val gen = recoveryGen.get()
-                    val targetPts = recoveryPtsUs.get()
-                    if (gen != clearedRecoveryGen &&
-                        targetPts != Long.MAX_VALUE &&
-                        outBufferInfo.presentationTimeUs >= targetPts
-                    ) {
-                        clearedRecoveryGen = gen
-                        runCatching {
-                            executor.execute {
-                                if (recoveryGen.get() == gen) {
-                                    stopRecovery()
-                                }
-                            }
-                        }
-                    }
-
-                    if (frameW > 0 && frameH > 0 &&
-                        (frameW != lastReportedWidth || frameH != lastReportedHeight)
-                    ) {
-                        lastReportedWidth = frameW
-                        lastReportedHeight = frameH
-                        onOutputSizeChanged(token, frameW, frameH)
                     }
                 }
                 outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
@@ -1039,6 +994,43 @@ class VideoDecoder(
                 }
                 else -> break
             }
+        }
+
+        if (latestIdx < 0) return
+        val ptsNs = latestPtsUs * 1000L
+        val packed = DecodedFrameSizeLedger.lookupPacked(ptsNs)
+        val frameW = if (packed != 0L) (packed ushr 32).toInt() else fallbackW
+        val frameH = if (packed != 0L) packed.toInt() else fallbackH
+        // SurfaceTexture can consume the frame as soon as it is released.
+        if (packed == 0L) DecodedFrameSizeLedger.record(ptsNs, frameW, frameH)
+        if (token != sessionGen.get()) {
+            c.releaseOutputBuffer(latestIdx, false)
+            return
+        }
+        c.releaseOutputBuffer(latestIdx, true)
+        inputsWithoutOutput.set(0)
+        val gen = recoveryGen.get()
+        val targetPts = recoveryPtsUs.get()
+        if (gen != clearedRecoveryGen &&
+            targetPts != Long.MAX_VALUE &&
+            latestPtsUs >= targetPts
+        ) {
+            clearedRecoveryGen = gen
+            runCatching {
+                executor.execute {
+                    if (recoveryGen.get() == gen) {
+                        stopRecovery()
+                    }
+                }
+            }
+        }
+
+        if (frameW > 0 && frameH > 0 &&
+            (frameW != lastReportedWidth || frameH != lastReportedHeight)
+        ) {
+            lastReportedWidth = frameW
+            lastReportedHeight = frameH
+            onOutputSizeChanged(token, frameW, frameH)
         }
     }
 
@@ -1087,15 +1079,38 @@ class VideoDecoder(
         private val hevcSupported by lazy {
             runCatching {
                 MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any {
-                    isHevcDecoder(it.name, it.isEncoder, it.supportedTypes)
+                    isHevcDecoder(it.name, it.isEncoder, it.isHardwareAccelerated, it.supportedTypes)
                 }
             }.getOrDefault(false)
         }
 
         fun supportsHevcDecoding(): Boolean = hevcSupported
 
-        internal fun isHevcDecoder(name: String, isEncoder: Boolean, supportedTypes: Array<String>): Boolean =
-            !isEncoder && !name.endsWith(".secure", ignoreCase = true) &&
+        private fun createPreferredDecoder(mime: String): MediaCodec {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val lowLatencyName = runCatching {
+                    MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { info ->
+                        !info.isEncoder &&
+                            info.isHardwareAccelerated &&
+                            !info.name.endsWith(".secure", ignoreCase = true) &&
+                            info.supportedTypes.any { it.equals(mime, ignoreCase = true) } &&
+                            runCatching {
+                                info.getCapabilitiesForType(mime)
+                                    .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+                            }.getOrDefault(false)
+                    }?.name
+                }.getOrNull()
+                if (lowLatencyName != null) {
+                    runCatching { return MediaCodec.createByCodecName(lowLatencyName) }
+                }
+            }
+            return MediaCodec.createDecoderByType(mime)
+        }
+
+        internal fun isHevcDecoder(
+            name: String, isEncoder: Boolean, isHardwareAccelerated: Boolean, supportedTypes: Array<String>,
+        ): Boolean =
+            !isEncoder && isHardwareAccelerated && !name.endsWith(".secure", ignoreCase = true) &&
                 supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) }
 
         private const val TAG = "RcVideoDecoder"

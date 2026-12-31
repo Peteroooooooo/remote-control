@@ -21,8 +21,7 @@ interface NativeCallback {
         frame: Int,
         data: ByteBuffer,
     )
-    /** Borrowed native memory: read only, never retain after returning. */
-    fun onAudioPcm(sessionToken: Long, sampleRate: Int, channels: Int, pcm16: ByteBuffer)
+    fun onAudioRouteChanged()
 }
 
 /** Android's JSONObject turns unsigned values above Long.MAX_VALUE into lossy doubles. */
