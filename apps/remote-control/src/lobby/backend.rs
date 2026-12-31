@@ -77,6 +77,15 @@ impl Snap {
         Self { wake_display_on_connect: true, ..Self::default() }
     }
 
+    // The node owns presence. Carry a local dial error only through continuous online snapshots.
+    fn retain_desktop_failures(&mut self, previous: &Snap) {
+        for old in previous.devs.iter().filter(|d| d.desktop_failure.is_some()) {
+            if let Some(d) = self.devs.iter_mut().find(|d| d.id == old.id && d.send_online()) {
+                d.desktop_failure.clone_from(&old.desktop_failure);
+            }
+        }
+    }
+
     pub fn active_relays(&self) -> impl Iterator<Item = &Relay> {
         self.relays.iter().filter(|r| r.state != "off")
     }
@@ -185,6 +194,7 @@ pub struct Dev {
     /// Met this run: "lan", "code" or "-".
     pub met: String,
     pub status: Status,
+    pub desktop_failure: Option<String>,
     pub on_lan: bool,
     pub name: String,
     pub ask: Ask,
@@ -374,6 +384,7 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
                     auto: f[3] == "1",
                     met: g(4),
                     status,
+                    desktop_failure: None,
                     on_lan: f[8] == "1",
                     name: g(9),
                     ask: match f[10] {
@@ -471,7 +482,7 @@ struct SessionEntry {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum ViewerUpdate { Changed, Unchanged, Closed(String) }
+enum ViewerUpdate { Changed, Unchanged, Closed(String), DesktopDial(Option<String>) }
 
 impl SessionEntry {
     fn apply(&mut self, event: crate::view::ViewEvent) -> ViewerUpdate {
@@ -483,12 +494,13 @@ impl SessionEntry {
                 if self.route == route { return ViewerUpdate::Unchanged; }
                 self.route = route;
             }
+            DesktopDial(why) => return ViewerUpdate::DesktopDial(why),
             Closed(why) => return ViewerUpdate::Closed(why),
             state => {
                 self.state = match state {
                     Connecting => { self.route = None; SessionState::Connecting }
                     Waiting => SessionState::Waiting, Connected => SessionState::Connected, Paused => SessionState::Paused,
-                    Route(..) | Closed(_) => unreachable!(),
+                    Route(..) | Closed(_) | DesktopDial(_) => unreachable!(),
                 };
                 self.since = Instant::now();
             }
@@ -924,6 +936,25 @@ mod admin_reply_tests {
     }
 
     #[test]
+    fn issue225_desktop_error_survives_refresh_only_while_peer_is_online() {
+        let me = SecretKey::from_bytes(&[5; 32]).public();
+        let make = |state| parse(&format!("dev\t{me}\t1\t0\tlan\t{state}\t1\t1\t0\tPC\t-\t0\t0\t\t0\t\n"));
+        let mut previous = make("online");
+        previous.devs[0].desktop_failure = Some("desktop timed out".into());
+        let mut online = make("online");
+        online.retain_desktop_failures(&previous);
+        assert_eq!(online.devs[0].desktop_failure.as_deref(), Some("desktop timed out"));
+        let mut offline = make("offline");
+        offline.retain_desktop_failures(&online);
+        assert!(offline.devs[0].desktop_failure.is_none());
+        let mut back = make("online");
+        back.retain_desktop_failures(&offline);
+        assert!(back.devs[0].desktop_failure.is_none());
+        assert!(matches!(crate::view::ViewEvent::parse_status("desktop-dial", ""), Some(crate::view::ViewEvent::DesktopDial(None))));
+        assert!(matches!(crate::view::ViewEvent::parse_status("desktop-dial", "why"), Some(crate::view::ViewEvent::DesktopDial(Some(why))) if why == "why"));
+    }
+
+    #[test]
     fn typed_viewer_updates_affect_only_the_live_entry() {
         use crate::view::ViewEvent::*;
         let mut e = SessionEntry {
@@ -1174,6 +1205,15 @@ impl Sh {
         }
         if let Some(f) = self.repaint.lock().unwrap().as_ref() {
             f();
+        }
+    }
+
+    fn desktop_dial(&self, id: EndpointId, failure: Option<String>) {
+        let mut snap = self.snap.lock().unwrap();
+        if let Some(i) = snap.devs.iter().position(|d| d.id == id && d.send_online() && d.desktop_failure != failure) {
+            Arc::make_mut(&mut *snap).devs[i].desktop_failure = failure;
+            drop(snap);
+            self.changed();
         }
     }
 
@@ -1656,6 +1696,7 @@ impl Sh {
                         if has_axes {
                             crate::theme::set_axes(s.theme_axes);
                         }
+                        s.retain_desktop_failures(&cur);
                         preserve_hidden_code_ages(&mut s, &cur, visible);
                         let prewarm = prewarm_allowed(visible, s.host_only, has_consumer) && !s.me.is_empty();
                         if !prewarm { prewarmed_showing = None; }
@@ -2250,7 +2291,7 @@ impl Backend {
 
     fn refresh_from(&self, request: impl FnOnce() -> Result<String>) {
         let seq = self.sh.snap_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        if let Ok((s, has_lang, has_theme, has_axes)) = request().and_then(|t| parse_snap(&t)) {
+        if let Ok((mut s, has_lang, has_theme, has_axes)) = request().and_then(|t| parse_snap(&t)) {
             let mut cur = self.sh.snap.lock().unwrap();
             if self.sh.snap_gen.load(Ordering::SeqCst) == seq {
                 if has_lang {
@@ -2262,6 +2303,7 @@ impl Backend {
                 if has_axes {
                     crate::theme::set_axes(s.theme_axes);
                 }
+                s.retain_desktop_failures(&cur);
                 *cur = Arc::new(s);
                 #[cfg(target_os = "macos")]
                 self.sh.applied_snap_gen.fetch_max(seq, Ordering::SeqCst);
@@ -2881,6 +2923,11 @@ fn session_in_process(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instan
         let mut sessions = sh.sessions.lock().unwrap();
         let Some(entry) = sessions.get_mut(&id) else { return };
         match entry.apply(event) {
+            ViewerUpdate::DesktopDial(why) => {
+                drop(sessions);
+                sh.desktop_dial(id, why);
+                return;
+            }
             ViewerUpdate::Unchanged => return,
             ViewerUpdate::Closed(why) => {
                 let name = entry.name.clone();
@@ -3050,6 +3097,11 @@ fn handle_viewer_host_status(sh: &Arc<Sh>, id: EndpointId, line: &str) {
         let mut sessions = sh.sessions.lock().unwrap();
         let Some(entry) = sessions.get_mut(&id) else { return };
         match entry.apply(event) {
+            ViewerUpdate::DesktopDial(why) => {
+                drop(sessions);
+                sh.desktop_dial(id, why);
+                return;
+            }
             ViewerUpdate::Closed(why) => {
                 let removed = sessions.remove(&id);
                 drop(sessions);
@@ -3651,6 +3703,7 @@ mod tests {
             auto: false,
             met: "-".into(),
             status: Status::Online { rtt_ms: 1.0, path: PathKind::Direct },
+            desktop_failure: None,
             on_lan: true,
             name: "host".into(),
             ask: Ask::None,

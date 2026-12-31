@@ -2239,7 +2239,7 @@ impl App {
                 y += ROW_HEIGHT + DEV_GAP;
             }
             let why_id = Id::new(("dev-why", d.id));
-            if d.status == Status::Unreachable && self.why == Some(d.id) {
+            if (d.status == Status::Unreachable || d.desktop_failure.is_some()) && self.why == Some(d.id) {
                 if col != 0 {
                     col = 0;
                     y += ROW_HEIGHT + DEV_GAP;
@@ -2262,7 +2262,7 @@ impl App {
         // `slide-down .35s --ease-out`.
         let e = dev_ease_out(dev_enter(&ctx, id, true, 0.35));
         let c = pal();
-        let why = if at_own_relay {
+        let why = if let Some(why) = d.desktop_failure.as_deref() { why } else if at_own_relay {
             tr(
                 "暂未建立直连，也未通过自建中转连上对方。可检测网络、重试，或在设置中检查自建中转状态。",
                 "Could not connect directly or via your private relay. Run Network Check, retry, or check your private relay in Settings.",
@@ -2303,7 +2303,8 @@ impl App {
         let to_settings = next(&mut child, DevBtn::new(tr("去设置", "Go to Settings"), DevLook::Normal, 32.0, 13.0, 14.0), "settings");
         dev_transform_since(&child, mark, egui::emath::TSTransform::from_translation(vec2(0.0, -8.0 * (1.0 - e))), false);
         if retry {
-            self.b.act(&format!("retry\t{}", d.id));
+            if d.desktop_failure.is_some() { self.b.control(d.id, &d.name); }
+            else { self.b.act(&format!("retry\t{}", d.id)); }
         }
         if check {
             self.why = None;
@@ -3036,6 +3037,10 @@ impl App {
                 }
             }
             menu_sep(ui);
+        }
+        if d.desktop_failure.is_some() && menu_item(ui, None, tr("上次桌面连接失败原因", "Last desktop connection error"), None, false, false).clicked() {
+            self.why = (self.why != Some(d.id)).then_some(d.id);
+            ui.close();
         }
         if can_term
             && menu_item_enabled(ui, None, tr("在新窗口打开", "Open in New Window"), None, false, false, online).clicked()

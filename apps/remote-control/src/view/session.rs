@@ -454,7 +454,7 @@ pub(super) fn run_connected(
             None => {
                 let choice = crate::quality::choice();
                 let restore = if primary { crate::quality::restore_vdisplays(&id, a.view_only) } else { Vec::new() };
-                let hello = desktop_hello(&mut hello_caps, route.link.proof(), choice.quality(init_screen), hello_vdisplay(&id, a.view_only, true), restore);
+                let hello = desktop_hello(&mut hello_caps, route.lease.outbound.proof.clone(), choice.quality(init_screen), hello_vdisplay(&id, a.view_only, true), restore);
                 rt.block_on(while_open(Some(&conn), send_hello(&conn, hello, primary)))?
             }
         };
@@ -980,7 +980,7 @@ pub(super) fn run_connected(
                     window::reset_session_monitor_dpi();
                     let quality = choice.quality(screen);
                     let restore = if primary { crate::quality::restore_vdisplays(&dev_id, view_only) } else { Vec::new() };
-                    let hello = desktop_hello(&mut hello_caps, route.link.proof(), quality, hello_vdisplay(&dev_id, view_only, true), restore);
+                    let hello = desktop_hello(&mut hello_caps, route.lease.outbound.proof.clone(), quality, hello_vdisplay(&dev_id, view_only, true), restore);
                     if let Err(e) = async {
                         new_send.write_all(&hello.encode()).await?;
                         if primary { new_send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await } else { Ok(()) }

@@ -550,8 +550,70 @@ pub(super) fn is_room_temp(st: &St, id: &EndpointId) -> bool {
         && st.peers.get(id).is_some_and(|p| p.met == Some(Met::Room))
 }
 
-/// Accepts incoming `AdminReq` streams on an outgoing meet connection so remote
-/// management works regardless of which peer initiated the meet connection.
+#[cfg(feature = "desktop")]
+struct ReverseDialGuard<'a>(&'a Shared, EndpointId);
+
+#[cfg(feature = "desktop")]
+impl Drop for ReverseDialGuard<'_> {
+    fn drop(&mut self) {
+        self.0.reverse_dials.lock().unwrap().remove(&self.1);
+    }
+}
+
+async fn handle_reverse_dial(sh: Arc<Shared>, conn: Connection, send: iroh::endpoint::SendStream, viewer_id: [u8; 32], port: u16) {
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = (sh, conn, viewer_id, port);
+        let _ = meet::answer(send, &Msg::ReverseDialResp { ok: false, reason: "headless host".into() }).await;
+    }
+    #[cfg(feature = "desktop")]
+    {
+        use iroh::{EndpointAddr, TransportAddr, endpoint::ConnectOptions};
+
+        let from = conn.remote_id();
+        let ep = sh.ep();
+        let request = async {
+            {
+                let st = sh.st.lock().unwrap();
+                anyhow::ensure!(!st.store.is_forgotten(&from) && sh.knows(&st, &from), "unknown Meet peer");
+            }
+            anyhow::ensure!(port != 0, "invalid viewer port");
+            // The signalled port belongs to the viewer's IPv4 socket. Loopback
+            // can be the local EasyTier forwarder rather than the peer.
+            let ip = net::direct_addr(&conn).map(|a| a.ip().to_canonical())
+                .filter(|ip| ip.is_ipv4() && !ip.is_loopback()).context("no direct IPv4 Meet peer address")?;
+            let addr = SocketAddr::new(ip, port);
+            let viewer = EndpointId::from_bytes(&viewer_id)?;
+            anyhow::ensure!(sh.reverse_dials.lock().unwrap().insert(from), "reverse dial already pending");
+            let guard = ReverseDialGuard(&sh, from);
+            // A fresh viewer key must not inherit another endpoint's cached paths.
+            anyhow::ensure!(viewer != ep.id() && ep.remote_info(viewer).await.is_none(), "viewer endpoint is not fresh");
+            Ok::<_, anyhow::Error>((EndpointAddr::from_parts(viewer, [TransportAddr::Ip(addr)]), guard))
+        }.await;
+        let (target, guard) = match request {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = meet::answer(send, &Msg::ReverseDialResp { ok: false, reason: e.to_string() }).await;
+                return;
+            }
+        };
+        // The viewer may not accept its first handshake until this ACK arrives.
+        if meet::answer(send, &Msg::ReverseDialResp { ok: true, reason: String::new() }).await.is_err() { return; }
+        let dial = async {
+            let options = ConnectOptions::new().with_transport_config(net::transport_config());
+            Ok::<_, anyhow::Error>(ep.connect_with_opts(target, proto::REVERSE_DESKTOP_ALPN, options).await?.await?)
+        };
+        let result = tokio::time::timeout(Duration::from_secs(8), dial).await;
+        drop(guard);
+        match result {
+            Ok(Ok(desktop)) => super::hosting::serve_desktop(sh.clone(), desktop, Some(from)).await,
+            Ok(Err(e)) => log!("reverse desktop dial for {}: {e:#}", from.fmt_short()),
+            Err(_) => log!("reverse desktop dial for {} timed out", from.fmt_short()),
+        }
+    }
+}
+
+/// Serve peer requests regardless of which side initiated Meet.
 async fn serve_admin_on_outgoing(sh: Arc<Shared>, conn: Connection) {
     let from = conn.remote_id();
     loop {
@@ -564,6 +626,9 @@ async fn serve_admin_on_outgoing(sh: Arc<Shared>, conn: Connection) {
                         log!("outgoing admin answer to {}: {e:#}", from.fmt_short());
                     }
                 });
+            }
+            Ok(Some((Msg::ReverseDial { viewer_id, port }, send))) => {
+                tokio::spawn(handle_reverse_dial(sh.clone(), conn.clone(), send, viewer_id, port));
             }
             Ok(Some(_)) => {}
             Ok(None) | Err(_) => break,
@@ -808,7 +873,7 @@ pub(super) async fn accept_loop(sh: Arc<Shared>, ep: Endpoint) {
                 serve_meet(sh, conn).await;
             } else if conn.alpn() == proto::ALPN {
                 #[cfg(feature = "desktop")]
-                super::hosting::serve_desktop(sh, conn).await;
+                super::hosting::serve_desktop(sh, conn, None).await;
                 #[cfg(not(feature = "desktop"))]
                 conn.close(proto::CLOSE_DISPLAY_UNAVAILABLE.into(), b"headless host");
             } else if conn.alpn() == term::ALPN {
@@ -908,6 +973,9 @@ async fn serve_meet(sh: Arc<Shared>, conn: Connection) {
                         log!("admin answer to {}: {e:#}", from.fmt_short());
                     }
                 });
+            }
+            Ok(Some((Msg::ReverseDial { viewer_id, port }, send))) => {
+                tokio::spawn(handle_reverse_dial(sh.clone(), conn.clone(), send, viewer_id, port));
             }
             Ok(_) => break,
             Err(e) => {

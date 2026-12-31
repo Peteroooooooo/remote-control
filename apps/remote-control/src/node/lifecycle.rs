@@ -347,6 +347,8 @@ impl Node {
             files: Default::default(),
             detoured: detoured.into(),
             meets: Mutex::default(),
+            #[cfg(feature = "desktop")]
+            reverse_dials: Mutex::default(),
             #[cfg(target_os = "linux")]
             listener: Mutex::default(),
             lock: Mutex::new(Some(lock)),

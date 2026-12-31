@@ -378,6 +378,8 @@ struct Shared {
     detoured: std::sync::atomic::AtomicBool,
     /// Meet connections open in either direction, to say goodbye on.
     meets: Mutex<Vec<Connection>>,
+    #[cfg(feature = "desktop")]
+    reverse_dials: Mutex<BTreeSet<EndpointId>>,
     generation: watch::Sender<u64>,
     lan_visibility: watch::Sender<bool>,
     st: Mutex<St>,

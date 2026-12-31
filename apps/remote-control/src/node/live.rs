@@ -45,14 +45,64 @@ fn one_way_reach_shows_on_both_sides() {
     let (ida, idb) = (na.sh.me, nb.sh.me);
     wait("B sees A online", &|| online(&nb, ida));
     wait("A sees B online over B's connection", &|| online(&na, idb));
+    assert_eq!(ask(&na, &format!("meet-status\t{idb}")), "1\t1");
+    assert_eq!(ask(&nb, &format!("meet-status\t{ida}")), "1\t0");
+    #[cfg(feature = "desktop")]
+    {
+        for (node, other) in [(&na, idb), (&nb, ida)] {
+            let viewer = SecretKey::generate().public();
+            let r = node.request(&format!("reverse-dial\t{other}\t{viewer}\t0"));
+            assert_eq!(r.trim(), "err\tinvalid viewer port");
+        }
+        check_reverse_desktop_proof(&rt, &na, idb);
+    }
     // Past A's failed calls (CONNECT_WAIT): they leave the card alone.
     std::thread::sleep(CONNECT_WAIT + Duration::from_secs(1));
     assert!(online(&na, idb), "A's failed call took B's card offline");
     rt.block_on(nb.goodbye(0));
     wait("A sees B gone", &|| !online(&na, idb));
+    assert_eq!(ask(&na, &format!("meet-status\t{idb}")), "0\t0");
     NO_DIAL.lock().unwrap().remove(&ida);
     rt.block_on(na.goodbye(0));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "desktop")]
+fn check_reverse_desktop_proof(rt: &tokio::runtime::Runtime, requester: &Node, host_id: EndpointId) {
+    let viewer = rt.block_on(net::viewer_endpoint(SecretKey::generate(), &Default::default(), Default::default(), None)).unwrap();
+    viewer.set_alpns(vec![proto::REVERSE_DESKTOP_ALPN.to_vec()]);
+    let ip = {
+        let st = requester.sh.st.lock().unwrap();
+        net::direct_addr(st.peers[&host_id].conn.as_ref().unwrap()).unwrap().ip().to_canonical()
+    };
+    let port = viewer.bound_sockets().into_iter().find(SocketAddr::is_ipv4).unwrap().port();
+    let reply = requester.request(&format!("reverse-dial\t{host_id}\t{}\t{port}", viewer.id()));
+    if !ip.is_ipv4() || ip.is_loopback() {
+        assert_eq!(reply, "err\tno direct IPv4 Meet peer address");
+        rt.block_on(viewer.close());
+        return;
+    }
+    assert_eq!(reply, "ok\t");
+    let another = SecretKey::generate().public();
+    assert_eq!(requester.request(&format!("reverse-dial\t{host_id}\t{another}\t{port}")), "err\treverse dial already pending");
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let conn = viewer.accept().await.unwrap().await.unwrap();
+            assert_eq!(conn.remote_id(), host_id);
+            assert_eq!(conn.alpn(), proto::REVERSE_DESKTOP_ALPN);
+            // A valid proof for this socket but a different device must not reach admission.
+            let proof = ident::issue(&SecretKey::generate(), viewer.id());
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            send.write_all(&Msg::Hello { proof, caps: 0, quality: Default::default(), vdisplay: Default::default() }.encode()).await.unwrap();
+            let reason = conn.closed().await;
+            assert!(matches!(reason, iroh::endpoint::ConnectionError::ApplicationClosed(c)
+                if c.error_code.into_inner() == u64::from(net::CLOSE_NOT_MET) && &c.reason[..] == b"desktop proof does not match Meet peer"));
+        }).await.expect("independent reverse QUIC handshake and proof rejection");
+        eprintln!("authenticated reverse desktop on independent IPv4 QUIC socket; wrong Meet identity rejected");
+        viewer.close().await;
+    });
+    // The pending slot is free again, but a live device key is not a fresh viewer.
+    assert_eq!(requester.request(&format!("reverse-dial\t{host_id}\t{}\t{port}", requester.sh.me)), "err\tviewer endpoint is not fresh");
 }
 
 /// Over the internet: a stranger with a connection code meets the code's
