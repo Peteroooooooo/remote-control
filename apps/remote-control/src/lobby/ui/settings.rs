@@ -913,6 +913,20 @@ impl App {
                         }
                     });
             }
+            #[cfg(linux_desktop)]
+            if let Some(mut enabled) = snap.root_desktop {
+                let title = tr("允许 root 桌面被控", "Allow remote access to the root desktop");
+                Item::new(Lead::Icon(ic::SHIELD), title)
+                    .desc(tr(
+                        "每次连接都需本机确认。关闭后立即断开当前远程桌面。",
+                        "Each connection needs local approval. Turning this off ends the current desktop session.",
+                    ))
+                    .show(ui, |ui| {
+                        if switch(ui, &mut enabled, true, title).changed() {
+                            b.act(&format!("set\troot-desktop\t{}", enabled as u8));
+                        }
+                    });
+            }
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
                 let title = tr("连接时唤醒屏幕", "Wake display on connect");

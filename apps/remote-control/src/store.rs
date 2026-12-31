@@ -448,6 +448,8 @@ pub struct Settings {
     pub boot_online: bool,
     /// Allow remote control while the computer is locked.
     pub lock_control: bool,
+    #[cfg(target_os = "linux")]
+    pub allow_root_desktop: bool,
     /// Prevent computer from sleeping while on mains power.
     pub stay_awake: bool,
     /// Wake a sleeping display on connection, independently of mains power.
@@ -486,6 +488,8 @@ impl Default for Settings {
             lan_visible: true,
             boot_online: true,
             lock_control: true,
+            #[cfg(target_os = "linux")]
+            allow_root_desktop: false,
             stay_awake: true,
             wake_display_on_connect: true,
             language: crate::i18n::LangPref::Auto,
@@ -558,6 +562,8 @@ impl Settings {
                     Some(("lan_visible", v)) => s.lan_visible = v.trim() != "0",
                     Some(("boot_online", v)) => s.boot_online = v.trim() != "0",
                     Some(("lock_control", v)) => s.lock_control = v.trim() != "0",
+                    #[cfg(target_os = "linux")]
+                    Some(("allow_root_desktop", v)) => s.allow_root_desktop = v.trim() == "1",
                     Some(("stay_awake", v)) => s.stay_awake = v.trim() != "0",
                     Some(("wake_display_on_connect", v)) => match v.trim() {
                         "0" => s.wake_display_on_connect = false,
@@ -649,6 +655,10 @@ impl Settings {
             self.ai_admin as u8,
             self.cmd_as_ctrl as u8,
         );
+        #[cfg(target_os = "linux")]
+        if self.allow_root_desktop {
+            text += "allow_root_desktop=1\n";
+        }
         if let Some(dir) = &self.file_save_dir {
             anyhow::ensure!(!dir.contains(['\t', '\r', '\n', '\0']), "invalid file save directory");
             text += &format!("file_save_dir={dir}\n");
@@ -1197,6 +1207,8 @@ mod tests {
         assert!(Settings::default().lan_visible);
         assert!(Settings::default().boot_online);
         assert!(Settings::default().lock_control);
+        #[cfg(target_os = "linux")]
+        assert!(!Settings::default().allow_root_desktop);
         assert!(Settings::default().stay_awake);
         assert!(!Settings::default().host_only);
         assert!(!Settings::default().hide_trans_tip);
@@ -1215,6 +1227,8 @@ mod tests {
             lan_visible: false,
             boot_online: true,
             lock_control: false,
+            #[cfg(target_os = "linux")]
+            allow_root_desktop: true,
             stay_awake: true,
             wake_display_on_connect: false,
             language: crate::i18n::LangPref::En,

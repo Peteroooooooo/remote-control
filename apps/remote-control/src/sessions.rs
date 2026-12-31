@@ -127,6 +127,15 @@ impl SessionRegistry {
         closed
     }
 
+    #[cfg(linux_desktop)]
+    pub(crate) fn close_desktop_slot(&self, slot: usize) {
+        for entry in &self.entries {
+            if entry.slot == slot && entry.conn.alpn() == crate::proto::ALPN {
+                entry.conn.close(net::CLOSE_DISCONNECTED.into(), b"root desktop sharing disabled");
+            }
+        }
+    }
+
     fn close_slot(&mut self, slot: usize, code: u32) {
         if slot == 0 { return; }
         self.entries.retain_mut(|e| {
@@ -242,9 +251,9 @@ pub(crate) async fn window_links(n: usize) -> (iroh::Endpoint, iroh::Endpoint, V
 async fn close_slot_isolates_windows_terminal_and_successor_and_consumes_marks() -> anyhow::Result<()> {
     use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::{presets::Minimal, ConnectionError}};
 
-    let alpn = b"test/takeover";
+    let alpn = crate::proto::ALPN;
     let bind = || Endpoint::builder(Minimal).clear_ip_transports().bind_addr("127.0.0.1:0").unwrap()
-        .alpns(vec![alpn.to_vec()]).relay_mode(RelayMode::Disabled).bind();
+        .alpns(vec![alpn.to_vec(), crate::term::ALPN.to_vec()]).relay_mode(RelayMode::Disabled).bind();
     let server = bind().await?;
     let addr = EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]);
     let mut clients = Vec::new();
@@ -275,6 +284,20 @@ async fn close_slot_isolates_windows_terminal_and_successor_and_consumes_marks()
     for (remote, host) in &peers[2..] {
         assert!(remote.close_reason().is_none() && host.close_reason().is_none());
         assert!(!registry.taken_over.remove(&host.stable_id()));
+    }
+    #[cfg(linux_desktop)]
+    {
+        let (term, local) = tokio::join!(clients[2].connect(addr, crate::term::ALPN), async {
+            server.accept().await.unwrap().await
+        });
+        let (term, local) = (term?, local?);
+        registry.track(&local, 72);
+        registry.close_desktop_slot(72);
+        let reason = tokio::time::timeout(std::time::Duration::from_secs(3), peers[2].0.closed()).await?;
+        assert!(matches!(reason, ConnectionError::ApplicationClosed(c)
+            if c.error_code.into_inner() == u64::from(net::CLOSE_DISCONNECTED)));
+        assert!(term.close_reason().is_none() && local.close_reason().is_none());
+        assert!(peers[3].1.close_reason().is_none());
     }
     registry.close_slot(72, net::CLOSE_DISCONNECTED);
     assert!(!registry.taken_over.remove(&peers[2].1.stable_id()));

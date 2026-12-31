@@ -2352,11 +2352,27 @@ fn terminal_and_admin_writes_require_current_owner_and_lock_policy() -> Result<(
             st.settings.lock_control = lock_control;
             #[cfg(linux_desktop)]
             {
+                st.settings.allow_root_desktop = false;
+                let expected = if crate::vdisplay_driver::is_elevated() { Err(net::CLOSE_DENIED) } else { Ok(()) };
+                assert_eq!(check_access(&st, &paired, Access::Desktop, || false), expected);
+                assert_eq!(check_access(&st, &allowed, Access::Desktop, || false), expected);
+                st.settings.allow_root_desktop = true;
                 assert_eq!(check_access(&st, &paired, Access::Desktop, || false), Ok(()));
                 assert_eq!(check_access(&st, &allowed, Access::Desktop, || false), Ok(()));
                 assert_eq!(check_access(&st, &removed, Access::Desktop, || false), Err(net::CLOSE_NOT_MET));
                 assert_eq!(check_access(&st, &id(96), Access::Desktop, || false), Err(net::CLOSE_NOT_MET));
             }
+            // Exercise Linux root desktop access and auto_accept suppression on all platforms/CI.
+            use crate::node::hosting::{check_linux_desktop_access, desktop_auto_accept};
+            assert_eq!(check_linux_desktop_access(false, false, false), Err(net::CLOSE_NOT_MET));
+            assert_eq!(check_linux_desktop_access(false, true, true), Err(net::CLOSE_NOT_MET));
+            assert_eq!(check_linux_desktop_access(true, false, false), Ok(()));
+            assert_eq!(check_linux_desktop_access(true, true, false), Err(net::CLOSE_DENIED));
+            assert_eq!(check_linux_desktop_access(true, true, true), Ok(()));
+            assert!(!desktop_auto_accept(true, true));
+            assert!(!desktop_auto_accept(false, true));
+            assert!(desktop_auto_accept(true, false));
+            assert!(!desktop_auto_accept(false, false));
             // AdminWrite strictly requires auto_accept on every platform.
             assert_eq!(check_access(&st, &paired, Access::AdminWrite, || true), Err(net::CLOSE_LOCKED));
             assert_eq!(check_access(&st, &removed, Access::AdminWrite, || true), Err(net::CLOSE_NOT_MET));

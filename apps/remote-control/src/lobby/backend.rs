@@ -41,6 +41,8 @@ pub struct Snap {
     /// The service's options.
     pub boot: bool,
     pub lock: bool,
+    #[cfg(linux_desktop)]
+    pub root_desktop: Option<bool>,
     pub awake: bool,
     pub wake_display_on_connect: bool,
     pub language: crate::i18n::LangPref,
@@ -296,6 +298,8 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
         let width = match f[0] {
             "me" | "code" => 4, "settings" | "dev" => 16, "batch" | "relay" => 5,
             "hosting" | "notice" | "easytier" | "gdriver" => 3, "asking" | "suggest" | "gen" | "group" => 2,
+            #[cfg(linux_desktop)]
+            "root-desktop" => 2,
             "files-supported" | "files-active" | "file-text" | "file-received" => 1,
             "vdriver" => 6, "vdisp" => 12,
             tag => anyhow::bail!("unknown snapshot record: {tag}"),
@@ -335,6 +339,8 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
             }
             "relay" => s.relays.push(Relay { url: g(1), state: g(2), via: g(3), rtt_ms: f[4].parse().ok() }),
             "files-active" => s.files_active = true,
+            #[cfg(linux_desktop)]
+            "root-desktop" => s.root_desktop = Some(f[1] == "1"),
             "files-supported" => s.files_supported = true,
             "hosting" => s.hosting = Some(g(2)),
             "asking" => s.asking = Some(g(1)),
@@ -3544,6 +3550,12 @@ mod tests {
 
     #[test]
     fn current_settings_do_not_infer_primary_from_probe_and_reject_missing_columns() {
+        #[cfg(linux_desktop)]
+        {
+            assert_eq!(parse("").root_desktop, None);
+            assert_eq!(parse("root-desktop\t0").root_desktop, Some(false));
+            assert_eq!(parse("root-desktop\t1").root_desktop, Some(true));
+        }
         let row = "settings\tPC\t\t1\t1\t0\t1\t0\ten\t0\tauto\t0\t\tfolder";
         for primary in [false, true] {
             for wake in [false, true] {

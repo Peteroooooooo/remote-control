@@ -177,16 +177,22 @@ pub(super) async fn share(job: &mut Job, control: bool, login: &Login) -> Result
         let restore = Restore::new("view");
         let session = cast.create_session(Default::default()).await?;
         return authorized(&session, &restore, login, stop, async {
+            let persist_restore = unsafe { libc::geteuid() != 0 };
             let mut options = sources(&cast).await?;
             let prev = if cast.version() >= 4 {
-                let saved = restore.read()?;
-                options = options.set_persist_mode(PersistMode::ExplicitlyRevoked)
-                    .set_restore_token(saved.as_ref().map(|(t, _)| t.as_str()));
-                saved.map(|(_, m)| m)
+                if persist_restore {
+                    let saved = restore.read()?;
+                    options = options.set_persist_mode(PersistMode::ExplicitlyRevoked)
+                        .set_restore_token(saved.as_ref().map(|(t, _)| t.as_str()));
+                    saved.map(|(_, m)| m)
+                } else {
+                    options = options.set_persist_mode(PersistMode::DoNot);
+                    None
+                }
             } else { None };
             cast.select_sources(&session, options).await?.response()?;
             let grant = cast.start(&session, None, Default::default()).await?.response()?;
-            if cast.version() >= 4 { restore.replace(prev.as_ref(), grant.restore_token())?; }
+            if cast.version() >= 4 && persist_restore { restore.replace(prev.as_ref(), grant.restore_token())?; }
             let stream = one(grant.streams())?;
             let (fd, active) = tokio::try_join!(
                 async { cast.open_pipe_wire_remote(&session, Default::default()).await.map_err(anyhow::Error::from) },
@@ -600,14 +606,20 @@ async fn negotiate_control_session(
     restore: &Restore,
     clip: &mut Option<Clipboard>,
 ) -> Result<SelectedDevices> {
+    let persist_restore = unsafe { libc::geteuid() != 0 };
     let devices = DeviceType::KEYBOARD | DeviceType::POINTER;
     let mut options = SelectDevicesOptions::default().set_devices(devices);
     let prev = if desktop.version() >= 2 {
-        let saved = restore.read()?;
-        options = options
-            .set_persist_mode(PersistMode::ExplicitlyRevoked)
-            .set_restore_token(saved.as_ref().map(|(t, _)| t.as_str()));
-        saved.map(|(_, m)| m)
+        if persist_restore {
+            let saved = restore.read()?;
+            options = options
+                .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                .set_restore_token(saved.as_ref().map(|(t, _)| t.as_str()));
+            saved.map(|(_, m)| m)
+        } else {
+            options = options.set_persist_mode(PersistMode::DoNot);
+            None
+        }
     } else {
         None
     };
@@ -635,7 +647,7 @@ async fn negotiate_control_session(
         *clip = None;
     }
     let grant = desktop.start(session, None, Default::default()).await?.response()?;
-    if desktop.version() >= 2 {
+    if desktop.version() >= 2 && persist_restore {
         let next = grant.devices().contains(devices).then(|| grant.restore_token()).flatten();
         restore.replace(prev.as_ref(), next)?;
     }

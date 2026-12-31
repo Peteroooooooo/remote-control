@@ -233,7 +233,10 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
         // Approval can race a local downgrade or removal. Either revocation
         // already cut this slot, or it must see our registered connection.
         let mut st = sh.st.lock().unwrap();
-        if !can_register(&st, device, &token) {
+        let allowed = can_register(&st, device, &token);
+        #[cfg(linux_desktop)]
+        let allowed = allowed && check_access(&st, &device, Access::Desktop, || false).is_ok();
+        if !allowed {
             end_use(&mut st, &token, false);
             drop(st);
             conn.close(net::CLOSE_DISCONNECTED.into(), b"permission revoked");
@@ -346,7 +349,10 @@ fn end_desktop_use(
     st: &mut St, device: EndpointId, token: &HostingToken, reason: Option<&iroh::endpoint::ConnectionError>,
 ) -> bool {
     // Linux may have promoted this peer to "My devices" in the session prompt.
-    let lost = st.store.get(&device).is_some_and(|d| d.auto_accept) && transport_lost(reason);
+    let stored_auto = st.store.get(&device).is_some_and(|d| d.auto_accept);
+    #[cfg(linux_desktop)]
+    let stored_auto = desktop_auto_accept(stored_auto, crate::vdisplay_driver::is_elevated());
+    let lost = stored_auto && transport_lost(reason);
     let keep_term = st.hosting.as_ref().is_some_and(|h| Arc::ptr_eq(&h.cut, token) && h.term_granted);
     end_use(st, token, lost || keep_term);
     lost
@@ -1559,12 +1565,34 @@ pub(super) fn check_access(
             }
         }
         #[cfg(linux_desktop)]
-        Access::Desktop => return st.store.get(device).map(|_| ()).ok_or(net::CLOSE_NOT_MET),
+        Access::Desktop => {
+            return check_linux_desktop_access(
+                st.store.get(device).is_some(),
+                crate::vdisplay_driver::is_elevated(),
+                st.settings.allow_root_desktop,
+            );
+        }
         #[cfg(win_mac_desktop)]
         Access::Desktop => {}
     }
     if !st.settings.lock_control && !unlocked() { return Err(net::CLOSE_LOCKED); }
     Ok(())
+}
+
+#[cfg(any(linux_desktop, test))]
+pub(super) fn check_linux_desktop_access(paired: bool, elevated: bool, allow_root_desktop: bool) -> Result<(), u32> {
+    if !paired {
+        return Err(net::CLOSE_NOT_MET);
+    }
+    if elevated && !allow_root_desktop {
+        return Err(net::CLOSE_DENIED);
+    }
+    Ok(())
+}
+
+#[cfg(any(linux_desktop, test))]
+pub(super) fn desktop_auto_accept(stored: bool, elevated: bool) -> bool {
+    stored && !elevated
 }
 
 #[cfg(win_mac_desktop)]
@@ -1690,6 +1718,12 @@ async fn admit_inner(
         let name = sh.shown_name(&st, &device);
         let listed = st.store.get(&device).cloned();
         let auto_accept = listed.as_ref().is_some_and(|d| d.auto_accept);
+        #[cfg(linux_desktop)]
+        let auto_accept = if access == Access::Desktop {
+            desktop_auto_accept(auto_accept, crate::vdisplay_driver::is_elevated())
+        } else {
+            auto_accept
+        };
         hosting_over(&mut st);
         // Decouple trusted headless CLI (exec / cp / shell) from the exclusive desktop slot so
         // viewing a remote desktop on one device never blocks another trusted device's CLI.
