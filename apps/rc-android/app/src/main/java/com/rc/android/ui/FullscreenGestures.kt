@@ -5,9 +5,12 @@ import android.view.MotionEvent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.LayoutCoordinates
 import com.rc.android.input.ExternalMouseState
+import com.rc.android.input.SyntheticTouchWheelRecognizer
 import com.rc.android.input.TouchpadScrollAccumulator
+import com.rc.android.input.WheelAxisAccumulator
 import com.rc.android.input.hostButtons
 import com.rc.android.input.isExternalPointerEvent
+import com.rc.android.input.isMouseWheelSource
 import com.rc.android.input.isTouchpadPinch
 import com.rc.android.model.MonitorInfo
 import kotlin.math.abs
@@ -104,6 +107,8 @@ internal class ExternalPointerHandler(
     private val vFactor: Float,
 ) {
     private val scroll = TouchpadScrollAccumulator()
+    private val wheel = WheelAxisAccumulator()
+    private val syntheticWheel = SyntheticTouchWheelRecognizer()
     private var swiping = false
     private var canvasPointerActive = false
     val ownsCanvasGesture get() = swiping || canvasPointerActive
@@ -112,7 +117,12 @@ internal class ExternalPointerHandler(
         swiping = false
         canvasPointerActive = false
         scroll.reset()
+        wheel.reset()
+        syntheticWheel.reset()
     }
+
+    fun onSyntheticTouchWheel(ev: MotionEvent, canForward: Boolean, density: Float, actions: ExternalMouseActions): Boolean =
+        syntheticWheel.onMotionEvent(ev, canForward, density, actions.onWheel)
 
     private fun ExternalMouseActions.moveTo(pos: Offset, updateLastTap: Boolean = false) {
         liveMapToStream(pos, true)?.let { (x, y) ->
@@ -175,33 +185,29 @@ internal class ExternalPointerHandler(
         return true
     }
 
-    fun onGenericMotionEvent(ev: MotionEvent, mouseToRemote: Boolean, gameMouseGranted: Boolean,
-        videoCoords: LayoutCoordinates?, actions: ExternalMouseActions): Boolean {
+    fun onGenericMotionEvent(
+        ev: MotionEvent, canForwardPointer: Boolean, canForwardWheel: Boolean, gameMouseGranted: Boolean,
+        videoCoords: LayoutCoordinates?, actions: ExternalMouseActions,
+    ): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_SCROLL) {
+            if (gameMouseGranted || !canForwardWheel || !isMouseWheelSource(ev.source)) return false
+            return wheel.add(ev.getAxisValue(MotionEvent.AXIS_HSCROLL), ev.getAxisValue(MotionEvent.AXIS_VSCROLL), actions.onWheel)
+        }
         if (gameMouseGranted || !isExternalPointerEvent(ev)) return false
-        // Still suppress synthesized Back/Forward keys over local HUD controls.
-        if (!mouseToRemote && ev.actionMasked != MotionEvent.ACTION_BUTTON_PRESS &&
-            ev.actionMasked != MotionEvent.ACTION_BUTTON_RELEASE) return false
         when (ev.actionMasked) {
             MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
-                videoCoords?.takeIf { it.isAttached }?.let {
+                if (canForwardPointer) videoCoords?.takeIf { it.isAttached }?.let {
                     actions.onExternalMouseActiveChange(true)
                     actions.moveTo(it.windowToLocal(Offset(ev.x, ev.y)))
                 }
             }
-            MotionEvent.ACTION_HOVER_EXIT -> actions.onExternalMouseActiveChange(false)
-            MotionEvent.ACTION_SCROLL -> {
-                val v = (ev.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120f).toInt()
-                val h = (ev.getAxisValue(MotionEvent.AXIS_HSCROLL) * 120f).toInt()
-                if (v != 0) actions.onWheel(v, false)
-                if (h != 0) actions.onWheel(h, true)
-                return true
-            }
+            MotionEvent.ACTION_HOVER_EXIT -> if (canForwardPointer) actions.onExternalMouseActiveChange(false)
             MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
                 when (ev.actionButton) {
                     MotionEvent.BUTTON_SECONDARY, MotionEvent.BUTTON_BACK -> state.recordSecondaryOrBackMotion(ev.eventTime)
                     MotionEvent.BUTTON_FORWARD -> state.recordForwardMotion(ev.eventTime)
                 }
-                if (mouseToRemote && canvasPointerActive) {
+                if (canForwardPointer && canvasPointerActive) {
                     val buttons = ev.hostButtons()
                     if (ev.actionMasked == MotionEvent.ACTION_BUTTON_PRESS)
                         state.onPress(buttons, ev.eventTime, actions.onMouseButton,

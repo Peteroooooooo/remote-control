@@ -1071,6 +1071,17 @@ pub extern "C" fn rc_feed_stylus(
     })
 }
 
+fn promote_mouse_modifiers(
+    input: &mut input::Input, kind: u8, dx: i16, dy: i16, key: impl FnMut(u16, bool),
+) {
+    if kind == RC_MOUSE_BUTTON_DOWN
+        || (kind == RC_MOUSE_WHEEL_V && dy != 0)
+        || (kind == RC_MOUSE_WHEEL_H && dx != 0)
+    {
+        input.promote_pointer_modifiers(key);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rc_feed_mouse(
     token: u64,
@@ -1086,7 +1097,10 @@ pub extern "C" fn rc_feed_mouse(
         if token == 0 {
             return RC_ERR_STALE_TOKEN;
         }
-        with_remote_input(token, |eng, _| {
+        with_remote_input(token, |eng, input| {
+            promote_mouse_modifiers(input, kind, dx, dy, |scan, down| {
+                eng.send_session_key(token, scan, down);
+            });
             let matched = match kind {
                 RC_MOUSE_MOVE => eng.send_session_mouse_move(token, x, y),
                 RC_MOUSE_BUTTON_DOWN => eng.send_session_mouse_button(token, buttons, true),

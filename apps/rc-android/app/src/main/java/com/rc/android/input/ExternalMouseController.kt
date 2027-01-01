@@ -3,6 +3,8 @@ package com.rc.android.input
 import android.os.Build
 import android.view.InputDevice
 import android.view.MotionEvent
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 internal fun isExternalPointerSource(source: Int, toolType: Int): Boolean =
     source and InputDevice.SOURCE_MOUSE == InputDevice.SOURCE_MOUSE &&
@@ -18,6 +20,119 @@ internal fun MotionEvent.hostButtons(): Set<Int> {
     fun has(bit: Int) = buttonState and bit != 0
     return ExternalMouseButtons.fromFlags(has(MotionEvent.BUTTON_PRIMARY), has(MotionEvent.BUTTON_SECONDARY),
         has(MotionEvent.BUTTON_TERTIARY), has(MotionEvent.BUTTON_BACK), has(MotionEvent.BUTTON_FORWARD))
+}
+
+internal fun isMouseWheelSource(source: Int): Boolean =
+    (source and InputDevice.SOURCE_MOUSE == InputDevice.SOURCE_MOUSE) ||
+        (source and InputDevice.SOURCE_MOUSE_RELATIVE == InputDevice.SOURCE_MOUSE_RELATIVE)
+
+internal class WheelAxisAccumulator {
+    private var h = 0f
+    private var v = 0f
+
+    fun add(hAxis: Float, vAxis: Float, sendWheel: (Int, Boolean) -> Unit): Boolean {
+        val hasH = hAxis.isFinite() && hAxis != 0f
+        val hasV = vAxis.isFinite() && vAxis != 0f
+        fun accumulate(axis: Float, remainder: Float, horizontal: Boolean): Float {
+            val carry = if ((axis > 0f) == (remainder > 0f)) remainder else 0f
+            val total = (axis * 120f + carry).coerceIn(Int.MIN_VALUE.toFloat(), Int.MAX_VALUE.toFloat())
+            val delta = total.toInt()
+            if (delta != 0) sendWheel(delta, horizontal)
+            return total - delta
+        }
+        if (hasH) h = accumulate(hAxis, h, true)
+        if (hasV) v = accumulate(vAxis, v, false)
+        return hasH || hasV
+    }
+
+    fun reset() { h = 0f; v = 0f }
+}
+
+/** Some Huawei devices encode a wheel notch as two fixed-X 32dp touchscreen steps. */
+internal class SyntheticTouchWheelRecognizer {
+    private enum class Phase { Idle, Candidate, Confirmed, Aborted }
+    private var phase = Phase.Idle
+    private var anchorX = 0f
+    private var lastY = 0f
+    private var pendingHalfSign = 0
+
+    fun isCandidateSignature(deviceId: Int, pointerCount: Int, source: Int, toolType: Int, buttonState: Int, flags: Int) =
+        deviceId == 0 && pointerCount == 1 && source and InputDevice.SOURCE_TOUCHSCREEN == InputDevice.SOURCE_TOUCHSCREEN &&
+            toolType == MotionEvent.TOOL_TYPE_UNKNOWN && buttonState == 0 && flags and 0x800 == 0
+
+    fun onDown(canForward: Boolean, deviceId: Int, pointerCount: Int, source: Int, toolType: Int, buttonState: Int,
+        flags: Int, x: Float, y: Float): Boolean {
+        reset()
+        if (!canForward || !isCandidateSignature(deviceId, pointerCount, source, toolType, buttonState, flags)) return false
+        phase = Phase.Candidate
+        anchorX = x
+        lastY = y
+        return true
+    }
+
+    // An invalid sample stops output, not ownership: never hand half a contact to the tap/drag path.
+    private fun abort() {
+        phase = Phase.Aborted
+        pendingHalfSign = 0
+    }
+
+    fun onMoveSample(canForward: Boolean, deviceId: Int, pointerCount: Int, source: Int, toolType: Int, buttonState: Int,
+        flags: Int, x: Float, y: Float, density: Float, sendWheel: (Int, Boolean) -> Unit): Boolean {
+        if (phase == Phase.Idle) return false
+        if (phase == Phase.Aborted) return true
+        if (!canForward || !isCandidateSignature(deviceId, pointerCount, source, toolType, buttonState, flags) ||
+            !density.isFinite() || density <= 0f || !y.isFinite() || abs(x - anchorX) !in 0f..1f) {
+            abort()
+            return true
+        }
+        val dy = y - lastY
+        lastY = y
+        val dist = abs(dy)
+        if (dist < 1f) return true
+        val half = (32f * density).roundToInt().coerceAtLeast(1)
+        val sign = if (dy > 0f) 1 else -1
+        val halfStep = abs(dist - half) <= 2f
+        when {
+            phase == Phase.Confirmed && abs(dist - 2 * half) <= 2f -> Unit
+            halfStep && pendingHalfSign == sign -> phase = Phase.Confirmed
+            halfStep && (pendingHalfSign == 0 || phase == Phase.Confirmed) -> {
+                pendingHalfSign = sign
+                return true
+            }
+            else -> { abort(); return true }
+        }
+        pendingHalfSign = 0
+        sendWheel(sign * 120, false)
+        return true
+    }
+
+    fun onUpOrCancel(): Boolean {
+        if (phase == Phase.Idle) return false
+        reset()
+        return true
+    }
+
+    fun onMotionEvent(ev: MotionEvent, canForward: Boolean, density: Float, sendWheel: (Int, Boolean) -> Unit): Boolean =
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> onDown(canForward, ev.deviceId, ev.pointerCount, ev.source,
+                ev.getToolType(0), ev.buttonState, ev.flags, ev.x, ev.y)
+            MotionEvent.ACTION_MOVE -> if (phase == Phase.Idle) false else {
+                fun sample(x: Float, y: Float) = onMoveSample(canForward, ev.deviceId, ev.pointerCount, ev.source,
+                    ev.getToolType(0), ev.buttonState, ev.flags, x, y, density, sendWheel)
+                for (i in 0 until ev.historySize) sample(ev.getHistoricalX(0, i), ev.getHistoricalY(0, i))
+                sample(ev.x, ev.y)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> onUpOrCancel()
+            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> (phase != Phase.Idle).also { if (it) abort() }
+            else -> phase != Phase.Idle
+        }
+
+    fun reset() {
+        phase = Phase.Idle
+        pendingHalfSign = 0
+        anchorX = 0f
+        lastY = 0f
+    }
 }
 
 internal class TouchpadScrollAccumulator {

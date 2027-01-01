@@ -21,6 +21,7 @@ class GameMouseCapture(private val vm: RcViewModel) {
         private set
     private var onDenied: (() -> Unit)? = null
     private val motion = MouseDeltas(vm::sendMouseDelta)
+    private val wheel = WheelAxisAccumulator()
     private val autoPolicy = AutoGameMousePolicy()
     internal val absoluteFallback get() = autoPolicy.suppressed
     private val releaseIfDenied = Runnable {
@@ -142,6 +143,7 @@ class GameMouseCapture(private val vm: RcViewModel) {
         view.releasePointerCapture()
         view.clearCaptureFocus()
         motion.reset()
+        wheel.reset()
         vm.hideHostCursor()
         if (!keepButtons) vm.externalMouseState.releaseAll(vm::sendMouseButton)
     }
@@ -179,10 +181,7 @@ class GameMouseCapture(private val vm: RcViewModel) {
                 motion.add(dx, dy)
             }
             MotionEvent.ACTION_SCROLL -> {
-                val v = (e.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120).toInt()
-                val h = (e.getAxisValue(MotionEvent.AXIS_HSCROLL) * 120).toInt()
-                if (v != 0) vm.sendWheel(v, false)
-                if (h != 0) vm.sendWheel(h, true)
+                wheel.add(e.getAxisValue(MotionEvent.AXIS_HSCROLL), e.getAxisValue(MotionEvent.AXIS_VSCROLL), vm::sendWheel)
             }
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP,
             MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
