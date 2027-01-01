@@ -45,12 +45,23 @@ pub(super) struct Session {
     input_epoch: AtomicU64,
     sh: Arc<PipeShared>,
     privacy: PrivacyController,
+    peer_id: String,
     out: Sampled,
 }
 
+fn privacy_blocks_peer(privacy_active: bool, owned_by_peer: bool) -> bool {
+    privacy_active && !owned_by_peer
+}
+
 impl Session {
-    pub(super) fn new(conn: Connection, sh: Arc<PipeShared>, privacy: PrivacyController, out: Sampled) -> Self {
-        Self { conn, sh, privacy, out, closed: AtomicBool::new(false), input_epoch: AtomicU64::new(0) }
+    pub(super) fn new(
+        conn: Connection,
+        sh: Arc<PipeShared>,
+        privacy: PrivacyController,
+        peer_id: String,
+        out: Sampled,
+    ) -> Self {
+        Self { conn, sh, privacy, peer_id, out, closed: AtomicBool::new(false), input_epoch: AtomicU64::new(0) }
     }
 
     pub(super) fn invalidate(&self) { self.input_epoch.fetch_add(1, Ordering::AcqRel); }
@@ -64,7 +75,8 @@ impl Session {
             || s.no_display.load(Ordering::Acquire) || *s.display.lock().unwrap() != rect
             || !s.monitors.touch_output_ready(rect, window != 0)
             || s.target_window_changed.load(Ordering::Acquire)
-            || self.conn.close_reason().is_some() || self.privacy.is_active()
+            || self.conn.close_reason().is_some()
+            || privacy_blocks_peer(self.privacy.is_active(), self.privacy.is_active_for(&self.peer_id))
         {
             return None;
         }
@@ -837,5 +849,12 @@ mod tests {
         assert!(!native_edit_style_allows(ES_PASSWORD as u32 | ES_READONLY as u32));
         // Invalid HWND safely returns None without panicking.
         assert_eq!(native_caret_fallback(HWND::default()), None);
+    }
+
+    #[test]
+    fn ime_target_privacy_only_blocks_non_owner_peer() {
+        assert!(!privacy_blocks_peer(false, false));
+        assert!(!privacy_blocks_peer(true, true));
+        assert!(privacy_blocks_peer(true, false));
     }
 }

@@ -2405,7 +2405,13 @@ async fn control_loop(
     #[cfg(windows)]
     let inject_tag = crate::keys::connection_inject_tag(peer_id, conn)?;
     #[cfg(any(windows, target_os = "macos"))]
-    let ime_session = Arc::new(crate::ime_target::Session::new(conn.clone(), sh.clone(), privacy.clone(), sampled.clone()));
+    let ime_session = Arc::new(crate::ime_target::Session::new(
+        conn.clone(),
+        sh.clone(),
+        privacy.clone(),
+        peer_id.to_owned(),
+        sampled.clone(),
+    ));
     #[cfg(any(windows, target_os = "macos"))]
     let ime = Arc::downgrade(&ime_session);
     #[cfg(windows)]

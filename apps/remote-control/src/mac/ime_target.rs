@@ -61,7 +61,7 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn new(conn: Connection, sh: Arc<PipeShared>, _privacy: PrivacyController, out: Sampled) -> Self {
+    pub(crate) fn new(conn: Connection, sh: Arc<PipeShared>, _privacy: PrivacyController, _peer_id: String, out: Sampled) -> Self {
         Self { conn, sh, out, closed: AtomicBool::new(false), input_epoch: AtomicU64::new(0) }
     }
 
