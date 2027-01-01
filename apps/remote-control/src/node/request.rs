@@ -122,6 +122,16 @@ fn generation_snapshot_and_combined_proof_use_the_live_node() -> Result<()> {
         assert!(!peek.contains("root-desktop"));
         assert!(node.request("set\troot-desktop\t1").starts_with("err\t"));
     }
+    #[cfg(linux_desktop)]
+    {
+        assert!(peek.lines().any(|line| line == "boot-lock\t0"));
+        for value in ["1", "0"] {
+            assert_eq!(node.request(&format!("set\tboot-lock\t{value}")), "ok\t");
+            assert!(node.request("set\tboot-lock\tbogus").starts_with("err\t"));
+            assert!(node.request("peek").lines().any(|line| line == format!("boot-lock\t{value}")));
+            assert_eq!(Settings::load(&dir.join("settings.txt")).boot_lock, value == "1");
+        }
+    }
     assert!(node.request("set\tfleet\t1").starts_with("err\tunknown settings key"));
     #[cfg(not(win_mac_desktop))]
     {
@@ -586,6 +596,18 @@ impl Node {
                     "public" => Ok(self.settings(|s| s.public_relays = on)),
                     "lan" => Ok(self.settings(|s| s.lan_visible = on)),
                     "boot" => Ok(self.settings(|s| s.boot_online = on)),
+                    #[cfg(linux_desktop)]
+                    "boot-lock" => match &f[2..] {
+                        ["0" | "1"] => {
+                            let mut st = self.sh.st.lock().unwrap();
+                            let mut next = Settings { boot_lock: on, ..st.settings.clone() };
+                            next.save_node(&store::settings_path(&self.sh.opts.key)).map(|()| {
+                                st.settings = next;
+                                String::new()
+                            })
+                        }
+                        _ => Err(anyhow!("boot-lock expects 0 or 1")),
+                    },
                     "lock" => Ok(self.settings(|s| s.lock_control = on)),
                     #[cfg(linux_desktop)]
                     "root-desktop" if crate::vdisplay_driver::is_elevated() => match &f[2..] {
@@ -807,6 +829,8 @@ impl Node {
             out += "files-active\n";
         }
         let s = &st.settings;
+        #[cfg(linux_desktop)]
+        { out += &format!("boot-lock\t{}\n", s.boot_lock as u8); }
         #[cfg(linux_desktop)]
         if crate::vdisplay_driver::is_elevated() {
             out += &format!("root-desktop\t{}\n", s.allow_root_desktop as u8);

@@ -882,7 +882,7 @@ async fn wait_unlocked(
                     crate::power::wake_display_async().await;
                 }
             }
-            crate::wayland::SessionState::Locked => {}
+            crate::wayland::SessionState::Locked => tried_wake = false,
             crate::wayland::SessionState::Inactive => {
                 if can {
                     can = false;
@@ -891,6 +891,14 @@ async fn wait_unlocked(
             }
         }
     }
+}
+
+fn retry_empty_x11_output(display: Display, retries: &mut u8, ready: bool, error: &anyhow::Error) -> bool {
+    if display == Display::X11 && *retries > 0 && !ready && error.root_cause().to_string() == "no active RandR outputs" {
+        *retries -= 1;
+        return true;
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -921,6 +929,7 @@ async fn run_media(
     let _close_session = CloseSession(&input_rx);
     let _awake = crate::power::Awake::enter();
     let target_fps = Arc::new(AtomicU32::new(60));
+    let mut randr_retries = 0u8;
     loop {
         #[cfg(feature = "wayland-host")]
         let mut prechecked_login = None;
@@ -939,11 +948,13 @@ async fn run_media(
                     if crate::power::wake_on_connect() && wake_blanked_session(access.display).await {
                         locked.store(false, Ordering::Release);
                         AUTO_ATTEMPTED_WHILE_LOCKED.store(false, Ordering::Release);
+                        randr_retries = 3;
                         privacy.reapply_if_active().await;
                         key.store(true, Ordering::Release);
                     } else {
                         ready.store(false, Ordering::Release);
                         wait_unlocked(response, gate, locked, access.display).await?;
+                        randr_retries = 3;
                         privacy.reapply_if_active().await;
                         key.store(true, Ordering::Release);
                     }
@@ -951,6 +962,7 @@ async fn run_media(
                 crate::wayland::SessionState::Locked => {
                     ready.store(false, Ordering::Release);
                     wait_unlocked(response, gate, locked, access.display).await?;
+                    randr_retries = 3;
                     privacy.reapply_if_active().await;
                     key.store(true, Ordering::Release);
                 }
@@ -1054,12 +1066,26 @@ async fn run_media(
             }
         };
         match step {
+            Err(e) if access.display == Display::X11
+                && e.root_cause().to_string() == "Xorg monitor layout changed; authorize a new session" =>
+            {
+                return Err(e);
+            }
+            Err(e) if lease.conn.close_reason().is_none()
+                && retry_empty_x11_output(access.display, &mut randr_retries, ready.load(Ordering::Acquire), &e) =>
+            {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                lease.stopped.store(false, Ordering::Release);
+                // The next attempt checks logind again before opening X11.
+            }
             Err(e)
                 if allow_lock_wait
                     && lease.conn.close_reason().is_none()
                     && (e.is::<crate::wayland::Locked>()
                         || session_locked_or_blanked(access.display).await) =>
             {
+                // The lock can clear before the next iteration samples logind.
+                randr_retries = 3;
                 lease.stopped.store(false, Ordering::Release);
                 ready.store(false, Ordering::Release);
                 continue;
@@ -1737,6 +1763,21 @@ mod tests {
             assert_ne!(Display::Wayland.question(control, true), Display::Wayland.question(control, false));
             assert_ne!(Display::X11.question(control, true), Display::X11.question(control, false));
         }
+    }
+
+    #[test]
+    fn only_empty_post_unlock_x11_start_has_a_retry_budget() {
+        let empty = anyhow::anyhow!("no active RandR outputs");
+        let layout = anyhow::anyhow!("Xorg monitor layout changed; authorize a new session");
+        let mut budget = 3;
+        assert!(!retry_empty_x11_output(Display::Wayland, &mut budget, false, &empty));
+        assert!(!retry_empty_x11_output(Display::X11, &mut budget, true, &empty));
+        assert!(!retry_empty_x11_output(Display::X11, &mut budget, false, &layout));
+        for left in [2, 1, 0] {
+            assert!(retry_empty_x11_output(Display::X11, &mut budget, false, &empty));
+            assert_eq!(budget, left);
+        }
+        assert!(!retry_empty_x11_output(Display::X11, &mut budget, false, &empty));
     }
 
     #[test]

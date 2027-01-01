@@ -40,6 +40,8 @@ pub struct Snap {
     pub lan: bool,
     /// The service's options.
     pub boot: bool,
+    #[cfg(linux_desktop)]
+    pub boot_lock: bool,
     pub lock: bool,
     #[cfg(linux_desktop)]
     pub root_desktop: Option<bool>,
@@ -309,7 +311,7 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
             "me" | "code" => 4, "settings" | "dev" => 16, "batch" | "relay" => 5,
             "hosting" | "notice" | "easytier" | "gdriver" => 3, "asking" | "suggest" | "gen" | "group" => 2,
             #[cfg(linux_desktop)]
-            "root-desktop" => 2,
+            "root-desktop" | "boot-lock" => 2,
             "files-supported" | "files-active" | "file-text" | "file-received" => 1,
             "vdriver" => 6, "vdisp" => 12,
             tag => anyhow::bail!("unknown snapshot record: {tag}"),
@@ -351,6 +353,8 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
             "files-active" => s.files_active = true,
             #[cfg(linux_desktop)]
             "root-desktop" => s.root_desktop = Some(f[1] == "1"),
+            #[cfg(linux_desktop)]
+            "boot-lock" => s.boot_lock = f[1] == "1",
             "files-supported" => s.files_supported = true,
             "hosting" => s.hosting = Some(g(2)),
             "asking" => s.asking = Some(g(1)),
@@ -728,11 +732,20 @@ fn queue_file_event(events: &mut Vec<FileUiEvent>, event: FileUiEvent) {
 
 #[derive(Default)]
 struct AutostartStatus {
+    #[cfg(linux_desktop)]
+    lock_on_boot: bool,
     applied: Option<(bool, PathBuf)>,
     last_error: Option<(bool, PathBuf, String)>,
 }
 
 impl AutostartStatus {
+    #[cfg(linux_desktop)]
+    fn set_lock_on_boot(&mut self, lock_on_boot: bool) {
+        if self.lock_on_boot != lock_on_boot {
+            *self = Self { lock_on_boot, ..Default::default() };
+        }
+    }
+
     fn should_attempt(&self, want: bool, exe: &Path, explicit: bool) -> bool {
         if explicit { return true; }
         if self.applied.as_ref().is_some_and(|(w, p)| *w == want && p == exe) { return false; }
@@ -858,6 +871,10 @@ struct Sh {
     service_installed: AtomicBool,
     service_other: AtomicBool,
     service_missing: AtomicBool,
+    #[cfg(linux_desktop)]
+    unlock_helper_installed: AtomicBool,
+    #[cfg(linux_desktop)]
+    unlock_helper_busy: AtomicBool,
     retired: AtomicBool,
     /// Only guards the local visibility counters, never IPC or a node lock.
     #[cfg(target_os = "macos")]
@@ -1507,7 +1524,16 @@ impl Sh {
         let prev_installed = self.service_installed.swap(installed, Ordering::SeqCst);
         let prev_other = self.service_other.swap(other, Ordering::SeqCst);
         let prev_missing = self.service_missing.swap(missing, Ordering::SeqCst);
-        if prev_installed != installed || prev_other != other || prev_missing != missing || prev_retired != retired {
+        #[cfg(linux_desktop)]
+        let helper_changed = if self.unlock_helper_busy.load(Ordering::SeqCst) {
+            false
+        } else {
+            let helper = crate::unlock::helper_installed();
+            self.unlock_helper_installed.swap(helper, Ordering::SeqCst) != helper
+        };
+        #[cfg(not(linux_desktop))]
+        let helper_changed = false;
+        if prev_installed != installed || prev_other != other || prev_missing != missing || prev_retired != retired || helper_changed {
             self.changed();
         }
         running
@@ -1521,18 +1547,29 @@ impl Sh {
         if PREVIEW {
             return true;
         }
+        // XDG launches the default identity (no --key); another lobby must not rewrite its lock choice.
+        #[cfg(linux_desktop)]
+        if !install::same_file(&self.key, &net::default_key_path()) { return true; }
         let Ok(me) = install::live_exe() else { return true };
         #[cfg(target_os = "macos")]
         let (boot, applied) = {
             let s = self.snap.lock().unwrap();
             ((!s.me.is_empty()).then_some(s.boot), self.applied_snap_gen.load(Ordering::SeqCst))
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
         let boot = {
             let s = self.snap.lock().unwrap();
             (!s.me.is_empty()).then_some(s.boot)
         };
-        #[cfg(not(windows))]
+        #[cfg(linux_desktop)]
+        let (want, lock_on_boot) = {
+            let s = self.snap.lock().unwrap();
+            if s.me.is_empty() { return false; }
+            (s.boot, s.boot && s.boot_lock)
+        };
+        #[cfg(linux_desktop)]
+        status.set_lock_on_boot(lock_on_boot);
+        #[cfg(target_os = "macos")]
         let Some(want) = boot else { return false };
         #[cfg(windows)]
         let want = {
@@ -1550,7 +1587,11 @@ impl Sh {
         #[cfg(not(target_os = "macos"))]
         let explicit = false;
         if !status.should_attempt(want, &me, explicit) { return true; }
-        match install::set_autostart(&me, want) {
+        #[cfg(linux_desktop)]
+        let result = install::set_autostart_with_lock(&me, want, lock_on_boot);
+        #[cfg(not(linux_desktop))]
+        let result = install::set_autostart(&me, want);
+        match result {
             Ok(()) => status.success(want, me),
             Err(e) => {
                 let text = format!("{e:#}");
@@ -1709,10 +1750,16 @@ impl Sh {
                             #[cfg(unix)]
                             let transfer_started = !cur.files_active && s.files_active
                                 && !text.lines().any(|line| line == "file-text");
+                            #[cfg(linux_desktop)]
+                            let login_changed = cur.me.is_empty() || (cur.boot, cur.boot_lock) != (s.boot, s.boot_lock);
                             *cur = Arc::new(s);
                             #[cfg(target_os = "macos")]
                             self.applied_snap_gen.fetch_max(seq, Ordering::SeqCst);
                             drop(cur);
+                            #[cfg(linux_desktop)]
+                            if login_changed && self.sync_autostart(&mut autostart) {
+                                last_autostart_check = Instant::now();
+                            }
                             #[cfg(unix)]
                             if transfer_started { super::tray::notify_transfer(); }
                             self.changed();
@@ -1799,6 +1846,10 @@ impl Backend {
             service_installed: AtomicBool::new(false),
             service_other: AtomicBool::new(false),
             service_missing: AtomicBool::new(false),
+            #[cfg(linux_desktop)]
+            unlock_helper_installed: AtomicBool::new(false),
+            #[cfg(linux_desktop)]
+            unlock_helper_busy: AtomicBool::new(false),
             retired: AtomicBool::new(false),
             visible: visible.into(),
             shown: Default::default(),
@@ -2559,6 +2610,54 @@ impl Backend {
 
     pub fn service_missing(&self) -> bool {
         self.sh.service_missing.load(Ordering::SeqCst)
+    }
+
+    #[cfg(linux_desktop)]
+    pub fn unlock_helper_installed(&self) -> bool {
+        self.sh.unlock_helper_installed.load(Ordering::SeqCst)
+    }
+
+    #[cfg(linux_desktop)]
+    pub fn unlock_helper_busy(&self) -> bool {
+        self.sh.unlock_helper_busy.load(Ordering::SeqCst)
+    }
+
+    #[cfg(linux_desktop)]
+    pub fn toggle_unlock_helper(&self, install: bool) {
+        if PREVIEW {
+            self.sh.unlock_helper_installed.store(install, Ordering::SeqCst);
+            self.sh.changed();
+            return;
+        }
+        if self.sh.unlock_helper_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let b = self.clone();
+        b.sh.changed();
+        if let Err(e) = std::thread::Builder::new().name("unlock-helper".into()).spawn(move || {
+            let res = if install {
+                crate::unlock::install_helper()
+            } else {
+                crate::unlock::uninstall_helper()
+            };
+            match res {
+                Ok(()) => {
+                    let ok = if install {
+                        crate::i18n::tr("已安装远程解锁助手", "Remote unlock helper installed")
+                    } else {
+                        crate::i18n::tr("已卸载远程解锁助手", "Remote unlock helper uninstalled")
+                    };
+                    b.sh.note(Tone::Ok, ok);
+                }
+                Err(e) => b.sh.note(Tone::Err, format!("{e:#}")),
+            }
+            b.sh.unlock_helper_installed.store(crate::unlock::helper_installed(), Ordering::SeqCst);
+            b.sh.unlock_helper_busy.store(false, Ordering::SeqCst);
+            b.sh.changed();
+        }) {
+            self.sh.unlock_helper_busy.store(false, Ordering::SeqCst);
+            self.sh.note(Tone::Err, e.to_string());
+        }
     }
 
     pub fn vdisplay_busy(&self) -> bool {
@@ -3427,6 +3526,19 @@ mod tests {
         assert_eq!(cached_hevc_hint(Some(&3), &["--hevc-caps=1".into()]), None);
     }
 
+    #[cfg(linux_desktop)]
+    #[test]
+    fn changing_login_lock_invalidates_applied_autostart() {
+        let mut s = AutostartStatus::default();
+        let exe = Path::new("/exe");
+        for lock in [true, false] {
+            s.success(true, exe.into());
+            assert!(!s.should_attempt(true, exe, false));
+            s.set_lock_on_boot(lock);
+            assert!(s.should_attempt(true, exe, false));
+        }
+    }
+
     #[test]
     fn autostart_errors_deduplicate_by_preference_exe_and_message_until_success() {
         let mut s = AutostartStatus::default();
@@ -3604,6 +3716,9 @@ mod tests {
     fn current_settings_do_not_infer_primary_from_probe_and_reject_missing_columns() {
         #[cfg(linux_desktop)]
         {
+            assert!(!parse("").boot_lock);
+            assert!(!parse("boot-lock\t0").boot_lock);
+            assert!(parse("boot-lock\t1").boot_lock);
             assert_eq!(parse("").root_desktop, None);
             assert_eq!(parse("root-desktop\t0").root_desktop, Some(false));
             assert_eq!(parse("root-desktop\t1").root_desktop, Some(true));

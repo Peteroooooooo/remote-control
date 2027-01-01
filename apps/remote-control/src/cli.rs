@@ -280,7 +280,7 @@ Settings (as on the Settings page; the ones not given stay as they are):
   name <name>          this computer's name (\"\" for the computer name)
   language auto|zh|en
   boot on|off          start with Windows (service) or at login (macOS / Linux desktop)
-  lock on|off          lock screen control (background service)
+  lock on|off          lock-screen connections (Windows service; signed-in desktop on macOS / Linux)
   awake on|off         keep awake on AC power (background service)
   host-only on|off     only be controlled: the lobby leaves out every way of controlling others
   ai-admin on|off      allow remote AI / CLI `exec --admin` elevation in service mode (on by default)

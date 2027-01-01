@@ -138,7 +138,7 @@
 
 - **Windows**：下载 `remote-control.exe` 双击即用；控 UAC / 锁屏需装后台服务（见[第 3 节](#3-后台服务与常驻)）。
 - **macOS（13+）**：下载对应架构 `.zip` 拖入「应用程序」，权限与键位见 [macOS 指南](docs/guides/macos.md)。
-- **Linux（amd64 / arm64）**：桌面端装 `.deb`，无头服务器用 `headless` 包，详见 [Linux 选型](apps/remote-control/src/linux/PACKAGING.md)。
+- **Linux（amd64 / arm64）**：桌面端装 `.deb`，共享的是已登录的桌面，不是开机登录界面；纯命令行服务器用 `headless` 包，详见 [Linux 选型](apps/remote-control/src/linux/PACKAGING.md)。
 
 局域网自动发现点「控制」即连；跨网复制连接码或扫码，设为「我的设备」后可免确认直连。
 
@@ -167,7 +167,7 @@
 
 - **Windows**：**「设置 → 后台服务 → 安装」**（管理员），支持开机自启、锁屏与 UAC 控制。
 - **macOS**：开启**「登录后自动上线」**（LaunchAgent 常驻菜单栏），支持已登录锁屏远程解锁。
-- **Linux**：桌面端支持自启与托盘，可选 `install-unlock-helper` 支持锁屏解锁；服务器用 `headless` 包。
+- **Linux**：在「设置 → 后台运行」开启「登录后自动上线」，再按需开启「登录后自动锁屏」。如果系统已配置自动登录，登录完成到锁定生效之间，本机桌面仍可访问。
 
 ### 4. AI Agent 与 CLI
 
@@ -265,7 +265,7 @@ remote-control install-service
 | `public` / `lan`            | `on` / `off`                  | 公网辅助连接 / 局域网发现                                                      |
 | `name`                        | 名称（`""` 用计算机名）         | 设备名称                                                                       |
 | `language`                    | `auto` / `zh` / `en`        | 界面语言                                                                       |
-| `boot` / `lock` / `awake` | `on` / `off`                  | 开机自启（macOS 同步 LaunchAgent）/ 锁屏控制 / 插电防休眠（后两项需 Win 服务） |
+| `boot` / `lock` / `awake` | `on` / `off`                  | 随 Windows 服务启动或在 macOS / Linux 桌面登录后启动；允许锁屏连接（Windows 需服务，macOS / Linux 仅限已登录桌面）；插电防休眠（Windows / macOS） |
 | `host-only`                   | `on` / `off`                  | 仅被控模式（隐藏主控入口）                                                     |
 | `fleet`                       | `on` / `off`                  | 显示 / 隐藏批量部署与远程配置入口                                              |
 | `ai-admin`                    | `on` / `off`                  | 允许 AI / CLI `--admin` 提权（默认开启，需 Win 服务）                        |

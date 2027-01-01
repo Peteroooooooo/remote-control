@@ -10,6 +10,15 @@ The Release workflow builds each flavor natively on amd64 and arm64. Choose one:
 
 The first two target glibc 2.28. Packaging rejects newer glibc requirements and GLIBCXX references for these builds. The modern desktop does not promise this baseline. All builds must be stripped native glibc ELF executables, with no direct FFmpeg or ALSA dependency.
 
+## After a reboot: desktop, login screen, or command line?
+
+The desktop build shares a signed-in user's session. Before that user logs in, the physical GDM or SDDM greeter on Wayland belongs to the display manager, not the user. Remote Control does not capture it.
+
+- **Single-user desktop:** Under **Settings → Background**, enable **Start at Login** and **Lock screen on auto-start**. If the OS logs in automatically, the app requests a lock only after the desktop starts. Until the screen locks, anyone at the machine can access the desktop. Keep password-based login if that gap is unacceptable.
+- **Wayland and EasyTier:** Approve the first desktop portal request locally; if permission is revoked, approve it again locally. Automatic login can leave the keyring locked, so EasyTier may not be able to read its saved room credentials.
+- **No desktop needed:** Run the `headless` build under systemd for authorized terminal access and file transfer. This does not start a graphical session.
+- **A separate remote desktop login:** Ubuntu GNOME 24.04+ offers [Remote Login over RDP](https://ubuntu.com/os/docs/latest/how-to/graphical-interface/share-your-desktop-remotely/). It starts a remote session rather than sharing the physical login screen.
+
 ## Install or run
 
 Desktop flavors are published as `.deb` packages: use `sudo apt install ./remote-control-desktop_1.3.3_amd64-legacy.deb` with your actual filename. Both desktop flavors install the same Debian package, `remote-control-desktop`, which conflicts with `remote-control-headless`. The legacy suffix distinguishes files, not installed package names. The packages use xz compression for older dpkg versions.

@@ -760,7 +760,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> Runner<A, F> {
             }
             Err(err) => {
                 crate::log!("linux lobby: {err:#}");
-                if !tray::has_tray() {
+                if !self.cfg.hidden && !tray::has_tray() {
                     self.init_err = Some(err);
                     event_loop.exit();
                 }
@@ -836,7 +836,7 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
         });
         self.app = Some(init(&self.egui_ctx, 0));
         tray::install();
-        if !self.cfg.hidden || tray::want_visible() || !tray::has_tray() {
+        if !self.cfg.hidden || tray::want_visible() {
             self.open_window(event_loop);
         }
     }
@@ -872,12 +872,12 @@ impl<A: LobbyApp, F: FnOnce(&egui::Context, usize) -> A> ApplicationHandler<User
                 }
                 self.view = None;
                 // The watcher can disappear after hide() checked for a tray but before this event.
-                if !tray::has_tray() {
+                if !self.cfg.hidden && !tray::has_tray() {
                     tray::restore_if_hidden();
                 }
             }
             UserEvent::Tray(tray::Cmd::WatcherLost) => {
-                if self.view.is_none() {
+                if !self.cfg.hidden && self.view.is_none() {
                     tray::restore_if_hidden();
                 }
             }
