@@ -4,11 +4,181 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import com.rc.android.model.HostCursor
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ExternalMouseControllerTest {
+
+    private class SynthTrace {
+        val wheel = SyntheticTouchWheelRecognizer()
+        val sent = mutableListOf<Pair<Int, Boolean>>()
+        var canForward = true
+        var device = 0
+        var pointers = 1
+        var source = InputDevice.SOURCE_TOUCHSCREEN
+        var tool = MotionEvent.TOOL_TYPE_UNKNOWN
+        var buttons = 0
+        var flags = 0
+        var x = 50f
+        var density = 1f
+        private var y = 0f
+        fun down(): Boolean {
+            y = 0f
+            return wheel.onDown(canForward, device, pointers, source, tool, buttons, flags, x, y)
+        }
+        fun move(dy: Float): Boolean {
+            y += dy
+            return wheel.onMoveSample(canForward, device, pointers, source, tool, buttons, flags, x, y, density) { d, h ->
+                sent += d to h
+            }
+        }
+    }
+
+    @Test
+    fun syntheticWheelPairsTwoHalvesPerNotchInEitherDirection() {
+        for (sign in listOf(-1, 1)) with(SynthTrace()) {
+            repeat(10) { notch ->
+                assertTrue(down())
+                assertTrue(move(sign * 32f))
+                assertTrue(move(0f))
+                assertEquals(notch, sent.size)
+                assertTrue(move(sign * 32f))
+                assertTrue(move(0f))
+                assertTrue(wheel.onUpOrCancel())
+                assertEquals(List(notch + 1) { sign * 120 to false }, sent)
+            }
+        }
+    }
+
+    @Test
+    fun syntheticWheelReplaysContinuousTabletBurstUsingRoundedPhysicalSteps() {
+        for (sign in listOf(-1, 1)) with(SynthTrace()) {
+            density = 2.98f // SCMR-W09: half = round(32 * 2.98) = 95px
+            assertTrue(down())
+            x += 1f
+            for (step in listOf(93f, 97f, 190f, 188f, 192f, 0f)) assertTrue(move(sign * step))
+            assertTrue(wheel.onUpOrCancel())
+            assertEquals(List(4) { sign * 120 to false }, sent)
+        }
+    }
+
+    @Test
+    fun syntheticWheelRequiresTwoMatchingHalvesBeforeAnyOutput() {
+        for (steps in listOf(listOf(32f), listOf(64f, 32f, 32f), listOf(32f, -32f, -32f),
+            listOf(32f, 35f, 32f, 32f))) with(SynthTrace()) {
+            assertTrue(down())
+            steps.forEach { assertTrue(move(it)) }
+            assertTrue(wheel.onUpOrCancel())
+            assertFalse(move(32f))
+            assertFalse(wheel.onUpOrCancel())
+            assertTrue(sent.isEmpty())
+        }
+    }
+
+    @Test
+    fun syntheticWheelRejectsOtherInputsAndConsumesInvalidatedContactsUntilEnd() {
+        val changes = listOf<SynthTrace.() -> Unit>({ device = 1 }, { pointers = 2 },
+            { source = InputDevice.SOURCE_MOUSE }, { tool = MotionEvent.TOOL_TYPE_FINGER },
+            { buttons = MotionEvent.BUTTON_PRIMARY }, { flags = 0x800 }, { canForward = false })
+        for (change in changes) {
+            with(SynthTrace()) {
+                change()
+                assertFalse(down())
+                assertFalse(move(32f))
+                assertFalse(wheel.onUpOrCancel())
+            }
+            with(SynthTrace()) {
+                assertTrue(down())
+                assertTrue(move(32f))
+                assertTrue(move(32f))
+                change()
+                assertTrue(move(64f))
+                canForward = true; device = 0; pointers = 1; source = InputDevice.SOURCE_TOUCHSCREEN
+                tool = MotionEvent.TOOL_TYPE_UNKNOWN; buttons = 0; flags = 0
+                assertTrue(move(64f))
+                assertTrue(wheel.onUpOrCancel())
+                assertEquals(listOf(120 to false), sent)
+            }
+        }
+    }
+
+    @Test
+    fun syntheticWheelDiscardsDriftAndNeverCarriesHalfStepsAcrossContacts() = with(SynthTrace()) {
+        assertTrue(down())
+        assertTrue(move(32f))
+        x += 1.5f
+        assertTrue(move(32f))
+        x -= 1.5f
+        assertTrue(move(32f))
+        assertTrue(sent.isEmpty())
+        assertTrue(down()) // fresh DOWN replaces an aborted contact, even without its UP
+        assertTrue(move(32f))
+        assertTrue(down())
+        assertTrue(move(-32f))
+        assertTrue(sent.isEmpty())
+        assertTrue(move(-32f))
+        wheel.reset()
+        assertFalse(move(-64f))
+        assertEquals(listOf(-120 to false), sent)
+    }
+
+    @Test
+    fun confirmedSyntheticWheelPairsNewDirectionAndFullStepsClearAnyPendingHalf() = with(SynthTrace()) {
+        assertTrue(down())
+        listOf(32f, 32f, 32f, -32f, -32f, 32f, -64f, 32f).forEach { assertTrue(move(it)) }
+        assertTrue(wheel.onUpOrCancel())
+        assertEquals(listOf(120 to false, -120 to false, -120 to false), sent)
+    }
+
+    @Test
+    fun wheelSourceChecksTheMouseBitsWithoutBroadeningPointerAdmission() {
+        for (source in listOf(InputDevice.SOURCE_MOUSE, InputDevice.SOURCE_MOUSE_RELATIVE,
+            InputDevice.SOURCE_MOUSE or InputDevice.SOURCE_TOUCHPAD)) {
+            assertTrue(isMouseWheelSource(source))
+            assertEquals(false, isExternalPointerSource(source, MotionEvent.TOOL_TYPE_UNKNOWN))
+        }
+        for (source in listOf(0, InputDevice.SOURCE_TOUCHSCREEN, InputDevice.SOURCE_TOUCHPAD,
+            InputDevice.SOURCE_ROTARY_ENCODER, InputDevice.SOURCE_JOYSTICK)) {
+            assertEquals(false, isMouseWheelSource(source))
+        }
+    }
+
+    @Test
+    fun wheelAddsFractionsIndependentlyAndDropsOnlyTheReversingRemainder() {
+        val wheel = WheelAxisAccumulator()
+        val sent = mutableListOf<Pair<Int, Boolean>>()
+        val send: (Int, Boolean) -> Unit = { d, h -> sent += d to h }
+        val step = 0.75f / 120f
+        assertTrue(wheel.add(step, -step, send))
+        assertTrue(sent.isEmpty())
+        assertTrue(wheel.add(-step, -step, send))
+        assertEquals(listOf(-1 to false), sent)
+        assertTrue(wheel.add(-step, step, send))
+        assertTrue(wheel.add(0f, step, send))
+        assertEquals(listOf(-1 to false, -1 to true, 1 to false), sent)
+        wheel.reset()
+        assertTrue(wheel.add(-step, step, send))
+        assertEquals(3, sent.size)
+    }
+
+    @Test
+    fun wheelIgnoresInvalidAxesWithoutLosingTheOtherAxisOrItsCarry() {
+        val wheel = WheelAxisAccumulator()
+        val sent = mutableListOf<Pair<Int, Boolean>>()
+        fun add(h: Float, v: Float) = wheel.add(h, v) { d, horizontal -> sent += d to horizontal }
+        assertEquals(false, add(0f, -0f))
+        assertEquals(false, add(Float.NaN, Float.POSITIVE_INFINITY))
+        assertTrue(add(0.5f / 120f, -1f))
+        assertTrue(add(Float.NEGATIVE_INFINITY, 2f))
+        assertTrue(add(0.5f / 120f, Float.NaN))
+        assertEquals(listOf(-120 to false, 240 to false, 1 to true), sent)
+        sent.clear()
+        assertTrue(add(Float.MAX_VALUE, -Float.MAX_VALUE))
+        assertTrue(add(1f, -1f))
+        assertEquals(listOf(Int.MAX_VALUE to true, Int.MIN_VALUE to false, 120 to true, -120 to false), sent)
+    }
 
     @Test
     fun externalPointerSourcesKeepTouchscreensAndPensOnTheirOwnPath() {

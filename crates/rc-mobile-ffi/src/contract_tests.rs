@@ -574,6 +574,42 @@ fn remote_input_requires_foreground_and_connected() {
 }
 
 #[test]
+fn raw_mouse_promotes_a_held_ctrl_only_for_button_down_or_scroll_on_the_selected_axis() {
+    for (kind, dx, dy, promotes) in [
+        (RC_MOUSE_BUTTON_DOWN, 0, 0, true),
+        (RC_MOUSE_WHEEL_V, 0, -1, true),
+        (RC_MOUSE_WHEEL_H, 1, 0, true),
+        (RC_MOUSE_WHEEL_V, 1, 0, false),
+        (RC_MOUSE_WHEEL_H, 0, -1, false),
+        (RC_MOUSE_BUTTON_UP, 1, 1, false),
+        (RC_MOUSE_MOVE, 1, 1, false),
+        (RC_MOUSE_DELTA, 1, 1, false),
+        (u8::MAX, 1, 1, false),
+    ] {
+        let mut input = input::Input::default();
+        input.command(serde_json::from_value(json!({"op":"modifier_setup","token":1,
+            "lock_window_ms":100000,"meta_taps_start":false})).unwrap());
+        let action = |i: &mut input::Input, a| i.command(serde_json::from_value(
+            json!({"op":"modifier_action","token":1,"action":a})
+        ).unwrap());
+        let gesture = action(&mut input, json!({"kind":"press","key":"ctrl"}))["gesture"].clone();
+        let mut edges = vec![];
+        for _ in 0..2 {
+            promote_mouse_modifiers(&mut input, kind, dx, dy, |s, d| edges.push((s, d)));
+        }
+        let release = action(&mut input, json!({"kind":"release","key":"ctrl","gesture":gesture,"cancelled":false}));
+        if promotes {
+            assert_eq!(edges, [(0x1d, true)], "kind={kind}");
+            assert_eq!(release["edges"], json!([["ctrl", false]]));
+        } else {
+            assert!(edges.is_empty(), "kind={kind}");
+            assert_eq!(release["edges"], json!([]));
+            assert_eq!(release["states"]["ctrl"], "armed");
+        }
+    }
+}
+
+#[test]
 fn eight_modifiers_promote_independently_and_only_left_meta_taps_start() {
     fn action(i: &mut input::Input, a: serde_json::Value) -> serde_json::Value {
         i.command(serde_json::from_value(json!({"op":"modifier_action","token":1,"action":a})).unwrap())
