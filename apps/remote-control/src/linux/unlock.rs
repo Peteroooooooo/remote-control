@@ -50,11 +50,14 @@ pub(crate) fn wipe_string(s: &mut String) {
 
 /// True when either the root unlock helper socket or in-process PAM unlock is available.
 pub(crate) fn helper_available() -> bool {
-    UnixStream::connect(SOCKET_PATH).is_ok() || pam_api().is_some()
+    UnixStream::connect(SOCKET_PATH).is_ok() || (unsafe { libc::geteuid() } == 0 && pam_api().is_some())
 }
 
-/// Unlocks the current user's locked graphical session via the root helper if
-/// installed, or in-process (same-UID PAM verification + `login1.Session.Unlock`).
+pub(crate) fn helper_installed() -> bool {
+    Path::new(UNIT_PATH).exists() || UnixStream::connect(SOCKET_PATH).is_ok()
+}
+
+/// Uses the root helper, or in-process PAM only when already running as root.
 pub(crate) fn request_unlock(secret: &str) -> u8 {
     let bytes = secret.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_SECRET_BYTES {
@@ -81,9 +84,12 @@ pub(crate) fn request_unlock(secret: &str) -> u8 {
 }
 
 fn request_unlock_in_process(bytes: &[u8]) -> u8 {
+    let uid = unsafe { libc::geteuid() };
+    if uid != 0 {
+        return proto::UNLOCK_DISABLED;
+    }
     static LOCAL_LIMITER: OnceLock<Mutex<RateLimiter>> = OnceLock::new();
     let limiter = LOCAL_LIMITER.get_or_init(|| Mutex::new(RateLimiter::new()));
-    let uid = unsafe { libc::geteuid() };
     if limiter.lock().unwrap().is_limited(uid, Instant::now()) {
         return proto::UNLOCK_RATE_LIMITED;
     }
@@ -414,31 +420,24 @@ async fn unlock_logind_session(uid: u32, via_manager: bool) -> Result<u8> {
         if s_uid != uid {
             continue;
         }
-        let s: zbus::Proxy<'_> = zbus::proxy::Builder::new(&bus)
-            .destination("org.freedesktop.login1")
-            .path(path)
-            .interface("org.freedesktop.login1.Session")
-            .cache_properties(zbus::proxy::CacheProperties::No)
-            .build()
-            .await?;
-        let remote: bool = s.get_property("Remote").await.unwrap_or(true);
-        let kind: String = s.get_property("Type").await.unwrap_or_default();
-        let active: bool = s.get_property("Active").await.unwrap_or(false);
-        if !remote && active && matches!(kind.as_str(), "wayland" | "x11") {
-            target = Some((id, s));
-            break;
+        if let Some(session) = crate::wayland::local_session_probe(&bus, path, uid, None).await? {
+            ensure!(target.is_none(), "multiple local graphical login sessions");
+            target = Some((id, session));
         }
     }
     let Some((session_id, session)) = target else {
         return Ok(proto::UNLOCK_DISABLED);
     };
+    if !session.get_property::<bool>("Active").await? {
+        return Ok(proto::UNLOCK_DISABLED);
+    }
     if via_manager {
         mgr.call::<_, _, ()>("UnlockSession", &(session_id.as_str(),)).await?;
     } else {
         session.call::<_, _, ()>("Unlock", &()).await?;
     }
-    for _ in 0..25 {
-        if !session.get_property::<bool>("LockedHint").await.unwrap_or(true) {
+    for _ in 0..50 {
+        if !session.get_property::<bool>("LockedHint").await? {
             return Ok(proto::UNLOCK_OK);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;

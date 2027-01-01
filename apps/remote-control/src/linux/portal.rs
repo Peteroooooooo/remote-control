@@ -138,32 +138,73 @@ fn one(streams: &[Stream]) -> Result<&Stream> {
     Ok(stream)
 }
 
-async fn authorized<T: SessionPortal>(
-    session: &Session<T>, restore: &Restore, login: &Login, stop: Arc<AtomicBool>,
-    work: impl Future<Output = Result<()>>,
+async fn authorized<T: SessionPortal, P, G>(
+    session: &Session<T>, login: &Login, stop: Arc<AtomicBool>,
+    prepare: impl Future<Output = Result<P>>,
+    start: impl AsyncFnOnce(P) -> Result<G>,
+    work: impl AsyncFnOnce(G) -> Result<()>,
 ) -> Result<()> {
     let closed = session.receive_closed().await?;
     tokio::pin!(closed);
-    let result = tokio::select! {
-        biased;
-        _ = closed.next() => {
-            if matches!(
-                timeout(Duration::from_secs(1), login.state()).await,
-                Ok(Ok(crate::wayland::SessionState::Locked | crate::wayland::SessionState::Blanked))
-            ) {
-                Err(anyhow::Error::new(crate::wayland::Locked("portal closed while locked or blanked")))
-            } else {
-                if let Ok(Some(meta)) = restore.metadata() { let _ = restore.discard(&meta); }
-                Err(anyhow::anyhow!("portal session revoked"))
-            }
+    let ended = async {
+        tokio::select! {
+            biased;
+            // Closed ends this session, not necessarily its persistent grant.
+            // Only the portal decides whether a saved token is still valid.
+            _ = closed.next() => match login.state().await {
+                Ok(crate::wayland::SessionState::Locked) => {
+                    Err(anyhow::Error::new(crate::wayland::Locked("desktop locked")))
+                }
+                Ok(crate::wayland::SessionState::Blanked) => {
+                    Err(anyhow::Error::new(crate::wayland::Locked("display blanked")))
+                }
+                _ => Err(anyhow!("portal session revoked")),
+            },
+            result = login.revoked() => result,
+            _ = async { while !stop.load(Ordering::Acquire) { sleep(Duration::from_millis(20)).await; } } => Ok(()),
         }
-        result = login.revoked() => result,
-        _ = async { while !stop.load(Ordering::Acquire) { sleep(Duration::from_millis(20)).await; } } => Ok(()),
-        result = work => result,
     };
-    stop.store(true, Ordering::Release);
-    // Close before this worker returns; no retained input or automatic reconnect.
-    let _ = timeout(Duration::from_secs(1), session.close()).await;
+    let close = async {
+        stop.store(true, Ordering::Release);
+        let _ = timeout(Duration::from_secs(1), session.close()).await;
+    };
+    with_live_grant(ended, close, prepare, start, work).await
+}
+
+async fn with_live_grant<P, G>(
+    ended: impl Future<Output = Result<()>>, close: impl Future<Output = ()>,
+    prepare: impl Future<Output = Result<P>>,
+    start: impl AsyncFnOnce(P) -> Result<G>,
+    work: impl AsyncFnOnce(G) -> Result<()>,
+) -> Result<()> {
+    tokio::pin!(ended);
+    let mut pending = None;
+    let result = async {
+        let options = tokio::select! {
+            biased;
+            result = &mut ended => return result,
+            options = prepare => options?,
+        };
+        let start = pending.insert(Box::pin(start(options)));
+        let grant = tokio::select! {
+            biased;
+            grant = start => grant,
+            result = &mut ended => return result,
+        };
+        pending.take();
+        let grant = grant?;
+        tokio::select! {
+            biased;
+            result = &mut ended => result,
+            result = work(grant) => result,
+        }
+    }.await;
+    // Close even a pending consent dialog immediately. Only an already-issued
+    // Start is drained for its replacement token; it can never start media here.
+    close.await;
+    if let Some(start) = pending {
+        let _ = timeout(Duration::from_secs(5), start).await;
+    }
     result
 }
 
@@ -178,7 +219,7 @@ pub(super) async fn share(job: &mut Job, control: bool, login: &Login) -> Result
         let cast = Screencast::with_connection(bus).await?;
         let restore = Restore::new("view");
         let session = cast.create_session(Default::default()).await?;
-        return authorized(&session, &restore, login, stop, async {
+        return authorized(&session, login, stop, async {
             let mut options = sources(&cast).await?;
             let prev = if cast.version() >= 4 {
                 let saved = restore.read()?;
@@ -187,8 +228,12 @@ pub(super) async fn share(job: &mut Job, control: bool, login: &Login) -> Result
                 saved.map(|(_, m)| m)
             } else { None };
             cast.select_sources(&session, options).await?.response()?;
+            Ok(prev)
+        }, async |prev| {
             let grant = cast.start(&session, None, Default::default()).await?.response()?;
             if cast.version() >= 4 { restore.replace(prev.as_ref(), grant.restore_token())?; }
+            Ok(grant)
+        }, async |grant| {
             let stream = one(grant.streams())?;
             let (fd, active) = tokio::try_join!(
                 async { cast.open_pipe_wire_remote(&session, Default::default()).await.map_err(anyhow::Error::from) },
@@ -207,10 +252,9 @@ pub(super) async fn share(job: &mut Job, control: bool, login: &Login) -> Result
     }
 
     let want_clip = job.clipboard.is_some();
-    // Clipboard access is optional even when local policy permitted a request.
-    // A missing backend, rejected request or absent Start flag must not turn
-    // otherwise authorized control into a failed or implicitly enabled grant.
-    let (cast, desktop, mut clip) = tokio::join!(
+    // Without a saved clipboard grant, a missing backend is optional. Never
+    // enable clipboard unless the actual Start response includes it.
+    let (cast, desktop, clip) = tokio::join!(
         Screencast::with_connection(bus.clone()),
         RemoteDesktop::with_connection(bus.clone()),
         async {
@@ -224,6 +268,7 @@ pub(super) async fn share(job: &mut Job, control: bool, login: &Login) -> Result
     let cast = cast?;
     let desktop = desktop?;
     let devices = DeviceType::KEYBOARD | DeviceType::POINTER;
+    let restore = control_restore(clip.is_some())?;
     let (supported, session) = tokio::try_join!(
         desktop.available_device_types(),
         desktop.create_session(Default::default()),
@@ -233,10 +278,10 @@ pub(super) async fn share(job: &mut Job, control: bool, login: &Login) -> Result
         bail!("portal offers view-only sharing");
     }
     let setup_ms = t_share.elapsed().as_millis();
-    let restore = Restore::new(if clip.is_some() { "control-clipboard" } else { "control" });
-    authorized(&session, &restore, login, stop, async {
-        let t_neg = Instant::now();
-        let grant = negotiate_control_session(&desktop, &cast, &session, &restore, &mut clip).await?;
+    let t_neg = Instant::now();
+    let prepare = select_control(&desktop, &cast, &session, &restore, clip);
+    let start = async |(prev, clip)| Ok((start_control(&desktop, &session, &restore, prev).await?, clip));
+    authorized(&session, login, stop, prepare, start, async |(grant, clip)| {
         let negotiate_ms = t_neg.elapsed().as_millis();
         let stream = one(grant.streams())?;
         let t_pw = Instant::now();
@@ -595,13 +640,23 @@ pub(crate) struct CapturedFrame {
     pub logical_rect: (i32, i32, u32, u32),
 }
 
-async fn negotiate_control_session(
+fn control_restore(have_clip: bool) -> Result<Restore> {
+    let clipboard = Restore::new("control-clipboard");
+    if have_clip { return Ok(clipboard); }
+    // Either the initial capability probe or this session's proxy can fail.
+    // Never substitute a fresh control-only prompt for the saved clipboard grant.
+    ensure!(clipboard.metadata()?.is_none(),
+        "clipboard portal unavailable for the saved control grant");
+    Ok(Restore::new("control"))
+}
+
+async fn select_control(
     desktop: &RemoteDesktop,
     cast: &Screencast,
     session: &Session<RemoteDesktop>,
     restore: &Restore,
-    clip: &mut Option<Clipboard>,
-) -> Result<SelectedDevices> {
+    clip: Option<Clipboard>,
+) -> Result<(Option<fs::Metadata>, Option<Clipboard>)> {
     let devices = DeviceType::KEYBOARD | DeviceType::POINTER;
     let mut options = SelectDevicesOptions::default().set_devices(devices);
     let prev = if desktop.version() >= 2 {
@@ -632,11 +687,18 @@ async fn negotiate_control_session(
         },
     );
     select_res?;
-    if !clip_ok {
-        *clip = None;
-    }
+    ensure!(clip_ok || clip.is_none() || prev.is_none(),
+        "clipboard request failed for the saved control grant");
+    Ok((prev, clip.filter(|_| clip_ok)))
+}
+
+async fn start_control(
+    desktop: &RemoteDesktop, session: &Session<RemoteDesktop>,
+    restore: &Restore, prev: Option<fs::Metadata>,
+) -> Result<SelectedDevices> {
     let grant = desktop.start(session, None, Default::default()).await?.response()?;
     if desktop.version() >= 2 {
+        let devices = DeviceType::KEYBOARD | DeviceType::POINTER;
         let next = grant.devices().contains(devices).then(|| grant.restore_token()).flatten();
         restore.replace(prev.as_ref(), next)?;
     }
@@ -751,7 +813,6 @@ enum AgentBackend {
 struct AgentActor {
     actor_id: u64,
     session: Session<RemoteDesktop>,
-    restore: Restore,
     login: Login,
     grabber: capture::FrameGrabber,
     backend: AgentBackend,
@@ -881,12 +942,13 @@ async fn start_agent_session_inner() -> Result<(
         "Wayland RemoteDesktop portal does not offer keyboard+pointer control"
     );
 
-    let mut clip = Clipboard::with_connection(bus).await.ok().filter(|p| p.version() >= 1);
-    let restore = Restore::new(if clip.is_some() { "control-clipboard" } else { "control" });
+    let clip = Clipboard::with_connection(bus).await.ok().filter(|p| p.version() >= 1);
+    let restore = control_restore(clip.is_some())?;
     let session = desktop.create_session(Default::default()).await?;
 
     let init = async {
-        let grant = negotiate_control_session(&desktop, &cast, &session, &restore, &mut clip).await?;
+        let (prev, clip) = select_control(&desktop, &cast, &session, &restore, clip).await?;
+        let grant = start_control(&desktop, &session, &restore, prev).await?;
         ensure!(
             grant.devices().contains(devices),
             "Wayland RemoteDesktop portal did not grant keyboard and pointer control"
@@ -945,7 +1007,6 @@ async fn start_agent_session_inner() -> Result<(
         AgentActor {
             actor_id,
             session,
-            restore,
             login,
             grabber,
             backend,
@@ -970,6 +1031,10 @@ impl AgentActor {
         loop {
             let op = tokio::select! {
                 biased;
+                _ = async { closed_stream.as_mut()?.next().await } => {
+                    crate::log!("Agent portal session closed or its monitor unavailable");
+                    break;
+                }
                 res = async {
                     let AgentBackend::Eis(c) = &mut self.backend else { unreachable!() };
                     c.pump().await
@@ -980,13 +1045,7 @@ impl AgentActor {
                     }
                     continue;
                 }
-                _ = async { closed_stream.as_mut().unwrap().next().await }, if closed_stream.is_some() => {
-                    if let Ok(Some(meta)) = self.restore.metadata() {
-                        let _ = self.restore.discard(&meta);
-                    }
-                    crate::log!("Agent portal session closed by compositor");
-                    break;
-                }
+
                 res = &mut login_revoked => {
                     crate::log!("Agent portal session ended on lock/inactive: {res:?}");
                     break;
@@ -1369,6 +1428,55 @@ pub(crate) async fn agent_paste_text(text: String, enter: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn closing_during_start_settles_rotation_but_never_runs_media() -> Result<()> {
+        let token = Restore { path: std::env::temp_dir().join(format!("rc-pending-{}.token", std::process::id())) };
+        token.replace(None, Some("previous"))?;
+        let prev = token.metadata()?.unwrap();
+        let issued = tokio::sync::Notify::new();
+        let closed = tokio::sync::Notify::new();
+        let err = with_live_grant(
+            async { issued.notified().await; bail!("revoked") },
+            async { closed.notify_one(); },
+            async { Ok(()) },
+            async |()| {
+                issued.notify_one();
+                closed.notified().await;
+                token.replace(Some(&prev), Some("replacement"))
+            },
+            async |()| panic!("media after revocation"),
+        ).await.unwrap_err();
+        assert_eq!(err.to_string(), "revoked");
+        let (value, meta) = token.read()?.unwrap();
+        assert_eq!(value, "replacement");
+        token.discard(&meta)
+    }
+
+    #[tokio::test]
+    async fn already_closed_does_not_submit_a_start() {
+        let closed = std::cell::Cell::new(false);
+        let result = with_live_grant(
+            async { Ok(()) }, async { closed.set(true); }, async { Ok(()) },
+            async |()| -> Result<()> { panic!("Start after disconnect") },
+            async |()| panic!("media after disconnect"),
+        ).await;
+        assert!(result.is_ok() && closed.get());
+    }
+
+    #[tokio::test]
+    async fn revocation_ready_with_grant_wins_over_media() {
+        let issued = tokio::sync::Notify::new();
+        let closed = std::cell::Cell::new(false);
+        let result = with_live_grant(
+            async { issued.notified().await; bail!("revoked") },
+            async { closed.set(true); }, async { Ok(()) },
+            async |()| { issued.notify_one(); Ok(()) },
+            async |()| panic!("media after revocation"),
+        ).await;
+        assert_eq!(result.unwrap_err().to_string(), "revoked");
+        assert!(closed.get());
+    }
 
     #[test]
     fn tokens_are_optional_private_and_rotated_on_start() -> Result<()> {

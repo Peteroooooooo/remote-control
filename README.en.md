@@ -138,7 +138,7 @@ All packages are published on [GitHub Releases](https://github.com/Peteroooooooo
 
 - **Windows**: Run `remote-control.exe` directly; install the service ([Section 3](#3-background-service--auto-start)) for UAC and lock-screen control.
 - **macOS (13+)**: Unzip and move to `/Applications`; see [macOS Guide (Chinese)](docs/guides/macos.md) for permissions and keymaps.
-- **Linux (amd64 / arm64)**: Use `.deb` for desktop or `headless` for servers—see [Linux Packaging Guide](apps/remote-control/src/linux/PACKAGING.md).
+- **Linux (amd64 / arm64)**: Use `.deb` to share a signed-in desktop, not the system login screen. For command-line servers, use `headless`. See the [Linux Packaging Guide](apps/remote-control/src/linux/PACKAGING.md).
 
 LAN devices appear automatically; across networks, paste a code or scan QR, and mark **My Devices** for prompt-free access.
 
@@ -167,7 +167,7 @@ LAN devices appear automatically; across networks, paste a code or scan QR, and 
 
 - **Windows**: **Settings → Background Service → Install** (admin) for auto-start, UAC, and lock-screen control.
 - **macOS**: Enable **Start at Login** (LaunchAgent in menu bar) with remote unlock for unlocked-session lock screens.
-- **Linux**: Desktop supports autostart, tray, and optional `install-unlock-helper`; servers use the `headless` package.
+- **Linux**: In **Settings → Background**, enable **Start at Login**, then **Lock screen on auto-start** if desired. If the OS logs in automatically, the desktop remains accessible locally until it locks.
 
 ### 4. AI Agent & CLI
 
@@ -265,7 +265,7 @@ remote-control install-service
 | `public` / `lan` | `on` / `off` | Public Relay Assist / LAN Discovery |
 | `name` | name (`""` for computer name) | Device Name |
 | `language` | `auto` / `zh` / `en` | Language |
-| `boot` / `lock` / `awake` | `on` / `off` | Auto-start (macOS LaunchAgent) / Lock-screen / Keep awake (last two Win service) |
+| `boot` / `lock` / `awake` | `on` / `off` | Start with the Windows service or at desktop login on macOS / Linux; allow lock-screen connections (Windows service or signed-in macOS / Linux desktop); keep awake on AC power (Windows / macOS) |
 | `host-only` | `on` / `off` | Host Only (hides controller UI) |
 | `fleet` | `on` / `off` | Show / hide Fleet & remote-config UI |
 | `ai-admin` | `on` / `off` | Allow AI / CLI `--admin` elevation (on by default, Win service) |

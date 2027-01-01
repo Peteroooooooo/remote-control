@@ -870,52 +870,154 @@ impl App {
                     }
                 });
             }
-            let on = !windows || snap.service;
-            for (key, icon, title, desc, value) in [
-                (
-                    "boot",
-                    ic::POWER,
-                    if windows { tr("开机自启", "Start with Windows") } else { tr("登录后自动上线", "Start at Login") },
-                    if cfg!(target_os = "macos") {
-                        tr("登录后在菜单栏后台保持在线，意外退出会自动重启", "Stays online in the menu bar after you log in; restarts if it crashes")
-                    } else if cfg!(target_os = "linux") {
-                        tr("登录后自动在后台保持在线", "Stays online in the background after you log in")
-                    } else {
-                        tr("系统启动后自动在后台保持在线", "Stay online in the background after Windows starts")
-                    },
-                    snap.boot,
-                ),
-                (
-                    "lock",
-                    ic::LOCK,
-                    tr("允许锁屏控制", "Allow Lock Screen Control"),
-                    tr("仅允许「我的设备」在锁屏状态下免确认连入", "Auto-accept connections from \"My Devices\" only"),
-                    snap.lock,
-                ),
-                #[cfg(any(windows, target_os = "macos"))]
-                (
-                    "awake",
-                    ic::BOLT,
-                    tr("接通电源时阻止睡眠", "Keep Awake on AC Power"),
-                    if cfg!(target_os = "macos") {
-                        tr("保持在线，显示器仍按系统设置熄屏、锁屏", "Stays online; the display still sleeps and the screen still locks")
-                    } else {
-                        tr("保持在线，显示器仍按系统设置熄屏", "Stay online while allowing the display to turn off")
-                    },
-                    snap.awake,
-                ),
-            ] {
-                let mut v = if on { value } else { false };
-                let shown_desc = if on { desc } else { tr("安装后台服务后可用", "Available after installing the background service") };
-                Item::new(Lead::Icon(icon), title)
-                    .desc(shown_desc)
-                    .first(!windows && key == "boot")
-                    .enabled(on)
+            #[cfg(not(linux_desktop))]
+            {
+                let on = !windows || snap.service;
+                for (key, icon, title, desc, value) in [
+                    (
+                        "boot",
+                        ic::POWER,
+                        if windows { tr("开机自启", "Start with Windows") } else { tr("登录后自动上线", "Start at Login") },
+                        if cfg!(target_os = "macos") {
+                            tr("登录后在菜单栏后台保持在线，意外退出会自动重启", "Stays online in the menu bar after you log in; restarts if it crashes")
+                        } else {
+                            tr("系统启动后自动在后台保持在线", "Stay online in the background after Windows starts")
+                        },
+                        snap.boot,
+                    ),
+                    (
+                        "lock",
+                        ic::LOCK,
+                        tr("允许锁屏控制", "Allow Lock Screen Control"),
+                        tr("仅允许「我的设备」在锁屏状态下免确认连入", "Auto-accept connections from \"My Devices\" only"),
+                        snap.lock,
+                    ),
+                    (
+                        "awake",
+                        ic::BOLT,
+                        tr("接通电源时阻止睡眠", "Keep Awake on AC Power"),
+                        if cfg!(target_os = "macos") {
+                            tr("保持在线，显示器仍按系统设置熄屏、锁屏", "Stays online; the display still sleeps and the screen still locks")
+                        } else {
+                            tr("保持在线，显示器仍按系统设置熄屏", "Stay online while allowing the display to turn off")
+                        },
+                        snap.awake,
+                    ),
+                ] {
+                    let mut v = if on { value } else { false };
+                    let shown_desc = if on { desc } else { tr("安装后台服务后可用", "Available after installing the background service") };
+                    Item::new(Lead::Icon(icon), title)
+                        .desc(shown_desc)
+                        .first(!windows && key == "boot")
+                        .enabled(on)
+                        .show(ui, |ui| {
+                            if switch(ui, &mut v, on, title).changed() {
+                                b.act(&format!("set\t{key}\t{}", v as u8));
+                            }
+                        });
+                }
+            }
+            #[cfg(linux_desktop)]
+            {
+                let mut boot = snap.boot;
+                let boot_title = tr("登录后自动上线", "Start at Login");
+                let boot_info = Item::new(Lead::Icon(ic::POWER), boot_title)
+                    .desc(tr(
+                        "登录桌面后自动在后台保持在线（点击 ? 查看开机/重启无人值守设置步骤）",
+                        "Stays online in the background after you sign in (click ? for unattended reboot setup)",
+                    ))
+                    .first(true)
+                    .title_info(
+                        self.linux_reboot_help_open,
+                        tr("开机 / 重启后自动上线设置说明", "How to stay online after reboot"),
+                    )
                     .show(ui, |ui| {
-                        if switch(ui, &mut v, on, title).changed() {
-                            b.act(&format!("set\t{key}\t{}", v as u8));
+                        if switch(ui, &mut boot, true, boot_title).changed() {
+                            b.act(&format!("set\tboot\t{}", boot as u8));
                         }
                     });
+                if boot_info.is_some_and(|r| r.clicked()) {
+                    self.linux_reboot_help_open = !self.linux_reboot_help_open;
+                }
+
+                reveal(ui, Id::new("linux-reboot-help"), self.linux_reboot_help_open, 0.0, |ui| {
+                    let help_body = tr(
+                        "Linux 无法在重启后的系统登录界面直接远控；如需开机/重启后无人值守连入，请按以下 3 步设置：\n1. 在系统设置中开启「自动登录」（例：Ubuntu → 设置 → 系统 → 用户 → 自动登录）\n2. 开启本页的「登录后自动上线」与「允许锁屏控制」，并安装「远程解锁助手」\n3. 建议开启下方「登录后自动锁屏」，避免开机自动进桌面后屏幕直接暴露",
+                        "Linux cannot accept remote control on the pre-login screen after a reboot. For unattended access after restart:\n1. Enable \"Automatic Login\" in OS settings (e.g. Ubuntu: Settings → System → Users → Automatic Login)\n2. Turn on \"Start at Login\" and \"Allow Lock Screen Control\" here, then install \"Remote Unlock Helper\"\n3. Turn on \"Lock Screen on Auto-Start\" below so the desktop locks right after auto-login",
+                    );
+                    if set_band(
+                        ui,
+                        help_body,
+                        pal().text2,
+                        tr(
+                            "远程解锁助手只负责解开已登录桌面的锁屏，不会替系统自动登录；Wayland 首次需本机授权共享",
+                            "Unlock Helper only unlocks a signed-in desktop — it does not log you in. Wayland needs one local share grant.",
+                        ),
+                        tr("收起", "Hide"),
+                    ) {
+                        self.linux_reboot_help_open = false;
+                    }
+                });
+
+                reveal(ui, Id::new("linux-boot-lock-sub"), snap.boot || snap.boot_lock, 0.0, |ui| {
+                    let mut boot_lock = snap.boot_lock;
+                    let bl_title = tr("登录后自动锁屏", "Lock Screen on Auto-Start");
+                    Item::new(Lead::Icon(ic::LOCK), bl_title)
+                        .sub()
+                        .desc(tr(
+                            "搭配系统「自动登录」使用：开机自动进桌面后立即锁屏，防旁人查看",
+                            "Use with OS Automatic Login: locks the desktop right after auto-login",
+                        ))
+                        .enabled(snap.boot)
+                        .show(ui, |ui| {
+                            if switch(ui, &mut boot_lock, snap.boot, bl_title).changed() {
+                                b.act(&format!("set\tboot-lock\t{}", boot_lock as u8));
+                            }
+                        });
+                });
+
+                let mut lock = snap.lock;
+                let lock_title = tr("允许锁屏控制", "Allow Lock Screen Control");
+                Item::new(Lead::Icon(ic::LOCK), lock_title)
+                    .desc(tr(
+                        "已登录桌面锁屏时，允许「我的设备」免确认连入（不含重启后的系统登录界面）",
+                        "Allow \"My Devices\" to connect without confirmation while a signed-in desktop is locked (excludes the pre-login screen)",
+                    ))
+                    .show(ui, |ui| {
+                        if switch(ui, &mut lock, true, lock_title).changed() {
+                            b.act(&format!("set\tlock\t{}", lock as u8));
+                        }
+                    });
+
+                let installed = b.unlock_helper_installed();
+                let busy = b.unlock_helper_busy();
+                reveal(ui, Id::new("linux-unlock-helper-sub"), snap.lock || installed || busy, 0.0, |ui| {
+                    Item::new(Lead::Icon(ic::SHIELD), tr("远程解锁助手", "Remote Unlock Helper"))
+                        .sub()
+                        .desc(if installed {
+                            tr(
+                                "已安装。锁屏连入时可远程输密解锁已登录桌面（Wayland 首次需本机授权）",
+                                "Installed. Unlocks a locked signed-in desktop remotely (Wayland needs one local grant)",
+                            )
+                        } else {
+                            tr(
+                                "未安装。Linux 锁屏无法远程输密，安装后可在连入时解锁已登录桌面",
+                                "Not installed. Required on Linux to unlock a locked signed-in desktop remotely",
+                            )
+                        })
+                        .show(ui, |ui| {
+                            if busy {
+                                let lbl = if installed { tr("卸载中…", "Uninstalling…") } else { tr("安装中…", "Installing…") };
+                                Btn::new(lbl).busy().enabled(false).show(ui);
+                            } else if installed {
+                                if Btn::new(tr("卸载", "Uninstall")).icon(ic::SHIELD).show(ui).clicked() {
+                                    b.toggle_unlock_helper(false);
+                                }
+                            } else if Btn::new(tr("安装", "Install")).icon(ic::SHIELD).look(Look::Primary).show(ui).clicked() {
+                                b.toggle_unlock_helper(true);
+                            }
+                        });
+                });
             }
             #[cfg(linux_desktop)]
             if let Some(mut enabled) = snap.root_desktop {

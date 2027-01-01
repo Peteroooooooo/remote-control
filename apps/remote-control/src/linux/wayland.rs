@@ -127,7 +127,7 @@ fn explicit_session_id(raw: &std::ffi::OsStr) -> Result<&str> {
     Ok(id)
 }
 
-async fn local_session_probe(
+pub(crate) async fn local_session_probe(
     bus: &zbus::Connection, path: zbus::wire::OwnedObjectPath, euid: u32, declared: Option<&str>,
 ) -> Result<Option<zbus::Proxy<'static>>> {
     let probe: zbus::Proxy<'static> = zbus::proxy::Builder::new(bus)
@@ -177,6 +177,14 @@ async fn resolve_session(bus: &zbus::Connection) -> Result<zbus::Proxy<'static>>
     }
     candidate.context("no graphical login session")
 }
+
+// org.gnome.Mutter.DisplayConfig.GetCurrentState returns structs, not variants.
+type DisplayProperties = std::collections::HashMap<String, zbus::OwnedVariant>;
+type MonitorSpec = (String, String, String, String);
+type MonitorMode = (String, i32, i32, f64, f64, Vec<f64>, DisplayProperties);
+type PhysicalMonitor = (MonitorSpec, Vec<MonitorMode>, DisplayProperties);
+type LogicalMonitor = (i32, i32, f64, u32, bool, Vec<MonitorSpec>, DisplayProperties);
+type DisplayState = (u32, Vec<PhysicalMonitor>, Vec<LogicalMonitor>, DisplayProperties);
 
 impl Login {
     #[cfg(feature = "wayland-host")]
@@ -262,15 +270,12 @@ impl Login {
         if locked? {
             return Ok(SessionState::Locked);
         }
+        // Unknown is neither Blanked (wake permitted) nor Locked (unlock UI permitted).
         Ok(if saved? || dpms_off { SessionState::Blanked } else { SessionState::Unlocked })
     }
 
     pub(crate) async fn active(&self) -> Result<bool> {
         Ok(self.state().await? == SessionState::Unlocked)
-    }
-
-    pub(crate) async fn lock(&self) -> Result<()> {
-        self.session.call::<_, _, ()>("Lock", &()).await.context("login1 Session.Lock")
     }
 
     pub(crate) async fn set_brightness(&self, subsystem: &str, name: &str, brightness: u32) -> Result<()> {
@@ -293,18 +298,11 @@ impl Login {
                     .map(|m| m == 0)
                     .unwrap_or(true);
                 if power_on
-                    && let Ok((serial, _, logical, _)) = dc
-                        .call::<_, _, (
-                            u32,
-                            zbus::OwnedVariant,
-                            zbus::OwnedVariant,
-                            zbus::OwnedVariant,
-                        )>("GetCurrentState", &())
-                        .await
-                    && matches!(&*logical, zbus::Variant::Array(a) if !a.is_empty())
+                    && let Ok((serial, _, logical, _)) = dc.call::<_, _, DisplayState>("GetCurrentState", &()).await
+                    && !logical.is_empty()
                 {
                     if stable_serial == Some(serial) {
-                        break;
+                        return;
                     }
                     stable_serial = Some(serial);
                 } else {
@@ -375,6 +373,19 @@ mod login_tests {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
     #[test]
+    fn mutter_display_state_matches_wire_signature() {
+        use zbus::Type;
+        assert_eq!(DisplayState::SIGNATURE.to_string(), "(ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv})");
+        let spec = ("DP-1".into(), "Vendor".into(), "Panel".into(), "123".into());
+        let mode = ("native".into(), 1920, 1080, 60.0, 1.0, vec![1.0], DisplayProperties::new());
+        let logical = (0, 0, 1.0, 0, true, vec![spec.clone()], DisplayProperties::new());
+        let state: DisplayState = (17, vec![(spec, vec![mode], DisplayProperties::new())], vec![logical], DisplayProperties::new());
+        let msg = zbus::Message::method_call("/", "GetCurrentState").build(&state).unwrap();
+        let (serial, _, logical, _): DisplayState = msg.body().deserialize().unwrap();
+        assert_eq!((serial, logical.len()), (17, 1));
+    }
+
+    #[test]
     fn only_no_session_for_pid_allows_fallback() {
         let call = zbus::Message::method_call("/org/freedesktop/login1", "GetSessionByPID")
             .build(&(123u32,)).unwrap();
@@ -430,8 +441,35 @@ pub(crate) async fn session_state() -> Result<SessionState> {
     timeout(Duration::from_secs(5), async { Login::connect().await?.state().await }).await?
 }
 
-pub(crate) async fn lock_session() -> Result<()> {
-    timeout(Duration::from_secs(5), async { Login::connect().await?.lock().await }).await?
+/// Keep the exact, uncached session proxy so boot lock can verify the request took effect.
+pub(crate) async fn lock_session() -> Result<zbus::Proxy<'static>> {
+    timeout(Duration::from_secs(5), async {
+        let session = resolve_session(&zbus::Connection::system().await?).await?;
+        session.call::<_, _, ()>("Lock", &()).await.context("login1 Session.Lock")?;
+        Ok(session)
+    }).await?
+}
+
+async fn boot_lock() -> Result<()> {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(session) = lock_session().await
+                && matches!(session.get_property::<bool>("LockedHint").await, Ok(true))
+            {
+                return;
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+    }).await.context("logind did not confirm boot lock within 10s")
+}
+
+pub(crate) fn spawn_boot_lock() {
+    let worker = std::thread::Builder::new().name("boot-lock".into()).spawn(|| {
+        let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
+            .context("create boot lock runtime").and_then(|rt| rt.block_on(boot_lock()));
+        if let Err(e) = result { crate::log!("boot lock: {e:#}"); }
+    });
+    if let Err(e) = worker { crate::log!("boot lock worker: {e}"); }
 }
 
 pub(crate) async fn set_backlight(name: &str, brightness: u32) -> Result<()> {
