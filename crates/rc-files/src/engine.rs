@@ -251,6 +251,10 @@ fn close_code_message(code: u64) -> String {
         Some(CLOSE_DENIED) => tr("对方拒绝了", "Connection was denied"),
         Some(CLOSE_NO_ANSWER) => tr("对方没有确认", "No response on remote PC"),
         Some(CLOSE_LOCKED) => tr("对方锁屏了", "Remote PC is locked"),
+        Some(CLOSE_RDP) => tr(
+            "对方正被 Windows 远程桌面 (RDP) 占用",
+            "Remote PC is in a Windows Remote Desktop (RDP) session",
+        ),
         Some(CLOSE_NO_DIRECT) => PATH_ERR,
         Some(CLOSE_DISCONNECTED) => tr("对方已断开连接", "Disconnected by remote PC"),
         Some(CLOSE_HANDOFF) => tr("对方正在切换后台服务", "Remote PC is switching to background service"),
@@ -873,7 +877,7 @@ mod tests {
     #[test]
     fn dial_classification_distinguishes_path_loss_from_policy_denials() {
         use iroh::endpoint::{ApplicationClose, ReadError, ReadExactError};
-        for code in [CLOSE_NO_DIRECT, CLOSE_HANDOFF, CLOSE_DENIED, CLOSE_NOT_MET, CLOSE_LOCKED, CLOSE_DISCONNECTED] {
+        for code in [CLOSE_NO_DIRECT, CLOSE_HANDOFF, CLOSE_DENIED, CLOSE_NOT_MET, CLOSE_LOCKED, CLOSE_RDP, CLOSE_DISCONNECTED] {
             let close = ApplicationClose { error_code: code.into(), reason: Default::default() };
             let error = anyhow::Error::from(ReadExactError::from(ReadError::ConnectionLost(
                 ConnectionError::ApplicationClosed(close)))).context("identity");

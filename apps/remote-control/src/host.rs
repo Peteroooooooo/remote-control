@@ -1740,7 +1740,8 @@ async fn watch_hint(
             let _ = capture_waiting;
             #[cfg(target_os = "macos")]
             let mac_lock = crate::desktop::lock_state();
-            let hint = if crate::desktop::active_rdp_session() {
+            let rdp = crate::desktop::active_rdp_session();
+            let hint = if rdp {
                 HINT_RDP
             } else if no_display {
                 HINT_NO_DISPLAY
@@ -1766,7 +1767,7 @@ async fn watch_hint(
                 }
             };
             #[cfg(windows)]
-            let locked = Some(state.is_locked());
+            let locked = Some(reported_lock_state(state.is_locked(), rdp));
             #[cfg(target_os = "macos")]
             let locked = match mac_lock {
                 crate::desktop::LockState::Locked => Some(true),
@@ -1789,7 +1790,7 @@ async fn watch_hint(
                     crate::mac_unlock::on_unlocked();
                 }
             }
-            if wtx.send(Msg::LockState { locked, can_unlock }).is_err() { return; }
+            if wtx.send(Msg::LockState { locked, can_unlock: locked && can_unlock }).is_err() { return; }
             last_locked = Some(locked);
         }
         #[cfg(not(win_mac_desktop))]
@@ -1810,6 +1811,11 @@ async fn watch_hint(
         if wtx.send(Msg::Hint { what: hint }).is_err() { return; }
         last = hint;
     }
+}
+
+#[cfg(windows)]
+fn reported_lock_state(console_locked: bool, rdp_active: bool) -> bool {
+    !rdp_active && console_locked
 }
 
 fn apply_hint_change(sh: &PipeShared, last: u8, hint: u8) {
@@ -3688,7 +3694,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn issue11_rdp_exit_reopens_without_unpinning_the_private_target() {
-        use super::{HINT_NO_DISPLAY, HINT_NONE, HINT_RDP, PipeShared, apply_hint_change};
+        use super::{HINT_NO_DISPLAY, HINT_NONE, HINT_RDP, PipeShared, apply_hint_change, reported_lock_state};
+        assert!(!reported_lock_state(true, true));
+        assert!(!reported_lock_state(false, true));
+        assert!(reported_lock_state(true, false));
+        assert!(!reported_lock_state(false, false));
         let sh = PipeShared::default();
         sh.monitors.protect("private".into(), false);
         apply_hint_change(&sh, HINT_NONE, HINT_RDP);
