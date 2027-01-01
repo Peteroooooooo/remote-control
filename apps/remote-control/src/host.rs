@@ -408,7 +408,18 @@ fn finish_peer_disconnect(peer: &str, privacy: &crate::privacy::PrivacyControlle
             });
         }
         #[cfg(not(target_os = "macos"))]
-        vd.on_peer_disconnected(peer, &protected);
+        {
+            vd.on_peer_disconnected(peer, &protected);
+            #[cfg(windows)]
+            if !privacy.is_active() && vd.is_physical_privacy_active() {
+                let vd = vd.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = vd.set_physical_privacy(false, "", "", crate::vdisplay::DesiredSpec::default()) {
+                        log!("privacy: disconnect cleanup of orphaned physical topology failed: {e:#}");
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -470,18 +481,17 @@ pub async fn session(
     if private_child { return r; }
     let deferred = cancelled_prepare.is_some();
     let cleanup = move || {
-        if idle && deferred { privacy.restore_dpi_if_idle(); }
+        if deferred {
+            privacy.clear_pending_for_session(&peer_id, id as u64);
+            if idle { privacy.restore_dpi_if_idle(); }
+        }
         finish_peer_disconnect(&peer_id, &privacy, &vdisplay, allow_privacy, disconnect, disconnect_grace);
     };
     if let Some(task) = cancelled_prepare {
         // A running prepare can still cancel disconnect grace. Drain it before cleanup,
         // but never hold the hosting slot waiting for it or the same DPI operation lock.
         tokio::spawn(async move {
-            match task.await {
-                Ok(Err(e)) => log!("privacy: cancelled preparation failed: {e:#}"),
-                Err(e) if !e.is_cancelled() => log!("privacy: preparation task failed: {e}"),
-                _ => {}
-            }
+            task.await;
             if let Err(e) = tokio::task::spawn_blocking(cleanup).await {
                 log!("privacy: disconnect cleanup failed: {e}");
             }
@@ -657,6 +667,20 @@ fn mac_private_preflight(
     Vec::new()
 }
 
+type CancelledPrepare = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+fn cancelled_prepare_future<T: Send + 'static>(
+    task: tokio::task::JoinHandle<Result<T>>,
+) -> CancelledPrepare {
+    Box::pin(async move {
+        match task.await {
+            Ok(Err(e)) => log!("privacy: cancelled preparation failed: {e:#}"),
+            Err(e) if !e.is_cancelled() => log!("privacy: preparation task failed: {e}"),
+            _ => {}
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream(
     conn: &Connection,
@@ -672,7 +696,7 @@ async fn stream(
     privacy: crate::privacy::PrivacyController,
     allow_privacy: bool,
     disconnect_grace: &mut Duration,
-    cancelled_prepare: &mut Option<tokio::task::JoinHandle<Result<bool>>>,
+    cancelled_prepare: &mut Option<CancelledPrepare>,
     #[cfg(windows)] mut startup: pipeline::StartupTiming,
 ) -> Result<()> {
     if conn.close_reason().is_some() { anyhow::bail!("desktop session closed before setup"); }
@@ -726,7 +750,7 @@ async fn stream(
             biased;
             reason = conn.closed() => {
                 task.abort();
-                *cancelled_prepare = Some(task);
+                *cancelled_prepare = Some(cancelled_prepare_future(task));
                 *disconnect_grace = disconnect_grace_for(Some(&reason), crate::sessions::take_power_closed(conn.stable_id()));
                 return Ok(());
             }
@@ -851,7 +875,25 @@ async fn stream(
         let prefer_physical = vdisp_hello.prefer_physical;
         let restore_specs = if want_vdisplay_restore { hello.restore_vdisplays.clone() } else { Vec::new() };
         let sid = conn.stable_id();
-        match tokio::task::spawn_blocking(move || p.enable_for_session(sid, &cid, &pname, spec, prefer_physical, &restore_specs, request, || close_detached_for_privacy(sid))).await {
+        let cancel = Arc::new(AtomicBool::new(conn.close_reason().is_some()));
+        let cancel_bg = cancel.clone();
+        let mut task = tokio::task::spawn_blocking(move || {
+            p.enable_for_session(
+                sid, &cid, &pname, spec, prefer_physical, &restore_specs, request,
+                || close_detached_for_privacy(sid), cancel_bg,
+            )
+        });
+        let enabled = tokio::select! {
+            biased;
+            reason = conn.closed() => {
+                cancel.store(true, Ordering::Release);
+                *cancelled_prepare = Some(cancelled_prepare_future(task));
+                *disconnect_grace = disconnect_grace_for(Some(&reason), crate::sessions::take_power_closed(conn.stable_id()));
+                return Ok(());
+            }
+            result = &mut task => result,
+        };
+        match enabled {
             Ok(Ok(outcome)) => {
                 privacy_notice = outcome.notice;
                 if outcome.pending {
@@ -2133,7 +2175,9 @@ async fn display_op_worker(
                 let cid = peer_id.to_string();
                 let pname = peer_name.to_string();
                 if on {
-                    let res = tokio::task::spawn_blocking(move || {
+                    let cancel = Arc::new(AtomicBool::new(conn.close_reason().is_some()));
+                    let cancel_bg = cancel.clone();
+                    let mut task = tokio::task::spawn_blocking(move || {
                         p.enable_for_session(
                             session_id,
                             &cid,
@@ -2143,8 +2187,17 @@ async fn display_op_worker(
                             &[],
                             crate::privacy::PrivacyRequest::Manual,
                             || close_detached_for_privacy(session_id),
+                            cancel_bg,
                         )
-                    }).await;
+                    });
+                    let res = tokio::select! {
+                        biased;
+                        _ = conn.closed() => {
+                            cancel.store(true, Ordering::Release);
+                            task.await
+                        }
+                        result = &mut task => result,
+                    };
                     match res {
                         Ok(Ok(outcome)) => {
                             if outcome.pending {

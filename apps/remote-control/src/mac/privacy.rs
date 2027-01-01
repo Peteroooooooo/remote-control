@@ -825,6 +825,7 @@ impl PrivacyController {
         _restore_vdisplays: &[VdisplaySpec],
         _request: PrivacyRequest,
         close_detached: impl FnOnce(),
+        _cancel: Arc<AtomicBool>,
     ) -> Result<PrivacyEnableOutcome> {
         self.cover(Some(session_id), peer_id, peer_name, close_detached).map(|id| PrivacyEnableOutcome {
             lease_id: 0,

@@ -54,6 +54,18 @@ impl std::fmt::Display for RollbackFailed {
     }
 }
 
+/// Marker attached only when privacy CCD writes or rollback failure left display topology uncertain.
+#[derive(Debug)]
+pub(super) struct TopologyUncertain;
+
+impl std::fmt::Display for TopologyUncertain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("物理隐私拓扑状态未确认")
+    }
+}
+
+impl std::error::Error for TopologyUncertain {}
+
 #[derive(Clone)]
 pub(super) struct PhysicalSnapshot {
     pub(super) paths: Vec<DISPLAYCONFIG_PATH_INFO>,
@@ -425,6 +437,15 @@ impl VirtualDisplayManager {
         Ok(mgr)
     }
 
+    pub(crate) fn is_topology_uncertain(err: &anyhow::Error) -> bool {
+        err.is::<TopologyUncertain>() || err.is::<RollbackFailed>()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tag_topology_uncertain(err: anyhow::Error) -> anyhow::Error {
+        err.context(TopologyUncertain)
+    }
+
     pub(super) fn with_hw(
         host_id: String,
         config_path: PathBuf,
@@ -744,9 +765,18 @@ impl VirtualDisplayManager {
 
     /// Single convergence engine: drives SudoVDA + CCD + mode/DPI to match `next`.
     /// Must be called while holding `self.inner.op_lock` and WITHOUT holding `self.inner.state`.
-    pub(super) fn apply_locked(&self, mut next: DesiredTopology) -> Result<()> {
+    pub(super) fn apply_locked(&self, next: DesiredTopology) -> Result<()> {
+        self.apply_locked_cancelable(next, None)
+    }
+
+    fn apply_locked_cancelable(
+        &self,
+        mut next: DesiredTopology,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
         next.virtuals.sort_by_key(|v| v.slot);
         let hw = &*self.inner.hw;
+        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
 
         let (prev_desired, mut working_live) = {
             let st = self.inner.state.lock().unwrap();
@@ -797,7 +827,7 @@ impl VirtualDisplayManager {
             if let Some(before) = &before {
                 let removed: Vec<_> = added.iter().map(|(_, k)| *k)
                     .chain(disabled.iter().copied()).collect();
-                let deadline = Instant::now() + Duration::from_millis(2500);
+                let deadline = hw.now() + Duration::from_millis(2500);
                 if !before.paths.is_empty()
                     && let Err(e) = self.apply_normal_ccd(&[], &removed, Some(before), deadline, true)
                 {
@@ -817,6 +847,9 @@ impl VirtualDisplayManager {
             });
             if already_ready {
                 continue;
+            }
+            if is_cancelled() {
+                return Err(rollback(anyhow!("已取消开启物理隐私屏"), &added_in_call));
             }
             hw.before_driver_write();
             let _ = hw.sudo_ping();
@@ -848,7 +881,7 @@ impl VirtualDisplayManager {
                     },
                 },
             );
-            self.wait_target_ready(key, Duration::from_secs(4))
+            self.wait_target_ready(key, Duration::from_secs(4), cancel)
                 .map_err(|e| rollback(e.context("未写入拓扑前不可用：虚拟屏目标未就绪"), &added_in_call))?;
         }
 
@@ -881,47 +914,40 @@ impl VirtualDisplayManager {
         }
 
         // Step 2: Converge CCD topology.
-        let deadline = Instant::now() + Duration::from_millis(2500);
+        let deadline = hw.now() + Duration::from_millis(2500);
         let mut privacy_ccd_applied = false;
         let entering = next.physical_privacy && !prev_desired.physical_privacy;
-        let mut undo_dpi = None;
         let ccd_res = if next.physical_privacy {
-            // A secondary must own its source before any mode/DPI write. On entry,
-            // also preserve the physical origin if PnP already promoted the new target.
-            let needs_activate = entering || !hw.query_config(QDC_ONLY_ACTIVE_PATHS)
-                .is_ok_and(|(active, _)| desired_keys.iter().all(|&k| active.iter().any(|p| same_logical_target(p, k))));
-            let activate = if needs_activate {
-                let snapshot = next.physical_snapshot.as_ref().filter(|_| entering);
-                self.apply_normal_ccd(&desired_keys, &[], snapshot, deadline, false).map(|_| ())
-            } else { Ok(()) };
-            activate.and_then(|()| {
-                if entering && let Some(snapshot) = &next.physical_snapshot {
-                    let primary = next.virtuals.first().context("未指定隔离目标")?;
-                    let key = desired_keys[0];
-                    let (active, _) = hw.query_config(QDC_ONLY_ACTIVE_PATHS)?;
-                    let path = independent_path(&active, key).context("接管主屏的虚拟屏没有独立显示源")?;
-                    if let Some(percent) = snapshot.primary_dpi {
-                        let existing = !added_in_call.iter().any(|(_, k)| same_logical_key(*k, key));
-                        let restore = if existing {
-                            Some(hw.query_dpi(path.sourceInfo.adapterId, path.sourceInfo.id)
-                                .context("无法读取存量虚拟屏的原始缩放")?)
-                        } else { None };
-                        undo_dpi = restore.filter(|&old| old != percent).map(|old| (key, old));
-                        next.privacy_dpi = Some(PrivacyDpi { display_id: primary.id.clone(), percent, restore });
-                    }
-                    let percent = next.effective_dpi(primary);
-                    let entry = working_live.get_mut(&primary.id).unwrap();
-                    self.calibrate_virtual(primary, path, entry, percent, false)?;
-                    if let Some(d) = &mut next.privacy_dpi {
-                        d.percent = entry.observed.dpi_percent;
-                    }
-                }
-                self.apply_privacy_ccd(
-                    &desired_keys,
-                    Duration::from_millis(6000),
-                    &mut privacy_ccd_applied,
-                )
-            })
+            if entering
+                && let Some(snapshot) = &next.physical_snapshot
+                && let Some(percent) = snapshot.primary_dpi
+                && let Some(primary) = next.virtuals.first()
+                && let Some(&key) = desired_keys.first()
+            {
+                let existing = !added_in_call.iter().any(|(_, k)| same_logical_key(*k, key));
+                let restore = if existing {
+                    hw.query_config(QDC_ONLY_ACTIVE_PATHS)
+                        .ok()
+                        .and_then(|(active, _)| {
+                            independent_path(&active, key).and_then(|path| {
+                                hw.query_dpi(path.sourceInfo.adapterId, path.sourceInfo.id)
+                            })
+                        })
+                } else {
+                    None
+                };
+                next.privacy_dpi = Some(PrivacyDpi {
+                    display_id: primary.id.clone(),
+                    percent,
+                    restore,
+                });
+            }
+            self.apply_privacy_ccd(
+                &desired_keys,
+                Duration::from_millis(6000),
+                &mut privacy_ccd_applied,
+                cancel,
+            )
         } else if prev_desired.physical_privacy {
             Ok(())
         } else if !desired_keys.is_empty() || !removed_keys.is_empty() {
@@ -933,11 +959,8 @@ impl VirtualDisplayManager {
             Ok(())
         };
 
-        if let Err(mut e) = ccd_res {
-            if let Some((key, old)) = undo_dpi && self.calibrate_dpi(key, old).ok() != Some(old) {
-                e = e.context(RollbackFailed("未能恢复存量虚拟屏的原始缩放".into()));
-            }
-            let e = if did_add {
+        if let Err(e) = ccd_res {
+            let mut e = if did_add {
                 rollback(e, &added_in_call)
             } else {
                 self.resync_from_hw_locked();
@@ -949,6 +972,7 @@ impl VirtualDisplayManager {
                     st.desired.physical_snapshot = next.physical_snapshot;
                 }
                 st.desired.physical_privacy = true;
+                e = e.context(TopologyUncertain);
             }
             return Err(e);
         }
@@ -980,24 +1004,42 @@ impl VirtualDisplayManager {
         let mut exit_restore_err: Option<anyhow::Error> = None;
         if prev_desired.physical_privacy && !next.physical_privacy && remove_err.is_none() {
             if next.virtuals.is_empty() {
-                let deadline = Instant::now() + Duration::from_millis(1500);
+                let is_physical_back = |snap_ref: Option<&PhysicalSnapshot>| -> bool {
+                    let Ok((active, _)) = hw.query_config(QDC_ONLY_ACTIVE_PATHS) else {
+                        return false;
+                    };
+                    match snap_ref {
+                        Some(snap) if !snap.paths.is_empty() => {
+                            let all = hw.query_config(QDC_ALL_PATHS).map(|(p, _)| p).unwrap_or_default();
+                            snapshot_physicals_restored(snap, &active, &all)
+                        }
+                        _ => has_physical_active_output_keys(&active, &[]),
+                    }
+                };
+                let deadline = hw.now() + Duration::from_millis(1500);
                 let mut physical_back = false;
                 let snap_ref = prev_desired.physical_snapshot.as_ref();
-                while Instant::now() < deadline {
-                    if let Ok((active, _)) = hw.query_config(QDC_ONLY_ACTIVE_PATHS) {
-                        let restored = match snap_ref {
-                            Some(snap) if !snap.paths.is_empty() => {
-                                let all = hw.query_config(QDC_ALL_PATHS).map(|(p, _)| p).unwrap_or_default();
-                                snapshot_physicals_restored(snap, &active, &all)
-                            }
-                            _ => has_physical_active_output_keys(&active, &[]),
-                        };
-                        if restored {
-                            physical_back = true;
-                            break;
-                        }
+                while hw.now() < deadline {
+                    if is_physical_back(snap_ref) {
+                        physical_back = true;
+                        break;
                     }
                     hw.sleep(Duration::from_millis(75));
+                }
+                if !physical_back {
+                    let rc = hw.restore_database_current();
+                    if rc == ERROR_SUCCESS.0 as i32 {
+                        let db_deadline = hw.now() + Duration::from_millis(500);
+                        while hw.now() < db_deadline {
+                            if is_physical_back(snap_ref) {
+                                physical_back = true;
+                                break;
+                            }
+                            hw.sleep(Duration::from_millis(75));
+                        }
+                    } else {
+                        log!("vdisplay: SDC_USE_DATABASE_CURRENT restore failed: rc={rc}");
+                    }
                 }
                 if !physical_back
                     && let Some(snap) = snap_ref
@@ -1009,8 +1051,8 @@ impl VirtualDisplayManager {
                 }
             } else {
                 if !removed_keys.is_empty() {
-                    let deadline = Instant::now() + Duration::from_millis(1500);
-                    while Instant::now() < deadline {
+                    let deadline = hw.now() + Duration::from_millis(1500);
+                    while hw.now() < deadline {
                         let Ok((all, _)) = hw.query_config(QDC_ALL_PATHS) else {
                             break;
                         };
@@ -1058,6 +1100,7 @@ impl VirtualDisplayManager {
         // Step 4.5: Under physical privacy, Step 3 (PnP departure) or Step 4 (GDI mode/DPI calibration)
         // can wake physical monitors on some GPUs. Re-isolate them inside op_lock before releasing it
         // (fast no-op when CCD is already clean).
+        let mut reisolate_err: Option<anyhow::Error> = None;
         if next.physical_privacy {
             let final_keys: Vec<TargetKey> = next
                 .virtuals
@@ -1070,9 +1113,11 @@ impl VirtualDisplayManager {
                     &final_keys,
                     Duration::from_millis(3000),
                     &mut privacy_ccd_applied,
+                    None,
                 )
             {
                 log!("vdisplay: post-calibrate physical privacy re-isolation failed: {e:#}");
+                reisolate_err = Some(e.context(TopologyUncertain));
             }
         }
 
@@ -1099,7 +1144,7 @@ impl VirtualDisplayManager {
         self.inner.wake.notify_all();
         self.notify();
 
-        if let Some(e) = remove_err.or(exit_restore_err) {
+        if let Some(e) = reisolate_err.or(remove_err).or(exit_restore_err) {
             return Err(e);
         }
         Ok(())
@@ -1151,23 +1196,32 @@ impl VirtualDisplayManager {
         }
     }
 
-    fn wait_target_ready(&self, key: TargetKey, timeout: Duration) -> Result<DISPLAYCONFIG_PATH_INFO> {
+    fn wait_target_ready(
+        &self,
+        key: TargetKey,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<DISPLAYCONFIG_PATH_INFO> {
         let hw = &*self.inner.hw;
-        let deadline = Instant::now() + timeout;
-        let mut last_ping = Instant::now();
+        let deadline = hw.now() + timeout;
+        let mut last_ping = hw.now();
         loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                bail!("已取消等待虚拟屏就绪");
+            }
             let (all, _) = hw.query_config(QDC_ALL_PATHS)?;
             if let Some(p) =
                 find_ready_target_path_with(&all, key, &[], |a, t| hw.target_device_path(a, t))
             {
                 return Ok(p);
             }
-            if Instant::now() >= deadline {
+            let now = hw.now();
+            if now >= deadline {
                 bail!("目标 {} 在 {} ms 内未就绪", key.target_id, timeout.as_millis());
             }
-            if last_ping.elapsed() >= Duration::from_secs(1) {
+            if now.saturating_duration_since(last_ping) >= Duration::from_secs(1) {
                 let _ = hw.sudo_ping();
-                last_ping = Instant::now();
+                last_ping = now;
             }
             hw.sleep(Duration::from_millis(75));
         }
@@ -1178,22 +1232,42 @@ impl VirtualDisplayManager {
         required: &[TargetKey],
         timeout: Duration,
         applied_once: &mut bool,
+        cancel: Option<&AtomicBool>,
     ) -> Result<()> {
         if required.is_empty() {
             bail!("未指定隔离目标");
         }
         let hw = &*self.inner.hw;
-        let deadline = Instant::now() + timeout;
+        let started = hw.now();
+        let deadline = started + timeout;
         let mut last_rc = None;
+        let mut last_step: &'static str = "none";
         loop {
-            let (active, _) = hw.query_config(QDC_ONLY_ACTIVE_PATHS)?;
-            if matches_exact_targets(&active, required)
-                && managed_sources_distinct(&active, required)
-                && !has_physical_active_output_keys(&active, required)
-            {
-                return Ok(());
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                if *applied_once {
+                    bail!("已写入独占拓扑后被取消，状态未证实");
+                }
+                bail!("已取消开启物理隐私屏");
             }
-            if Instant::now() >= deadline {
+            let (active, _) = hw.query_config(QDC_ONLY_ACTIVE_PATHS)?;
+            let pred = if !matches_exact_targets(&active, required) {
+                "exact_targets"
+            } else if !managed_sources_distinct(&active, required) {
+                "sources_distinct"
+            } else if has_physical_active_output_keys(&active, required) {
+                "physical_active"
+            } else {
+                return Ok(());
+            };
+            if hw.now() >= deadline {
+                log!(
+                    "vdisplay: ccd_timeout fn=apply_privacy_ccd pred={pred} step={last_step} last_rc={last_rc:?} elapsed_ms={} desktop={} active={} desired={} applied_once={}",
+                    hw.now().saturating_duration_since(started).as_millis(),
+                    hw.desktop_status(),
+                    active.len(),
+                    required.len(),
+                    *applied_once,
+                );
                 if *applied_once {
                     bail!(
                         "已写入独占拓扑但状态未证实：当前活动路径数为 {}，期望 {}",
@@ -1246,8 +1320,11 @@ impl VirtualDisplayManager {
                 if rc == ERROR_SUCCESS.0 as i32 {
                     *applied_once = true;
                     let settle_deadline =
-                        (Instant::now() + Duration::from_millis(1000)).min(deadline);
-                    while Instant::now() < settle_deadline {
+                        (hw.now() + Duration::from_millis(1000)).min(deadline);
+                    while hw.now() < settle_deadline {
+                        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                            bail!("已写入独占拓扑后被取消，状态未证实");
+                        }
                         hw.sleep(Duration::from_millis(100));
                         if let Ok((active, _)) = hw.query_config(QDC_ONLY_ACTIVE_PATHS)
                             && matches_exact_targets(&active, required)
@@ -1257,13 +1334,17 @@ impl VirtualDisplayManager {
                             return Ok(());
                         }
                     }
-                    if Instant::now() < deadline {
+                    last_step = "post_apply_verify";
+                    if hw.now() < deadline {
                         let _ = hw.sudo_ping();
                     }
                     continue;
                 } else {
                     last_rc = Some(rc);
+                    last_step = "sdc_err";
                 }
+            } else {
+                last_step = "plan_incomplete";
             }
             let _ = hw.sudo_ping();
             hw.sleep(Duration::from_millis(120));
@@ -1280,30 +1361,55 @@ impl VirtualDisplayManager {
         settle: bool,
     ) -> Result<bool> {
         let hw = &*self.inner.hw;
+        let started = hw.now();
         let mut applied = false;
         let mut last_rc = None;
+        let mut last_fail: &'static str = "none";
+        let mut last_step: &'static str = "none";
+        let mut last_active_len = 0usize;
         let samples = if settle { 3 } else { 1 };
         loop {
             for n in 1..=samples {
                 let (active, mut modes) = hw.query_config(QDC_ONLY_ACTIVE_PATHS)?;
-                if removed_keys.iter().any(|&k| active.iter().any(|p| same_logical_target(p, k)))
-                    || !managed_sources_distinct(&active, desired_keys)
-                    || physical.is_some_and(|s| {
-                        !physical_layout_matches(s, &active, &modes)
-                            || place_extended_sources(&active, &mut modes, desired_keys)
-                    })
-                {
+                last_active_len = active.len();
+                let failed = if removed_keys.iter().any(|&k| active.iter().any(|p| same_logical_target(p, k))) {
+                    Some("removed_present")
+                } else if !managed_sources_distinct(&active, desired_keys) {
+                    Some("sources_distinct")
+                } else if physical.is_some_and(|s| !physical_layout_matches(s, &active, &modes)) {
+                    Some("physical_layout")
+                } else if physical.is_some_and(|_| place_extended_sources(&active, &mut modes, desired_keys)) {
+                    Some("extended_pos")
+                } else {
+                    None
+                };
+                if let Some(pred) = failed {
+                    last_fail = pred;
                     break;
                 }
                 if n == samples {
                     return Ok(applied);
                 }
-                if Instant::now() >= deadline {
+                if hw.now() >= deadline {
+                    log!(
+                        "vdisplay: ccd_timeout fn=apply_normal_ccd pred=settle_timeout step={last_step} last_rc={last_rc:?} elapsed_ms={} desktop={} active={} desired={}",
+                        hw.now().saturating_duration_since(started).as_millis(),
+                        hw.desktop_status(),
+                        last_active_len,
+                        desired_keys.len(),
+                    );
                     bail!("校准后未能确认显示布局稳定");
                 }
                 hw.sleep(Duration::from_millis(75));
             }
-            if Instant::now() >= deadline {
+            if hw.now() >= deadline {
+                log!(
+                    "vdisplay: ccd_timeout fn=apply_normal_ccd pred={last_fail} step={last_step} last_rc={last_rc:?} elapsed_ms={} desktop={} active={} desired={}",
+                    hw.now().saturating_duration_since(started).as_millis(),
+                    hw.desktop_status(),
+                    last_active_len,
+                    desired_keys.len(),
+                );
                 match last_rc {
                     Some(rc) => bail!("设置显示拓扑失败：SetDisplayConfig 返回 {rc}"),
                     None => bail!("未能确认原物理屏布局及虚拟屏独立显示源"),
@@ -1316,6 +1422,7 @@ impl VirtualDisplayManager {
             if physical.is_some_and(|snap| {
                 append_snapshot_paths(snap, &all, &mut plan, &mut modes, |_| false, true).1
             }) {
+                last_step = "snapshot_missing";
                 hw.sleep(Duration::from_millis(120));
                 continue;
             }
@@ -1349,7 +1456,15 @@ impl VirtualDisplayManager {
                 let allow_reset = physical.is_none_or(|s| s.paths.is_empty());
                 let rc = submit_ccd_plan(hw, &mut plan, &mut modes, uses_modes, allow_reset);
                 applied |= rc == ERROR_SUCCESS.0 as i32;
-                last_rc = (rc != ERROR_SUCCESS.0 as i32).then_some(rc);
+                if rc != ERROR_SUCCESS.0 as i32 {
+                    last_rc = Some(rc);
+                    last_step = "sdc_err";
+                } else {
+                    last_rc = None;
+                    last_step = "applied";
+                }
+            } else {
+                last_step = "desired_missing";
             }
             hw.sleep(Duration::from_millis(120));
         }
@@ -1363,7 +1478,8 @@ impl VirtualDisplayManager {
         timeout: Duration,
     ) -> Result<()> {
         let hw = &*self.inner.hw;
-        let deadline = Instant::now() + timeout;
+        let started = hw.now();
+        let deadline = started + timeout;
         let mut last_rc = None;
         loop {
             let (all, current_modes) = hw.query_config(QDC_ALL_PATHS)?;
@@ -1376,7 +1492,7 @@ impl VirtualDisplayManager {
                 hw, desired_keys, &all, &current_modes, &mut plan, &mut modes, &mut HashMap::new(),
             );
 
-            if !missing && !plan.is_empty() {
+            let last_fail = if !missing && !plan.is_empty() {
                 // Returning the physical primary to (0,0) displaces its virtual stand-in.
                 if snap_expected {
                     place_extended_sources(&plan, &mut modes, desired_keys);
@@ -1387,11 +1503,24 @@ impl VirtualDisplayManager {
                     return Ok(());
                 }
                 last_rc = Some(rc);
+                "sdc_err"
             } else if plan.is_empty() && desired_keys.is_empty() && !snap_expected {
                 return Ok(());
-            }
+            } else if missing {
+                "desired_missing"
+            } else {
+                "plan_empty"
+            };
 
-            if Instant::now() >= deadline {
+            if hw.now() >= deadline {
+                let active_len = all.iter().filter(|p| p.flags & DISPLAYCONFIG_PATH_ACTIVE != 0).count();
+                log!(
+                    "vdisplay: ccd_timeout fn=restore_non_privacy_ccd pred={last_fail} last_rc={last_rc:?} elapsed_ms={} desktop={} active={} desired={}",
+                    hw.now().saturating_duration_since(started).as_millis(),
+                    hw.desktop_status(),
+                    active_len,
+                    desired_keys.len(),
+                );
                 match last_rc {
                     Some(rc) => bail!("退出隐私屏恢复显示拓扑失败：SetDisplayConfig 返回 {rc}"),
                     None => bail!("退出隐私屏未能恢复显示拓扑"),
@@ -1411,7 +1540,7 @@ impl VirtualDisplayManager {
     ) -> Result<()> {
         self.calibrate_all_virtuals(desired, live);
         if physical.is_some() {
-            let deadline = Instant::now() + Duration::from_millis(2500);
+            let deadline = self.inner.hw.now() + Duration::from_millis(2500);
             // A repair can reset virtual modes, so verify the layout after the last mode write.
             while self.apply_normal_ccd(keys, removed, physical, deadline, true)? {
                 self.calibrate_all_virtuals(desired, live);
@@ -1525,7 +1654,7 @@ impl VirtualDisplayManager {
         peer_name: &str,
         fallback_spec: DesiredSpec,
     ) -> Result<Option<String>> {
-        self.set_physical_privacy_with_restore(on, peer_id, peer_name, fallback_spec, &[])
+        self.set_physical_privacy_with_restore(on, peer_id, peer_name, fallback_spec, &[], None)
     }
 
     pub fn set_physical_privacy_with_restore(
@@ -1535,9 +1664,13 @@ impl VirtualDisplayManager {
         peer_name: &str,
         fallback_spec: DesiredSpec,
         restore: &[crate::proto::VdisplaySpec],
+        cancel: Option<&AtomicBool>,
     ) -> Result<Option<String>> {
         let _op = self.inner.op_lock.lock().unwrap();
         if on {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                bail!("已取消开启物理隐私屏");
+            }
             let (width, height, hz) =
                 validate_spec(fallback_spec.width, fallback_spec.height, fallback_spec.hz)?;
             let spec = DesiredSpec { width, height, hz, dpi_percent: fallback_spec.dpi_percent };
@@ -1624,7 +1757,7 @@ impl VirtualDisplayManager {
                     expires_at: None,
                 });
             }
-            self.apply_locked(next)?;
+            self.apply_locked_cancelable(next, cancel)?;
             let primary_id = self
                 .inner
                 .state

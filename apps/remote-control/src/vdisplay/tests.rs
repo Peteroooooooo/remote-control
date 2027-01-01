@@ -442,6 +442,11 @@ mod property_tests {
         handoff: Option<(bool, DisplayModeInfo, u16)>,
         primary_scales: Vec<u16>,
         max_virtual_dpi: u16,
+        db_restore_calls: u32,
+        db_restore_succeeds: bool,
+        wake_physical_and_fail_reisolate_on_mode: bool,
+        cancel_on_sleep: Option<Arc<AtomicBool>>,
+        now: Instant,
     }
 
     pub(super) struct FakeHw {
@@ -528,6 +533,11 @@ mod property_tests {
                     handoff: None,
                     primary_scales: Vec::new(),
                     max_virtual_dpi: u16::MAX,
+                    db_restore_calls: 0,
+                    db_restore_succeeds: false,
+                    wake_physical_and_fail_reisolate_on_mode: false,
+                    cancel_on_sleep: None,
+                    now: Instant::now(),
                 }),
                 elevated: AtomicBool::new(true),
                 wddm3_next: AtomicBool::new(false),
@@ -810,6 +820,25 @@ mod property_tests {
             st.primary_scales.extend(scales);
             0
         }
+        fn restore_database_current(&self) -> i32 {
+            let mut st = self.st.lock().unwrap();
+            st.db_restore_calls += 1;
+            if st.desktop_locked {
+                return 5;
+            }
+            if st.db_restore_succeeds {
+                for t in &mut st.targets {
+                    if !t.is_virtual && t.base_target_id == 100 {
+                        t.active = true;
+                    }
+                }
+                return 0;
+            }
+            31
+        }
+        fn now(&self) -> Instant {
+            self.st.lock().unwrap().now
+        }
         fn source_device_name(&self, path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
             let st = self.st.lock().unwrap();
             let t = st.targets.iter().find(|t| {
@@ -851,6 +880,7 @@ mod property_tests {
             t.mode = DisplayModeInfo { width: w, height: h, hz };
             let virtual_source = t.is_virtual.then_some((t.luid, t.source_id));
             if let Some((adapter, id)) = virtual_source && st.primary_fault == Some(PrimaryFault::ClonedOnMode) {
+                st.targets[0].active = true;
                 st.targets[0].luid = adapter;
                 st.targets[0].source_id = id;
                 st.primary_fault = None;
@@ -858,6 +888,11 @@ mod property_tests {
             if virtual_source.is_some() && st.primary_fault == Some(PrimaryFault::LostAfterCalibration) {
                 assert!(st.targets[0].active, "physical was already lost before calibration");
                 st.primary_fault = Some(PrimaryFault::AfterCleanRead);
+            }
+            if virtual_source.is_some() && st.wake_physical_and_fail_reisolate_on_mode {
+                st.targets[0].active = true;
+                st.force_sdc_rc = Some(31);
+                st.wake_physical_and_fail_reisolate_on_mode = false;
             }
             Ok(())
         }
@@ -894,7 +929,13 @@ mod property_tests {
             }
             self.query_dpi(path.source_adapter_luid, path.source_id).ok_or_else(|| anyhow::anyhow!("fake source unavailable"))
         }
-        fn sleep(&self, _d: Duration) {}
+        fn sleep(&self, d: Duration) {
+            let mut st = self.st.lock().unwrap();
+            st.now += d;
+            if let Some(flag) = st.cancel_on_sleep.clone() {
+                flag.store(true, Ordering::Release);
+            }
+        }
     }
 
     pub(super) fn make_fake_manager(hw: Arc<FakeHw>, name: &str) -> (VirtualDisplayManager, PathBuf) {
@@ -1284,7 +1325,7 @@ mod property_tests {
         }
         let (mgr, dir) = make_fake_manager(hw.clone(), "exit_clone_alias");
         let spec = crate::proto::VdisplaySpec { width: 1920, height: 1080, hz: 60, dpi_percent: 100 };
-        mgr.set_physical_privacy_with_restore(true, "p1", "P1", DesiredSpec::default(), &[spec]).unwrap();
+        mgr.set_physical_privacy_with_restore(true, "p1", "P1", DesiredSpec::default(), &[spec], None).unwrap();
         {
             let mut st = hw.st.lock().unwrap();
             st.unavailable_targets.push(100);
@@ -1533,7 +1574,7 @@ mod property_tests {
             crate::proto::VdisplaySpec { width: 1600, height: 900, hz: 60, dpi_percent: 100 },
         ];
         let primary_id = mgr
-            .set_physical_privacy_with_restore(true, "p1", "P1", DesiredSpec::default(), &specs)
+            .set_physical_privacy_with_restore(true, "p1", "P1", DesiredSpec::default(), &specs, None)
             .unwrap()
             .unwrap();
         let list = mgr.list();
@@ -1571,7 +1612,7 @@ mod property_tests {
             crate::proto::VdisplaySpec { width: 1920, height: 1080, hz: 60, dpi_percent: 100 },
             crate::proto::VdisplaySpec { width: 1600, height: 900, hz: 60, dpi_percent: 100 },
         ];
-        mgr.set_physical_privacy_with_restore(true, "p1", "P1", DesiredSpec::default(), &specs)
+        mgr.set_physical_privacy_with_restore(true, "p1", "P1", DesiredSpec::default(), &specs, None)
             .unwrap();
         assert!(mgr.is_physical_privacy_active());
 
@@ -1832,19 +1873,23 @@ mod property_tests {
     }
 
     #[test]
-    fn privacy_dpi_calibrates_secondary_before_primary_handoff() {
+    fn privacy_dpi_inherits_physical_primary_scale_in_single_phase() {
         let hw = FakeHw::new_with_physicals(false);
         hw.st.lock().unwrap().targets[0].dpi = 150;
         let (mgr, dir) = make_fake_manager(hw.clone(), "dpi_handoff");
         let spec = DesiredSpec { width: 2560, height: 1600, hz: 120, dpi_percent: 100 };
         mgr.set_physical_privacy(true, "p", "P", spec).unwrap();
-        assert_eq!(hw.st.lock().unwrap().handoff, Some((true, DisplayModeInfo { width: 2560, height: 1600, hz: 120 }, 150)));
-        assert_eq!(mgr.list()[0].dpi_percent, 150);
+        assert!(
+            hw.st.lock().unwrap().handoff.is_some_and(|(pre_active, _, _)| !pre_active),
+            "single-phase privacy entry must isolate directly without pre-activating virtual alongside physical"
+        );
+        let v = &mgr.list()[0];
+        assert_eq!((v.width, v.height, v.hz, v.dpi_percent), (2560, 1600, 120, 150));
         mgr.set_physical_privacy(false, "p", "P", spec).unwrap();
         let st = hw.st.lock().unwrap();
         assert!(st.targets[0].active && st.targets[0].position == (0, 0));
         assert_eq!(st.targets[0].dpi, 150);
-        assert!(!st.primary_scales.is_empty() && st.primary_scales.iter().all(|&n| n == 150), "{:?}", st.primary_scales);
+        assert!(st.primary_scales.contains(&150), "{:?}", st.primary_scales);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1926,11 +1971,15 @@ mod property_tests {
         let hw = FakeHw::new_with_physicals(false);
         let (mgr, dir) = make_fake_manager(hw.clone(), "dpi_late_clone");
         hw.st.lock().unwrap().primary_fault = Some(PrimaryFault::ClonedOnMode);
-        assert!(mgr.set_physical_privacy(true, "p", "P", DesiredSpec::default()).is_err());
+        mgr.set_physical_privacy(true, "p", "P", DesiredSpec::default()).unwrap();
         let st = hw.st.lock().unwrap();
-        assert!(st.targets[0].active && st.targets[0].dpi == 125);
-        assert!(st.targets.iter().all(|t| !t.is_virtual));
-        assert!(!mgr.is_physical_privacy_active());
+        assert!(!st.targets[0].active && st.targets[0].dpi == 125);
+        assert_eq!(
+            st.targets.iter().find(|t| t.is_virtual).unwrap().dpi,
+            100,
+            "must not write DPI while virtual shares a source with an active physical display"
+        );
+        assert!(mgr.is_physical_privacy_active());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1994,32 +2043,183 @@ mod property_tests {
     }
 
     #[test]
-    fn privacy_activates_inactive_virtual_before_isolating() {
+    fn privacy_isolates_virtual_in_single_phase_without_preactivation() {
         let hw = FakeHw::new_with_physicals(false);
-        let (mgr, dir) = make_fake_manager(hw.clone(), "privacy_preactivate_before_isolate");
+        let (mgr, dir) = make_fake_manager(hw.clone(), "privacy_single_phase_isolate");
 
         mgr.set_physical_privacy(true, "p1", "P1", DesiredSpec::default()).unwrap();
         let slot0 = mgr.list().into_iter().find(|d| d.slot == 0).unwrap();
         let virt_tid = slot0.target_id & 0xFFFF;
 
         let plans = hw.st.lock().unwrap().sdc_target_plans.clone();
-        assert!(
-            plans.len() >= 2,
-            "expected normal activation before privacy isolation, got plans: {plans:?}"
-        );
-        assert!(
-            plans[0].contains(&100) && plans[0].contains(&virt_tid),
-            "first SetDisplayConfig must activate the new virtual alongside physical 100, got {:?}",
-            plans[0]
-        );
         assert_eq!(
-            plans.last().unwrap(),
-            &vec![virt_tid],
-            "final SetDisplayConfig must isolate only the virtual display"
+            plans,
+            vec![vec![virt_tid]],
+            "single-phase physical privacy entry must submit exactly one virtual-only SetDisplayConfig plan"
         );
         assert!(mgr.is_physical_privacy_active());
+        assert!(!hw.st.lock().unwrap().targets[0].active);
 
         mgr.shutdown(false);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_phase_privacy_entry_succeeds_when_physical_is_unavailable_or_drifting() {
+        for drifting in [false, true] {
+            let hw = FakeHw::new_with_physicals(drifting);
+            {
+                let mut st = hw.st.lock().unwrap();
+                if drifting {
+                    st.primary_fault = Some(PrimaryFault::MovedOnAdd);
+                } else {
+                    st.unavailable_targets.push(100);
+                }
+            }
+            let (mgr, dir) = make_fake_manager(hw.clone(), &format!("privacy_phys_drift_{drifting}"));
+            mgr.set_physical_privacy(true, "p1", "P1", DesiredSpec::default()).unwrap();
+            assert!(mgr.is_physical_privacy_active());
+            let slot0 = mgr.list().into_iter().find(|d| d.slot == 0).unwrap();
+            let virt_tid = slot0.target_id & 0xFFFF;
+            let st = hw.st.lock().unwrap();
+            assert!(st.targets.iter().all(|t| t.is_virtual || !t.active));
+            assert!(st.sdc_target_plans.iter().all(|p| p == &vec![virt_tid]));
+            drop(st);
+            mgr.shutdown(false);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn post_calibration_reisolation_failure_returns_topology_uncertain_error() {
+        let hw = FakeHw::new_with_physicals(false);
+        hw.st.lock().unwrap().wake_physical_and_fail_reisolate_on_mode = true;
+        let (mgr, dir) = make_fake_manager(hw.clone(), "privacy_step45_fail");
+
+        let err = mgr.set_physical_privacy(true, "p1", "P1", DesiredSpec::default()).unwrap_err();
+        assert!(
+            VirtualDisplayManager::is_topology_uncertain(&err),
+            "Step 4.5 re-isolation failure must carry TopologyUncertain: {err:#}"
+        );
+        assert!(mgr.is_physical_privacy_active());
+        assert!(mgr.inner.state.lock().unwrap().desired.physical_snapshot.is_some());
+
+        hw.st.lock().unwrap().force_sdc_rc = None;
+        mgr.set_physical_privacy(false, "p1", "P1", DesiredSpec::default()).unwrap();
+        assert!(!mgr.is_physical_privacy_active());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn privacy_exit_tries_database_restore_when_no_virtuals_remain() {
+        for db_ok in [true, false] {
+            let hw = FakeHw::new_with_physicals(false);
+            hw.st.lock().unwrap().db_restore_succeeds = db_ok;
+            let (mgr, dir) = make_fake_manager(hw.clone(), &format!("privacy_exit_db_{db_ok}"));
+
+            mgr.set_physical_privacy(true, "p1", "P1", DesiredSpec::default()).unwrap();
+            hw.st.lock().unwrap().sdc_target_plans.clear();
+            hw.st.lock().unwrap().db_restore_calls = 0;
+
+            mgr.set_physical_privacy(false, "p1", "P1", DesiredSpec::default()).unwrap();
+            let st = hw.st.lock().unwrap();
+            assert_eq!(st.db_restore_calls, 1, "must attempt SDC_USE_DATABASE_CURRENT once");
+            assert!(st.targets[0].active, "physical monitor must be active after exit");
+            if db_ok {
+                assert!(
+                    st.sdc_target_plans.is_empty(),
+                    "must not fall back to snapshot restore when database restore succeeded"
+                );
+            } else {
+                assert!(
+                    !st.sdc_target_plans.is_empty(),
+                    "must fall back to snapshot restore when database restore failed"
+                );
+            }
+            drop(st);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn privacy_error_contract_distinguishes_clean_pre_write_from_post_write_and_rollback_failure() {
+        // 1. Clean pre-write failure: NOT TopologyUncertain.
+        let hw = FakeHw::new_with_physicals(false);
+        hw.st.lock().unwrap().force_sdc_rc = Some(31);
+        let (mgr, dir) = make_fake_manager(hw.clone(), "privacy_err_prewrite");
+        let err = mgr.set_physical_privacy(true, "p1", "P1", DesiredSpec::default()).unwrap_err();
+        assert!(!VirtualDisplayManager::is_topology_uncertain(&err), "clean pre-write failure must not be uncertain: {err:#}");
+        assert!(!mgr.is_physical_privacy_active());
+        assert_eq!(hw.st.lock().unwrap().sudo_remove_calls.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. Post-write verify failure: IS TopologyUncertain.
+        let hw2 = FakeHw::new_with_physicals(true);
+        hw2.st.lock().unwrap().fail_verify_privacy_after_apply = true;
+        let (mgr2, dir2) = make_fake_manager(hw2.clone(), "privacy_err_postwrite");
+        let err2 = mgr2.set_physical_privacy(true, "p1", "P1", DesiredSpec::default()).unwrap_err();
+        assert!(VirtualDisplayManager::is_topology_uncertain(&err2), "post-write failure must be uncertain: {err2:#}");
+        assert!(mgr2.is_physical_privacy_active());
+        let _ = std::fs::remove_dir_all(&dir2);
+
+        // 3. Pre-write failure + rollback failure: IS TopologyUncertain (via RollbackFailed).
+        let hw3 = FakeHw::new_with_physicals(false);
+        {
+            let mut st = hw3.st.lock().unwrap();
+            st.force_sdc_rc = Some(31);
+            st.fail_sudo_remove = true;
+        }
+        let (mgr3, dir3) = make_fake_manager(hw3.clone(), "privacy_err_rollback");
+        let err3 = mgr3.set_physical_privacy(true, "p1", "P1", DesiredSpec::default()).unwrap_err();
+        assert!(VirtualDisplayManager::is_topology_uncertain(&err3), "rollback failure must be uncertain: {err3:#}");
+        let _ = std::fs::remove_dir_all(&dir3);
+    }
+
+    #[test]
+    fn cancel_flag_aborts_privacy_wait_loop_promptly_with_clean_rollback() {
+        let hw = FakeHw::new_with_physicals(false);
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut st = hw.st.lock().unwrap();
+            st.force_sdc_rc = Some(31);
+            st.cancel_on_sleep = Some(cancel.clone());
+        }
+        let (mgr, dir) = make_fake_manager(hw.clone(), "privacy_cancel_wait");
+
+        let started = Instant::now();
+        let err = mgr
+            .set_physical_privacy_with_restore(
+                true, "p1", "P1", DesiredSpec::default(), &[], Some(&cancel),
+            )
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2), "cancel must abort promptly");
+        assert!(!VirtualDisplayManager::is_topology_uncertain(&err), "clean cancel before write must not be uncertain: {err:#}");
+        assert!(!mgr.is_physical_privacy_active());
+        assert_eq!(hw.st.lock().unwrap().sudo_remove_calls.len(), 1, "newly added virtual must be rolled back");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Post-write cancel (after SetDisplayConfig succeeded, during settle loop):
+        // must abort promptly, fail-close with TopologyUncertain, and retain physical_privacy=true.
+        let hw2 = FakeHw::new_with_physicals(true);
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        {
+            let mut st = hw2.st.lock().unwrap();
+            st.fail_verify_privacy_after_apply = true;
+            st.cancel_on_sleep = Some(cancel2.clone());
+        }
+        let (mgr2, dir2) = make_fake_manager(hw2.clone(), "privacy_cancel_post_write");
+        let started2 = Instant::now();
+        let err2 = mgr2
+            .set_physical_privacy_with_restore(
+                true, "p1", "P1", DesiredSpec::default(), &[], Some(&cancel2),
+            )
+            .unwrap_err();
+        assert!(started2.elapsed() < Duration::from_secs(2), "post-write cancel must abort promptly");
+        assert!(
+            VirtualDisplayManager::is_topology_uncertain(&err2),
+            "post-write cancel must carry TopologyUncertain: {err2:#}"
+        );
+        assert!(mgr2.is_physical_privacy_active());
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }
