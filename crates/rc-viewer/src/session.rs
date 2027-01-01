@@ -537,10 +537,14 @@ pub fn capture_failure_text(label: &str, reason: &[u8]) -> String {
 }
 
 fn close_reason_text(err: &ConnectionError) -> String {
-    close_reason_text_for(err, is_english())
+    close_reason_text_for(err, is_english(), None)
 }
 
-fn close_reason_text_for(err: &ConnectionError, en: bool) -> String {
+fn close_reason_text_with_privacy(err: &ConnectionError, privacy_error: Option<&str>) -> String {
+    close_reason_text_for(err, is_english(), privacy_error)
+}
+
+fn close_reason_text_for(err: &ConnectionError, en: bool, privacy_error: Option<&str>) -> String {
     let ConnectionError::ApplicationClosed(ac) = err else {
         return format!("{}: {err}", tr_for(en, "连接已中断", "Connection interrupted"));
     };
@@ -577,7 +581,13 @@ fn close_reason_text_for(err: &ConnectionError, en: bool) -> String {
         ),
         CLOSE_NO_DIRECT => tr_for(en, "未能建立直连或自建中转通道", "Couldn't connect directly or through a self-hosted relay."),
         CLOSE_DISCONNECTED => tr_for(en, "对方已主动断开连接", "The computer ended the connection."),
-        CLOSE_DISPLAY_UNAVAILABLE => tr_for(en, "目标显示器不可用", "The requested display is unavailable."),
+        CLOSE_DISPLAY_UNAVAILABLE => {
+            let base = tr_for(en, "目标显示器不可用", "The requested display is unavailable.");
+            if let Some(detail) = privacy_error.map(str::trim).filter(|s| !s.is_empty()) {
+                return format!("{base}: {}", detail.replace(['\r', '\n', '\t'], " "));
+            }
+            base
+        }
         CLOSE_CAPTURE_FAILED => return capture_failure_text(
             tr_for(en, "对方无法采集画面", "The computer couldn't capture the screen"), &ac.reason,
         ),
@@ -1740,6 +1750,7 @@ async fn run_session(
     let mut consent = false;
     let mut paused = false;
     let mut hint = HINT_NONE;
+    let mut privacy_error: Option<String> = None;
     let mut rejoin_since: Option<Instant> = None;
     let silence = tokio::time::sleep_until(last_heard + silence_limit(live, consent));
     tokio::pin!(silence);
@@ -1920,7 +1931,8 @@ async fn run_session(
                 native_audio_live.store(false, Ordering::Release);
                 if fail_pending_display(&initial_display) {
                     tasks.abort_all();
-                    let reason = conn.close_reason().as_ref().map(close_reason_text)
+                    let reason = conn.close_reason().as_ref()
+                        .map(|err| close_reason_text_with_privacy(err, privacy_error.as_deref()))
                         .unwrap_or_else(|| tr("所选显示器就绪前连接已中断", "The connection ended before the selected display was ready.").into());
                     conn.close(CLOSE_DISPLAY_UNAVAILABLE.into(), b"");
                     if !cancel.load(Ordering::Relaxed) {
@@ -2144,6 +2156,8 @@ async fn run_session(
                     tracing::info!("host notice: {message}");
                 }
                 Msg::PrivacyScreenState { on, error, allowed, physical } => {
+                    let trimmed = error.trim();
+                    privacy_error = (!trimmed.is_empty()).then(|| trimmed.to_owned());
                     cb.on_privacy_screen_state(token, on, &error, allowed, physical);
                 }
                 Msg::LockState { locked, can_unlock } => {
@@ -2270,6 +2284,7 @@ async fn run_session(
         live = false;
         consent = false;
         paused = false;
+        privacy_error = None;
         silence.as_mut().reset(last_heard + silence_limit(live, consent));
         // `Info` on the new connection says "connected" again (the host may
         // ask its user first).
@@ -2278,7 +2293,7 @@ async fn run_session(
 
     if !cancel.load(Ordering::Relaxed) {
         let reason = match conn.close_reason() {
-            Some(err) => close_reason_text(&err),
+            Some(err) => close_reason_text_with_privacy(&err, privacy_error.as_deref()),
             None => tr("连接已断开", "Disconnected.").into(),
         };
         cb.on_session_state(token, "disconnected", &reason);
@@ -2723,7 +2738,7 @@ mod tests {
             error_code: raw.try_into().unwrap(), reason: bytes::Bytes::new(),
         });
         assert_eq!(classify_close(Some(&unknown)), End(Some(raw)));
-        assert!(close_reason_text_for(&unknown, true).contains(&raw.to_string()));
+        assert!(close_reason_text_for(&unknown, true, None).contains(&raw.to_string()));
     }
 
     /// 16 px wide image (one 2-byte mask row each) with the AND bits of `and_row` on every row.
@@ -2824,24 +2839,43 @@ mod tests {
             (false, ["黑屏遮罩", "意外退出", "连接已结束"]),
             (true, ["black-screen overlay", "exited unexpectedly", "Session ended"]),
         ] {
-            let text = close_reason_text_for(&interrupted, en);
+            let text = close_reason_text_for(&interrupted, en, None);
             for phrase in phrases { assert!(text.contains(phrase), "{text}"); }
         }
         let takeover = app_close(CLOSE_TAKEN_OVER);
-        assert_eq!(close_reason_text_for(&takeover, false), "已被另一台设备接管");
-        assert_eq!(close_reason_text_for(&takeover, true), "Taken over by another device.");
+        assert_eq!(close_reason_text_for(&takeover, false, None), "已被另一台设备接管");
+        assert_eq!(close_reason_text_for(&takeover, true, None), "Taken over by another device.");
         for (en, locked, capture, unknown) in [
             (false, "已锁屏", "无法采集画面", "暂时无法发送画面"),
             (true, "is locked", "capture the screen", "can't send video"),
         ] {
-            assert!(close_reason_text_for(&app_close(CLOSE_LOCKED), en).contains(locked));
-            assert!(close_reason_text_for(&failed, en).contains(capture));
-            assert!(close_reason_text_for(&failed, en).ends_with(": detail"));
-            assert!(close_reason_text_for(&app_close(9999), en).contains("code 9999"));
+            assert!(close_reason_text_for(&app_close(CLOSE_LOCKED), en, None).contains(locked));
+            assert!(close_reason_text_for(&failed, en, None).contains(capture));
+            assert!(close_reason_text_for(&failed, en, None).ends_with(": detail"));
+            assert!(close_reason_text_for(&app_close(9999), en, None).contains("code 9999"));
             assert_eq!(hint_text_for(HINT_NONE, en), "");
             assert!(hint_text_for(HINT_LOCKED, en).contains(locked));
             assert!(hint_text_for(HINT_RDP, en).contains("RDP"));
             assert!(hint_text_for(255, en).contains(unknown));
+        }
+    }
+
+    #[test]
+    fn close_display_unavailable_merges_privacy_error() {
+        let display = app_close(CLOSE_DISPLAY_UNAVAILABLE);
+        let denied = app_close(CLOSE_DENIED);
+        for en in [false, true] {
+            let base = close_reason_text_for(&display, en, None);
+            assert_eq!(
+                close_reason_text_for(&display, en, Some("  driver\nnot\tready  ")),
+                format!("{base}: driver not ready")
+            );
+            assert_eq!(close_reason_text_for(&display, en, Some("   ")), base);
+            assert_eq!(close_reason_text_for(&display, en, None), base);
+            assert_eq!(
+                close_reason_text_for(&denied, en, Some("driver not ready")),
+                close_reason_text_for(&denied, en, None)
+            );
         }
     }
 

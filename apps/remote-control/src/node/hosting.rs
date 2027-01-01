@@ -127,17 +127,41 @@ fn only_manual_primary_hello_requests_takeover() {
 }
 
 #[cfg(win_mac_desktop)]
-fn wake_on_admission(new_slot: bool, read_only: bool, caps: u8) -> bool {
-    new_slot && !read_only && caps & proto::CAN_DETACHED_DISPLAY == 0
+fn wake_on_admission(new_slot: bool, hello: &host::Hello, allow_privacy: bool) -> bool {
+    #[cfg(not(windows))]
+    let _ = allow_privacy;
+    #[cfg(windows)]
+    if allow_privacy && hello.vdisplay.auto_privacy && hello.vdisplay.prefer_physical {
+        return false;
+    }
+    new_slot && !hello.vdisplay.read_only && hello.caps & proto::CAN_DETACHED_DISPLAY == 0
 }
 
 #[cfg(all(test, win_mac_desktop))]
 #[test]
 fn wake_on_admission_is_only_for_a_new_interactive_primary() {
-    assert!(wake_on_admission(true, false, 0));
-    assert!(!wake_on_admission(false, false, 0));
-    assert!(!wake_on_admission(true, true, 0));
-    assert!(!wake_on_admission(true, false, proto::CAN_DETACHED_DISPLAY));
+    let mut hello = host::Hello {
+        caps: 0, quality: Default::default(), vdisplay: Default::default(),
+        restore_vdisplays: Vec::new(), private_grant: None,
+    };
+    assert!(wake_on_admission(true, &hello, false));
+    assert!(!wake_on_admission(false, &hello, false));
+    hello.vdisplay.read_only = true;
+    assert!(!wake_on_admission(true, &hello, false));
+    hello.vdisplay.read_only = false;
+    hello.caps = proto::CAN_DETACHED_DISPLAY;
+    assert!(!wake_on_admission(true, &hello, false));
+
+    hello.caps = 0;
+    hello.vdisplay.auto_privacy = true;
+    hello.vdisplay.prefer_physical = true;
+    assert!(wake_on_admission(true, &hello, false));
+    assert_eq!(wake_on_admission(true, &hello, true), !cfg!(windows));
+    hello.vdisplay.prefer_physical = false;
+    assert!(wake_on_admission(true, &hello, true));
+    hello.vdisplay.auto_privacy = false;
+    hello.vdisplay.prefer_physical = true;
+    assert!(wake_on_admission(true, &hello, true));
 }
 
 #[cfg(win_mac_desktop)]
@@ -269,7 +293,7 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection, expected_pe
     // Only an admitted desktop may wake a new slot. Registration (including
     // the revocation recheck) is complete and the node lock is released.
     #[cfg(win_mac_desktop)]
-    if wake_on_admission(new_slot, hello.vdisplay.read_only, hello.caps) {
+    if wake_on_admission(new_slot, &hello, allow_privacy) {
         #[cfg(windows)]
         crate::power::request_display();
         #[cfg(not(windows))]

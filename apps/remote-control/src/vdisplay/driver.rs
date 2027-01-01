@@ -1,11 +1,15 @@
-use std::{ffi::c_void, thread, time::Duration};
+use std::{
+    ffi::c_void,
+    thread,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail};
 use windows::{
     Win32::{
         Devices::Display::{
             DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, QUERY_DISPLAY_CONFIG_FLAGS,
-            SET_DISPLAY_CONFIG_FLAGS,
+            SDC_APPLY, SDC_USE_DATABASE_CURRENT, SET_DISPLAY_CONFIG_FLAGS,
         },
         Foundation::{ERROR_NOT_FOUND, HANDLE, LUID},
         System::IO::DeviceIoControl,
@@ -75,6 +79,13 @@ pub(super) trait VdisplayHw: Send + Sync {
         modes: Option<&[DISPLAYCONFIG_MODE_INFO]>,
         flags: SET_DISPLAY_CONFIG_FLAGS,
     ) -> i32;
+    fn restore_database_current(&self) -> i32;
+    fn desktop_status(&self) -> &'static str {
+        "n/a"
+    }
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
     fn source_device_name(&self, path: &DISPLAYCONFIG_PATH_INFO) -> Option<String>;
     fn target_device_path(&self, adapter: LUID, target: u32) -> Option<String>;
     fn query_mode(&self, device_name: &str) -> Option<DisplayModeInfo>;
@@ -124,6 +135,12 @@ impl VdisplayHw for RealHw {
     ) -> i32 {
         let _ = crate::desktop::follow();
         ccd::set_display_config(paths, modes, flags)
+    }
+    fn restore_database_current(&self) -> i32 {
+        self.set_display_config(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT)
+    }
+    fn desktop_status(&self) -> &'static str {
+        if crate::desktop::follow().is_ok() { "ok" } else { "err" }
     }
     fn source_device_name(&self, path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
         ccd::source_device_name(path)

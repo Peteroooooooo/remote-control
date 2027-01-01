@@ -686,3 +686,104 @@ fn overlay_exit_while_disconnect_is_pending_releases_dead_lease() {
         Some(ScheduledAction::OverlayExitLock { lease_id, console_session_id: Some(8) }));
     let _ = std::fs::remove_dir_all(key.parent().unwrap());
 }
+
+#[test]
+fn physical_attach_error_marks_topology_uncertain_only_on_post_write_or_rollback_failure() {
+    let key = temp_key_path("phys-uncertain-contract");
+    let ctrl = PrivacyController::new(key.clone(), false, None);
+
+    // 1. Clean pre-write attach failure: fail-closed (no overlay fallback), no rollback, NOT PhysicalTopologyUncertain.
+    let clean_rollbacks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let clean_rb = clean_rollbacks.clone();
+    let err_clean = ctrl
+        .enable_inner_with(
+            None, "owner-a", "A", None, true, PrivacyRequest::Manual, || {},
+            EnableDeps {
+                driver_state: Box::new(|| DriverState::Installed),
+                physical_healthy: Box::new(|| true),
+                attach_physical: Box::new(|_, _, _| bail!("pre-write CCD error")),
+                remove_physical: Box::new(move || {
+                    clean_rb.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+                start_overlay: Box::new(|_| panic!("must not fall back to overlay when driver is installed")),
+                start_staged_overlay: Box::new(|_| unreachable!()),
+                can_stage_overlay: Box::new(|| false),
+                desktop_shown: Box::new(|| true),
+                start_blocker: Box::new(|| Some(InputBlocker::noop())),
+                probe_console: Box::new(|| Some(1)),
+            },
+        )
+        .unwrap_err();
+    assert!(!err_clean.is::<PhysicalTopologyUncertain>(), "clean pre-write error must not attach PhysicalTopologyUncertain");
+    assert_eq!(clean_rollbacks.load(Ordering::SeqCst), 0);
+    assert!(!ctrl.is_active());
+
+    // 2. Post-write attach failure (tagged TopologyUncertain): MUST attempt remove_physical rollback and attach PhysicalTopologyUncertain.
+    let uncertain_rollbacks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let uncertain_rb = uncertain_rollbacks.clone();
+    let err_uncertain = ctrl
+        .enable_inner_with(
+            None, "owner-a", "A", None, true, PrivacyRequest::Manual, || {},
+            EnableDeps {
+                driver_state: Box::new(|| DriverState::Installed),
+                physical_healthy: Box::new(|| true),
+                attach_physical: Box::new(|_, _, _| Err(VirtualDisplayManager::tag_topology_uncertain(anyhow::anyhow!("post-write verify failed")))),
+                remove_physical: Box::new(move || {
+                    uncertain_rb.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+                start_overlay: Box::new(|_| panic!("must not fall back to overlay")),
+                start_staged_overlay: Box::new(|_| unreachable!()),
+                can_stage_overlay: Box::new(|| false),
+                desktop_shown: Box::new(|| true),
+                start_blocker: Box::new(|| Some(InputBlocker::noop())),
+                probe_console: Box::new(|| Some(1)),
+            },
+        )
+        .unwrap_err();
+    assert!(err_uncertain.is::<PhysicalTopologyUncertain>());
+    assert_eq!(uncertain_rollbacks.load(Ordering::SeqCst), 1, "uncertain physical attach must attempt rollback");
+
+    // 3. start_blocker() fails + remove_physical() succeeds: NOT PhysicalTopologyUncertain.
+    let err_blocker_clean = ctrl
+        .enable_inner_with(
+            None, "owner-a", "A", None, true, PrivacyRequest::Manual, || {},
+            EnableDeps {
+                driver_state: Box::new(|| DriverState::Installed),
+                physical_healthy: Box::new(|| true),
+                attach_physical: Box::new(|_, _, _| Ok(Some("priv-slot-0".into()))),
+                remove_physical: Box::new(|| Ok(())),
+                start_overlay: Box::new(|_| unreachable!()),
+                start_staged_overlay: Box::new(|_| unreachable!()),
+                can_stage_overlay: Box::new(|| false),
+                desktop_shown: Box::new(|| true),
+                start_blocker: Box::new(|| None),
+                probe_console: Box::new(|| Some(1)),
+            },
+        )
+        .unwrap_err();
+    assert!(!err_blocker_clean.is::<PhysicalTopologyUncertain>());
+
+    // 4. start_blocker() fails + remove_physical() fails: MUST attach PhysicalTopologyUncertain.
+    let err_blocker_rollback_fail = ctrl
+        .enable_inner_with(
+            None, "owner-a", "A", None, true, PrivacyRequest::Manual, || {},
+            EnableDeps {
+                driver_state: Box::new(|| DriverState::Installed),
+                physical_healthy: Box::new(|| true),
+                attach_physical: Box::new(|_, _, _| Ok(Some("priv-slot-0".into()))),
+                remove_physical: Box::new(|| bail!("restore failed")),
+                start_overlay: Box::new(|_| unreachable!()),
+                start_staged_overlay: Box::new(|_| unreachable!()),
+                can_stage_overlay: Box::new(|| false),
+                desktop_shown: Box::new(|| true),
+                start_blocker: Box::new(|| None),
+                probe_console: Box::new(|| Some(1)),
+            },
+        )
+        .unwrap_err();
+    assert!(err_blocker_rollback_fail.is::<PhysicalTopologyUncertain>());
+
+    let _ = std::fs::remove_dir_all(key.parent().unwrap());
+}

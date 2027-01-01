@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -427,28 +427,34 @@ impl PrivacyController {
         &self, peer_id: &str, peer_name: &str, preferred: Option<VdisplaySpec>,
         prefer_physical: bool, request: PrivacyRequest, close_detached: impl FnOnce(),
     ) -> Result<PrivacyEnableOutcome> {
-        self.enable_inner(None, peer_id, peer_name, preferred, prefer_physical, &[], request, close_detached)
+        self.enable_inner(
+            None, peer_id, peer_name, preferred, prefer_physical, &[], request, close_detached,
+            Arc::new(AtomicBool::new(false)),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn enable_for_session(
         &self, session_id: usize, peer_id: &str, peer_name: &str, preferred: Option<VdisplaySpec>,
         prefer_physical: bool, restore_vdisplays: &[VdisplaySpec], request: PrivacyRequest,
-        close_detached: impl FnOnce(),
+        close_detached: impl FnOnce(), cancel: Arc<AtomicBool>,
     ) -> Result<PrivacyEnableOutcome> {
-        self.enable_inner(Some(session_id), peer_id, peer_name, preferred, prefer_physical, restore_vdisplays, request, close_detached)
+        self.enable_inner(
+            Some(session_id), peer_id, peer_name, preferred, prefer_physical, restore_vdisplays,
+            request, close_detached, cancel,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn enable_inner(
         &self, session_id: Option<usize>, peer_id: &str, peer_name: &str, preferred: Option<VdisplaySpec>,
         prefer_physical: bool, restore_vdisplays: &[VdisplaySpec], request: PrivacyRequest,
-        close_detached: impl FnOnce(),
+        close_detached: impl FnOnce(), cancel: Arc<AtomicBool>,
     ) -> Result<PrivacyEnableOutcome> {
         let deps = EnableDeps {
             driver_state: Box::new(|| self.driver_state()),
             physical_healthy: Box::new(|| self.physical_display_healthy()),
-            attach_physical: Box::new(|pid, pname, s| {
+            attach_physical: Box::new(move |pid, pname, s| {
                 let Some(vd) = &self.inner.vdisplay else {
                     bail!("{}", tr("虚拟屏管理器不可用", "Virtual display manager unavailable"));
                 };
@@ -463,6 +469,7 @@ impl PrivacyController {
                         dpi_percent: s.dpi_percent,
                     },
                     restore_vdisplays,
+                    Some(&cancel),
                 )
             }),
             remove_physical: Box::new(|| self.disable_physical_topology()),
@@ -573,9 +580,20 @@ impl PrivacyController {
                 DriverState::Installed => {
                     close_detached();
                     let console_session_id = (deps.probe_console)();
-                    // Once topology mutation starts, never silently fall back to overlay on error.
-                    let display_id = (deps.attach_physical)(peer_id, peer_name, spec)
-                        .context(PhysicalTopologyUncertain)?;
+                    // Never fall back to overlay when SudoVDA is installed; only mark topology
+                    // uncertain when CCD writes or rollback failure left state unconfirmed.
+                    let display_id = match (deps.attach_physical)(peer_id, peer_name, spec) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            if VirtualDisplayManager::is_topology_uncertain(&e) {
+                                if let Err(rb) = (deps.remove_physical)() {
+                                    log!("privacy: rollback after uncertain physical attach failed: {rb:#}");
+                                }
+                                return Err(e.context(PhysicalTopologyUncertain));
+                            }
+                            return Err(e);
+                        }
+                    };
                     let Some(input_blocker) = (deps.start_blocker)() else {
                         if let Err(e) = (deps.remove_physical)() {
                             log!("privacy: rollback set_physical_privacy(false) failed: {e:#}");
@@ -591,6 +609,7 @@ impl PrivacyController {
                     return Ok(PrivacyEnableOutcome { lease_id, display_id, notice: String::new(), pending: false });
                 }
                 DriverState::NotInstalled => {
+                    crate::power::request_display();
                     fallback_notice = tr("未安装虚拟屏驱动，已自动使用黑屏遮罩", "Virtual display driver not installed; fell back to black-screen overlay").into();
                     log!("privacy: SudoVDA driver not installed before topology write; falling back to overlay");
                 }
@@ -1231,7 +1250,6 @@ impl PrivacyController {
 #[cfg(test)]
 mod pending_overlay_tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
 
     fn temp_key(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
