@@ -1445,7 +1445,7 @@ impl Panel {
             Self::Picture => tr("画面", "Picture"),
             Self::Sound => tr("声音", "Sound"),
             Self::Pull => tr("拉窗口到当前屏", "Move Window to This Display"),
-            Self::Passthrough => tr("快捷键透传", "Hotkey passthrough"),
+            Self::Passthrough => tr("本机快捷键", "Local hotkeys"),
         }
     }
 }
@@ -1907,21 +1907,17 @@ fn panel_rows(kind: Panel, window_baseline: Option<u64>) -> Vec<Row> {
             let active = configured && !ui_ctx().passthrough_paused.get();
             let input = window::input();
             let note = if !input {
-                tr("只读会话不能更改快捷键透传", "Read-only session cannot change passthrough")
+                tr("只读会话不能更改本机快捷键", "Read-only session cannot change local hotkeys")
             } else if !configured {
-                tr("尚未在设置中添加透传按键", "No passthrough keys configured yet")
+                tr("尚未在设置中添加本机快捷键", "No local hotkeys configured yet")
             } else if active {
-                tr("以下按键直接交由本机处理", "Listed keys pass directly to local OS")
+                tr("以下按键直接交由本机处理", "Listed keys are handled locally")
             } else {
                 tr("本次会话已暂停，按键照常发往远端", "Paused for this session; keys go to host")
             };
             let mut rows = vec![
                 Row::Option {
-                    title: if active {
-                        tr("关闭快捷键透传", "Turn Off Hotkey Passthrough").into()
-                    } else {
-                        tr("开启快捷键透传", "Turn On Hotkey Passthrough").into()
-                    },
+                    title: tr("启用本机快捷键", "Enable Local Hotkeys").into(),
                     subtitle: Some(note.into()),
                     icon: Some("keyboard"),
                     action: Action::TogglePassthrough,
@@ -1936,7 +1932,7 @@ fn panel_rows(kind: Panel, window_baseline: Option<u64>) -> Vec<Row> {
                     rows.push(Row::Note(key.label()));
                 }
             } else {
-                rows.push(Row::Note(tr("暂未添加透传快捷键", "No passthrough keys added").into()));
+                rows.push(Row::Note(tr("暂未添加本机快捷键", "No local hotkeys added").into()));
             }
             rows.push(Row::Separator);
             rows.push(Row::Note(tr("可在大厅「设置」中修改", "Configure in Lobby Settings").into()));

@@ -1145,13 +1145,54 @@ impl Injector {
         }
     }
 
+    fn release_held_modifiers(&mut self) -> (Vec<u16>, bool) {
+        const MODIFIER_SCANS: [u16; 8] = [0x1D, 0xE01D, 0x2A, 0x36, 0x38, 0xE038, 0xE05B, 0xE05C];
+        let mut released = Vec::new();
+        let mut inputs = Vec::new();
+        for scan in MODIFIER_SCANS {
+            if self.keys.contains(&scan) {
+                released.push(scan);
+                inputs.push(scan_key_input(scan, false, self.extra_info));
+            }
+        }
+        let magnify_ctrl = self.magnify_ctrl;
+        if magnify_ctrl {
+            self.magnify_ctrl = false;
+            if !self.keys.contains(&0x1D) {
+                inputs.push(scan_key_input(0x1D, false, self.extra_info));
+            }
+        }
+        if !inputs.is_empty() {
+            send(&inputs);
+        }
+        (released, magnify_ctrl)
+    }
+
+    fn restore_held_modifiers(&mut self, released: &[u16], magnify_ctrl: bool) {
+        let mut inputs = Vec::with_capacity(released.len() + usize::from(magnify_ctrl));
+        for &scan in released {
+            if self.keys.contains(&scan) {
+                inputs.push(scan_key_input(scan, true, self.extra_info));
+            }
+        }
+        if magnify_ctrl && !self.keys.contains(&0x1D) {
+            self.magnify_ctrl = true;
+            inputs.push(scan_key_input(0x1D, true, self.extra_info));
+        }
+        if !inputs.is_empty() {
+            send(&inputs);
+        }
+    }
+
     /// Injects arbitrary UTF-8 text via `KEYEVENTF_UNICODE` on the Default desktop,
     /// or hardware scan codes for ASCII on non-Default desktops (e.g. `Winlogon`).
     pub fn text(&mut self, text: &str) {
+        let (released, magnify_ctrl) = self.release_held_modifiers();
         if follow_desktop(true) {
             let caps_on = (current_lock_keys() & 1) != 0;
             let hkl = active_keyboard_layout();
             scancode_text_batches(text, caps_on, hkl, self.extra_info, |batch| { send(batch); });
+            self.restore_held_modifiers(&released, magnify_ctrl);
             return;
         }
         for (i, line) in text.split('\n').enumerate() {
@@ -1161,6 +1202,7 @@ impl Injector {
             }
             unicode_batches(line, self.extra_info, |batch| { send(batch); });
         }
+        self.restore_held_modifiers(&released, magnify_ctrl);
     }
 
     /// Types a lock-screen PIN or password using hardware scan codes with gentle pacing.

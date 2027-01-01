@@ -17,6 +17,10 @@ pub const MEET_ALPN: &[u8] = b"rc/meet/1";
 /// A one-shot viewer endpoint for a desktop connection requested over Meet.
 pub const REVERSE_DESKTOP_ALPN: &[u8] = b"rc/desktop-rev/1";
 
+/// Maximum UTF-8 byte length carried inline by `Msg::ClipText` (`long_str` `u16::MAX` limit).
+/// Larger text payloads fall back to `Msg::ClipOffer` + `STREAM_CLIPBOARD`.
+pub const MAX_CLIP_TEXT_BYTES: usize = u16::MAX as usize;
+
 /// Maximum number of unverified WAN hints in an optional Meet trailer.
 pub const MAX_MEET_WAN_CANDIDATES: usize = 4;
 const MEET_WAN_V1: &[u8; 3] = b"WA\x01";
@@ -826,6 +830,9 @@ pub enum Msg {
     ClipOffer { seq: u32, seen: u32, format: u8, bytes: u32 },
     /// Viewer -> host: enable or disable automatic clipboard sync for this session.
     SetClipboardSync { enabled: bool },
+    /// Either way: small UTF-8 plain text (<= `MAX_CLIP_TEXT_BYTES`) sent inline on the
+    /// control stream so it stays strictly FIFO with subsequent paste keystrokes.
+    ClipText { seq: u32, seen: u32, text: String },
     /// On the meet ALPN, from the one who connected: who I am, where I am
     /// reachable (my home relay), the token of the other side's connection
     /// code if I am redeeming one, a change to its place in my device
@@ -1260,6 +1267,7 @@ impl Msg {
             Msg::MouseDelta { .. } => 45,
             Msg::ClipOffer { .. } => 20,
             Msg::SetClipboardSync { .. } => 21,
+            Msg::ClipText { .. } => 22,
             Msg::MeetHi { .. } => 60,
             Msg::MeetWelcome { .. } => 61,
             Msg::MeetRefuse { .. } => 62,
@@ -1326,6 +1334,7 @@ impl Msg {
             Msg::Pen { .. } => 15,
             Msg::GamepadState(_) => 20,
             Msg::TouchFrame(frame) => 6 + frame.0.len() * 6,
+            Msg::ClipText { text, .. } => 15 + text.len(),
             _ => 5,
         };
         dst.reserve(reserve);
@@ -1483,6 +1492,9 @@ impl Msg {
             }
             Msg::SetClipboardSync { enabled } => {
                 w.u8(*enabled as u8);
+            }
+            Msg::ClipText { seq, seen, text } => {
+                w.u32(*seq).u32(*seen).long_str(text);
             }
             Msg::Monitors { list, current } => {
                 let list = &list[..list.len().min(255)];
@@ -1761,6 +1773,7 @@ impl Msg {
             45 => Msg::MouseDelta { dx: r.u16()? as i16, dy: r.u16()? as i16 },
             20 => Msg::ClipOffer { seq: r.u32()?, seen: r.u32()?, format: r.u8()?, bytes: r.u32()? },
             21 => Msg::SetClipboardSync { enabled: r.u8()? != 0 },
+            22 => Msg::ClipText { seq: r.u32()?, seen: r.u32()?, text: r.long_str()? },
             60 => {
                 let (name, home, event) = (r.str()?, r.long_str()?, r.u8()?);
                 let token = if r.u8()? != 0 { Some(r.take()?) } else { None };
@@ -2172,6 +2185,8 @@ mod tests {
             Msg::RelativeMouse { active: true },
             Msg::RelativeMouse { active: false },
             Msg::ClipOffer { seq: 9, seen: 4, format: 2, bytes: 1 << 24 },
+            Msg::ClipText { seq: 10, seen: 4, text: "语音输入 hello ✓".into() },
+            Msg::ClipText { seq: 11, seen: 4, text: "a".repeat(MAX_CLIP_TEXT_BYTES) },
             Msg::MeetHi { name: "书房".into(), home: "https://aps1-1.relay.n0.iroh.link./".into(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_DESKTOP, version: "1.0.4".into(), direct_wan_candidates: Vec::new() },
             Msg::MeetHi { name: "x".repeat(200), home: String::new(), token: Some([7; 8]), event: 2, platform: PLATFORM_ANDROID, form: FORM_TABLET, version: String::new(), direct_wan_candidates: Vec::new() },
             Msg::MeetHi { name: "y".into(), home: String::new(), token: None, event: 0, platform: PLATFORM_PC, form: FORM_UNKNOWN, version: String::new(), direct_wan_candidates: Vec::new() },

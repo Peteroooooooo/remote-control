@@ -58,6 +58,9 @@ struct UiInputState {
     ordinary_passthrough: HashSet<u16>,
     pending_surrogate: Option<u16>,
     ordinary_shortcuts: HashSet<u32>,
+    deferred_win: Option<u16>,
+    held_ctrl: u8,
+    held_shift: u8,
     /// Suppresses WM_CAPTURECHANGED when we call ReleaseCapture ourselves.
     releasing_capture: bool,
 }
@@ -109,7 +112,10 @@ pub(super) fn sync_lock_keys() {
         && !crate::toolbar::has_modal_popup()
     {
         let _ = win.input.lock_keys.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
-        let masked_out = crate::keymap::remapped_lock_mask(&crate::quality::current().keymap());
+        let mut masked_out = crate::keymap::remapped_lock_mask(&crate::quality::current().keymap());
+        if super::viewer_keyboard_prefs().local_passthrough.is_capslock_local_passthrough() {
+            masked_out |= 1;
+        }
         let valid = 0x07u8 & !masked_out;
         if valid != 0 {
             if let Some(s) = win.state.get() {
@@ -143,6 +149,9 @@ pub(super) fn clear_router() {
         ui.ordinary_passthrough.clear();
         ui.remap.clear();
         ui.pending_surrogate = None;
+        ui.deferred_win = None;
+        ui.held_ctrl = 0;
+        ui.held_shift = 0;
     };
 }
 
@@ -261,12 +270,27 @@ pub(super) fn remove_hook() {
         let mut ui = native_ctx.input.events.borrow_mut();
         ui.router.reset_shortcuts();
         ui.pending_surrogate = None;
+        ui.deferred_win = None;
         ui.hook.take()
     } {
         unsafe {
             let _ = UnhookWindowsHookEx(h);
         }
     }
+}
+
+pub(super) fn send_tsf_text(text: String) {
+    if text.is_empty()
+        || !active()
+        || crate::toolbar::wants_keyboard()
+        || crate::toolbar::has_popup()
+        || crate::toolbar::has_modal_popup()
+        || super::unlock_dialog::is_active()
+        || super::keymap_dialog::is_active()
+    {
+        return;
+    }
+    send(Msg::TextInput { text });
 }
 
 /// Input goes to the host again (a click on the picture).
@@ -281,6 +305,7 @@ pub(super) fn capture() {
         install_hook();
     }
     sync_lock_keys();
+    super::sync_tsf_active();
     log!("input captured");
     show_title(hwnd());
     refresh_cursor(pic);
@@ -309,6 +334,9 @@ pub(super) fn releasing_capture() -> bool {
 pub(super) fn release() {
     let win = crate::window::current_instance();
     let native_ctx = crate::window::ui_ctx();
+    if let Some(tsf) = native_ctx.tsf.borrow().as_ref() {
+        tsf.set_active(false);
+    }
     game_mouse::manual_release(true);
     if let Some(s) = win.state.get() {
         s.captured.store(false, Ordering::Relaxed);
@@ -326,6 +354,9 @@ pub(super) fn release() {
 /// Releases any keys currently held on the host (called when a local toolbar
 /// popup takes over keyboard routing so modifiers never stick remotely).
 pub fn release_remote_keys() {
+    if let Some(tsf) = crate::window::ui_ctx().tsf.borrow().as_ref() {
+        tsf.set_active(false);
+    }
     game_mouse::stop("toolbar popup");
     send(Msg::ReleaseAll);
     clear_router();
@@ -361,16 +392,37 @@ pub(super) fn set_focused(on: bool) {
 }
 
 fn send_physical_key(scan: u16, down: bool) -> u8 {
-    let (dst, lock_mask) = crate::window::ui_ctx()
-        .input
-        .events
-        .borrow_mut()
-        .remap
-        .key_event(scan, down, || {
+    let (dst, lock_mask, wait_paste) = {
+        let ctx = crate::window::ui_ctx();
+        let mut ui = ctx.input.events.borrow_mut();
+        let (dst, lock_mask) = ui.remap.key_event(scan, down, || {
             let q = crate::quality::current();
             // The Mac host already maps the wire Ctrl scan to Command by default.
             (q.keymap(), q.show_swap_ctrl_cmd() && !q.effective_swap_ctrl_cmd())
         });
+        let wait_paste = dst.is_some_and(|s| {
+            match s {
+                0x1D => {
+                    if down { ui.held_ctrl |= 1; } else { ui.held_ctrl &= !1; }
+                }
+                0xE01D => {
+                    if down { ui.held_ctrl |= 2; } else { ui.held_ctrl &= !2; }
+                }
+                0x2A => {
+                    if down { ui.held_shift |= 1; } else { ui.held_shift &= !1; }
+                }
+                0x36 => {
+                    if down { ui.held_shift |= 2; } else { ui.held_shift &= !2; }
+                }
+                _ => {}
+            }
+            down && ((s == 0x2F && ui.held_ctrl != 0) || (s == 0xE052 && ui.held_shift != 0))
+        });
+        (dst, lock_mask, wait_paste)
+    };
+    if wait_paste {
+        super::wait_clipboard_paste_fence();
+    }
     if let Some(scan) = dst {
         send(Msg::Key { scan, down });
     }
@@ -391,6 +443,9 @@ fn release_sibling_keys() {
         ui.ordinary_remote.clear();
         ui.ordinary_passthrough.clear();
         ui.router.clear();
+        ui.deferred_win = None;
+        ui.held_ctrl = 0;
+        ui.held_shift = 0;
         ui.remap.drain_unique_dsts()
     };
     for scan in held_dsts { send(Msg::Key { scan, down: false }); }
@@ -418,6 +473,9 @@ pub(super) fn release_on_focus_loss() {
 pub(super) fn deactivate() {
     let win = crate::window::current_instance();
     let native_ctx = crate::window::ui_ctx();
+    if let Some(tsf) = native_ctx.tsf.borrow().as_ref() {
+        tsf.set_active(false);
+    }
     set_focused(false);
     release_on_focus_loss();
     game_mouse::hide_lock_notice();
@@ -646,8 +704,11 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
         Route::Local => {
             if ordinary_up { send_physical_key(scan, false); }
             if !release_mods.is_empty() {
+                let skipped_win = native_ctx.input.events.borrow_mut().deferred_win.take();
                 for &mod_scan in &release_mods {
-                    send_physical_key(mod_scan, false);
+                    if Some(mod_scan) != skipped_win {
+                        send_physical_key(mod_scan, false);
+                    }
                 }
                 replay_local_passthrough(&release_mods, kb.vkCode, scan);
                 return true;
@@ -655,7 +716,23 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
             false
         }
         Route::Remote { scan, down } => {
-            let masked_out = send_physical_key(scan, down);
+            if down && keys::is_win_vk(kb.vkCode) && prefs.local_passthrough.has_win_passthrough() {
+                let mut ui = native_ctx.input.events.borrow_mut();
+                if ui.deferred_win == Some(scan) {
+                    return true;
+                }
+                if ui.deferred_win.is_none() {
+                    ui.deferred_win = Some(scan);
+                    return true;
+                }
+            }
+            if let Some(win_scan) = native_ctx.input.events.borrow_mut().deferred_win.take() {
+                send_physical_key(win_scan, true);
+            }
+            let mut masked_out = send_physical_key(scan, down);
+            if prefs.local_passthrough.is_capslock_local_passthrough() {
+                masked_out |= 1;
+            }
             // Our own keyboard must see the lock toggle too, or refocusing would undo it.
             // The hook still forwards it here, in order before the next keypad key.
             let supported = win.local.lock_keys_supported.load(Ordering::Acquire) & !masked_out;
@@ -663,11 +740,13 @@ fn hook_key(kb: &KBDLLHOOKSTRUCT) -> bool {
         }
         Route::Drop => true,
         Route::Monitor(_) => {
+            native_ctx.input.events.borrow_mut().deferred_win = None;
             // The UI may write the selected display to disk; keep it out of the low-level hook.
             post_session_input(super::WM_APP_PICK_MONITOR, kb.vkCode as usize);
             true
         }
         Route::Shortcut(action) => {
+            native_ctx.input.events.borrow_mut().deferred_win = None;
             // Do not close a window, switch fullscreen or contact the tray inside the hook.
             if action == Action::Release && let Some(s) = win.state.get() {
                 s.captured.store(false, Ordering::Relaxed);
@@ -709,6 +788,13 @@ pub(super) fn skip_button_up(mask: &Cell<u8>, bit: u8, down: bool) -> bool {
     !down && was & bit != 0
 }
 
+pub(super) fn flush_deferred_win() {
+    let native_ctx = crate::window::ui_ctx();
+    if let Some(win_scan) = native_ctx.input.events.borrow_mut().deferred_win.take() {
+        send_physical_key(win_scan, true);
+    }
+}
+
 pub(super) fn button(pic: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
     let win = crate::window::current_instance();
     if !win.accepts_input() { return; }
@@ -737,6 +823,7 @@ pub(super) fn button(pic: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
     }
     if game_mouse::active() {
         if captured() {
+            flush_deferred_win();
             game_mouse::button(b, pressed);
         }
         return;
@@ -767,6 +854,7 @@ pub(super) fn button(pic: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
         }
     }
     if let Some(s) = win.state.get() {
+        flush_deferred_win();
         s.queue_pointer(pos, Some(Msg::MouseButton { button: b, down: pressed }));
     }
 }

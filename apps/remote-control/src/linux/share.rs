@@ -131,6 +131,17 @@ pub(super) struct Transfer {
     _heavy: Option<OwnedSemaphorePermit>,
 }
 
+impl Transfer {
+    pub(super) fn text(decision: Decision, text: String) -> Self {
+        Self { decision, content: IncomingClip::Text(text), _heavy: None }
+    }
+
+    #[cfg(test)]
+    pub(super) fn content(&self) -> &IncomingClip {
+        &self.content
+    }
+}
+
 /// QUIC delivers the offer and the uni stream independently. Never pair them
 /// by arrival order. A rejected or superseded copy cannot authorize a body.
 async fn permission(

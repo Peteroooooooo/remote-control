@@ -86,10 +86,11 @@ impl Content {
         }
     }
 
-    fn digest(&self) -> u64 {
+    fn text_digest(&self) -> Option<u64> {
+        let Content::Text(t) = self else { return None };
         let mut h = DefaultHasher::new();
-        self.hash(&mut h);
-        h.finish()
+        t.hash(&mut h);
+        Some(h.finish())
     }
 
     pub fn encode(&self) -> Result<(u8, Vec<u8>)> {
@@ -760,8 +761,11 @@ fn take_local_change<P>(now: isize, seen: &mut isize, pending_next: &mut Option<
 }
 
 fn should_forward_local(c: &Content, synced: &mut Option<u64>) -> bool {
-    let digest = c.digest();
-    if *synced == Some(digest) && !matches!(c, Content::Files(_)) { return false; }
+    let Some(digest) = c.text_digest() else {
+        *synced = None;
+        return true;
+    };
+    if *synced == Some(digest) { return false; }
     *synced = Some(digest);
     true
 }
@@ -852,7 +856,7 @@ impl Clipboard {
                                 Ok(count) => {
                                     *REMOTE_WRITE_COUNT.lock().unwrap() = Some(count);
                                     seen = count;
-                                    synced = Some(c.digest());
+                                    synced = c.text_digest();
                                 }
                                 Err(e) => log!("clipboard: {e:#}"),
                             }

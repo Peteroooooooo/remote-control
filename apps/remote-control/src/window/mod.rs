@@ -51,6 +51,7 @@ mod unlock_dialog;
 mod placement;
 mod proc;
 mod tab_host;
+mod tsf;
 
 #[allow(unused_imports)]
 pub(crate) use tab_host::{
@@ -680,6 +681,19 @@ fn open_existing_session_window(
             None,
         )?;
         win.picture.store(pic.0 as isize, Ordering::Relaxed);
+        *native_ctx.tsf.borrow_mut() = tsf::TsfHost::new(
+            pic,
+            Box::new(move |text| {
+                if tab_host::is_shared_ui_thread() {
+                    let owner = GetWindowLongPtrW(pic, GWLP_USERDATA);
+                    if let Some((ui, session)) = tab_host::lookup_by_ctx_ptr(owner) {
+                        with_ui_and_session(ui, session, || input::send_tsf_text(text));
+                    }
+                } else {
+                    input::send_tsf_text(text);
+                }
+            }),
+        );
         // File drops are enabled by the toolbar after it has the current transfer capabilities.
         // Coloured while still hidden, so the wrong frame tone never flashes.
         theme::viewer_frame(hwnd, crate::toolbar::caption_bg());
@@ -766,6 +780,7 @@ pub(crate) struct ViewerUiCtx {
     pub(crate) game: game_mouse::GameMouseUi,
     pub(crate) cursor: cursor_state::CursorUi,
     pub(crate) toolbar: crate::toolbar::ToolbarUi,
+    pub(crate) tsf: std::cell::RefCell<Option<tsf::TsfHost>>,
 }
 
 impl ViewerUiCtx {
@@ -780,7 +795,32 @@ impl ViewerUiCtx {
             game: game_mouse::GameMouseUi::new(),
             cursor: cursor_state::CursorUi::new(),
             toolbar: crate::toolbar::ToolbarUi::new(),
+            tsf: std::cell::RefCell::new(None),
         }
+    }
+}
+
+pub(crate) fn set_clipboard_fence(clip: crate::clipsync::ViewerClipboard) {
+    *current_instance().clipboard_fence.lock().unwrap() = Some(clip);
+}
+
+pub(super) fn wait_clipboard_paste_fence() {
+    let clip = current_instance().clipboard_fence.lock().unwrap().clone();
+    if let Some(clip) = clip {
+        clip.wait_clip_seq(Duration::from_millis(50));
+    }
+}
+
+pub(super) fn sync_tsf_active() {
+    let should_be_active = input::active()
+        && unsafe { GetFocus() } == picture()
+        && !crate::toolbar::wants_keyboard()
+        && !crate::toolbar::has_popup()
+        && !crate::toolbar::has_modal_popup()
+        && !unlock_dialog::is_active()
+        && !keymap_dialog::is_active();
+    if let Some(tsf) = ui_ctx().tsf.borrow().as_ref() {
+        tsf.set_active(should_be_active);
     }
 }
 
@@ -832,6 +872,7 @@ pub struct WindowInstance {
     pub(crate) host_window_id: AtomicU64,
     pub(crate) tab_visible: Arc<AtomicBool>,
     pub(crate) tab_clipboard: OnceLock<crate::clipsync::TabClipboard>,
+    clipboard_fence: Mutex<Option<crate::clipsync::ViewerClipboard>>,
     pub(crate) unlock: unlock_dialog::UnlockState,
     pub(crate) keymap: keymap_dialog::KeymapState,
     pub(crate) render_target: Mutex<Option<crate::view::decode::RenderTarget>>,
@@ -876,6 +917,7 @@ impl WindowInstance {
             host_window_id: AtomicU64::new(0),
             tab_visible: Arc::new(AtomicBool::new(true)),
             tab_clipboard: OnceLock::new(),
+            clipboard_fence: Mutex::new(None),
             unlock: unlock_dialog::UnlockState::new(),
             keymap: keymap_dialog::KeymapState::new(),
             render_target: Mutex::new(None),

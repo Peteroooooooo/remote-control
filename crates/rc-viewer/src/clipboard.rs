@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use iroh::endpoint::{Connection, RecvStream};
 pub use rc_proto::clipboard::{ClipOrder, decode_stream_header, encode_stream_header};
-use rc_proto::proto::Msg;
+use rc_proto::proto::{MAX_CLIP_TEXT_BYTES, Msg};
 use tokio::{sync::mpsc, task::AbortHandle};
 
 use crate::session::Callback;
@@ -69,11 +69,40 @@ impl ClipSession {
         self.order.lock().unwrap_or_else(|e| e.into_inner()).heard(seq);
     }
 
-    /// Announces and streams a local clipboard copy to the host.
-    /// Returns `true` only when `Msg::ClipOffer` is accepted by the local control queue.
+    /// Permanently retires a remote copy when clipboard sync is disabled.
+    pub fn skip_remote(&self, seq: u32) {
+        self.order.lock().unwrap_or_else(|e| e.into_inner()).skip_remote(seq);
+    }
+
+    /// Applies an incoming inline `Msg::ClipText` from the host.
+    pub fn on_text(&self, seq: u32, seen: u32, text: &str, cb: &Arc<dyn Callback>, token: u64) {
+        if text.is_empty() || text.len() > MAX_CLIP_TEXT_BYTES {
+            return;
+        }
+        let should_apply = self.order.lock().unwrap_or_else(|e| e.into_inner()).apply(seq, seen);
+        if should_apply {
+            cb.on_clipboard(token, FORMAT_TEXT, text.as_bytes());
+        }
+    }
+
+    /// Announces and sends a local clipboard copy to the host.
+    /// Small UTF-8 text (<= `MAX_CLIP_TEXT_BYTES`) goes inline via `Msg::ClipText`;
+    /// larger payloads use `Msg::ClipOffer` + `STREAM_CLIPBOARD`.
+    /// Returns `true` only when the control message is accepted by the local control queue.
     pub fn send_local(&self, format: u8, data: Vec<u8>) -> bool {
         if !validate_payload(format, data.len()) {
             return false;
+        }
+        if format == FORMAT_TEXT && data.len() <= MAX_CLIP_TEXT_BYTES {
+            let text = String::from_utf8(data)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            let (seq, seen) = self.order.lock().unwrap_or_else(|e| e.into_inner()).local_copy();
+            if self.ctrl_tx.send(Msg::ClipText { seq, seen, text }).is_err() {
+                self.order.lock().unwrap_or_else(|e| e.into_inner()).unsent();
+                return false;
+            }
+            self.abort_pending();
+            return true;
         }
         let Ok(bytes_len) = u32::try_from(data.len()) else {
             return false;

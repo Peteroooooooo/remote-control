@@ -32,17 +32,19 @@ pub struct ClipOrder {
     host: bool,
     local: u32,
     local_seen: u32,
+    prev_local_seen: u32,
     remote: u32,
     applied: u32,
 }
 
 impl ClipOrder {
     pub fn new(host: bool) -> Self {
-        Self { host, local: 0, local_seen: 0, remote: 0, applied: 0 }
+        Self { host, local: 0, local_seen: 0, prev_local_seen: 0, remote: 0, applied: 0 }
     }
 
     /// Numbers a new local copy and returns `(seq, seen)`.
     pub fn local_copy(&mut self) -> (u32, u32) {
+        self.prev_local_seen = self.local_seen;
         self.local = self.local.saturating_add(1);
         self.local_seen = self.remote;
         (self.local, self.local_seen)
@@ -50,7 +52,10 @@ impl ClipOrder {
 
     /// Rolls back the last numbered copy if it could not be offered.
     pub fn unsent(&mut self) {
-        self.local = self.local.saturating_sub(1);
+        if self.local > 0 {
+            self.local -= 1;
+            self.local_seen = self.prev_local_seen;
+        }
     }
 
     /// Records that the peer announced or started sending copy `seq`.
@@ -103,5 +108,20 @@ mod tests {
         assert!(!order.apply(4, 0));
         assert_eq!(order.local_copy(), (1, 4));
         assert!(order.apply(5, 1));
+    }
+
+    #[test]
+    fn unsent_restores_local_seen_so_in_flight_remote_copy_still_applies() {
+        let mut order = ClipOrder::new(false);
+        order.heard(5);
+        assert!(order.wanted(5));
+
+        assert_eq!(order.local_copy(), (1, 5));
+        assert!(!order.wanted(5));
+
+        order.unsent();
+        assert!(order.wanted(5));
+        assert!(order.apply(5, 0));
+        assert_eq!(order.local_copy(), (1, 5));
     }
 }

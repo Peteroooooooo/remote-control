@@ -314,6 +314,8 @@ fn system_menu(hwnd: HWND, x: i32, y: i32) {
 
 thread_local! {
     static RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RECORD_BARE_MOD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PENDING_BARE_MOD: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
     static RECORDED: std::cell::Cell<Option<(u8, u8)>> = const { std::cell::Cell::new(None) };
     static CONSUMED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static RECORD_HOOK: std::cell::Cell<Option<HHOOK>> = const { std::cell::Cell::new(None) };
@@ -381,11 +383,34 @@ unsafe extern "system" fn record_hook_proc(code: i32, wparam: WPARAM, lparam: LP
             let down = kb.flags.0 & LLKHF_UP.0 == 0;
             if let Some(slot) = modifier_slot(kb.vkCode) {
                 if down {
-                    HOOK_MODS.set(HOOK_MODS.get() | slot);
+                    let prev = HOOK_MODS.get();
+                    HOOK_MODS.set(prev | slot);
                     SWALLOWED_MODS.set(SWALLOWED_MODS.get() | slot);
+                    if prev == 0 {
+                        let vk = kb.vkCode as u8;
+                        if RECORD_BARE_MOD.get()
+                            && RECORDED.get().is_none()
+                            && crate::hotkeys::is_bare_passthrough_vk(vk)
+                        {
+                            PENDING_BARE_MOD.set(Some(vk));
+                        } else {
+                            PENDING_BARE_MOD.set(None);
+                        }
+                    } else if prev != slot {
+                        PENDING_BARE_MOD.set(None);
+                    }
                     return LRESULT(1);
                 }
                 HOOK_MODS.set(HOOK_MODS.get() & !slot);
+                if let Some(pending) = PENDING_BARE_MOD.take()
+                    && u32::from(pending) == kb.vkCode
+                    && RECORDED.get().is_none()
+                {
+                    RECORDED.set(Some((pending, 0)));
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
                 let swallowed = SWALLOWED_MODS.get();
                 if swallowed & slot != 0 {
                     SWALLOWED_MODS.set(swallowed & !slot);
@@ -400,6 +425,7 @@ unsafe extern "system" fn record_hook_proc(code: i32, wparam: WPARAM, lparam: LP
                 }
                 return unsafe { CallNextHookEx(None, code, wparam, lparam) };
             }
+            PENDING_BARE_MOD.set(None);
             if let Ok(vk) = u8::try_from(kb.vkCode) {
                 if RECORDED.get().is_none() {
                     let mods = hook_mods_to_hotkeys(HOOK_MODS.get());
@@ -416,9 +442,15 @@ unsafe extern "system" fn record_hook_proc(code: i32, wparam: WPARAM, lparam: LP
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
+pub(super) fn set_record_bare_mod(allow: bool) {
+    RECORD_BARE_MOD.set(allow);
+    PENDING_BARE_MOD.set(None);
+}
+
 pub(super) fn record_hotkey(enabled: bool) {
     RECORDING.set(enabled);
     RECORDED.set(None);
+    PENDING_BARE_MOD.set(None);
     if enabled {
         HOOK_MODS.set(seed_hook_mods());
         SWALLOWED_MODS.set(0);
@@ -431,6 +463,7 @@ pub(super) fn record_hotkey(enabled: bool) {
             RECORD_HOOK.set(Some(h));
         }
     } else {
+        RECORD_BARE_MOD.set(false);
         CONSUMED.set(None);
         HOOK_MODS.set(0);
         SWALLOWED_MODS.set(0);

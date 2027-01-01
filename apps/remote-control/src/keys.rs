@@ -105,6 +105,11 @@ const WIN: [u16; 2] = [0xE05B, 0xE05C];
 const VK_LEFT: u32 = 0x25;
 const VK_RIGHT: u32 = 0x27;
 
+#[allow(dead_code)] // Consumed by window/input.rs in wave 2.
+pub fn is_win_vk(vk: u32) -> bool {
+    matches!(vk, 0x5B | 0x5C)
+}
+
 /// Ctrl+Alt+Shift+Left / Right / 1..9: which of the host's displays to show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MonitorKey {
@@ -270,9 +275,16 @@ impl KeyRouter {
             if mods.ctrl && mods.alt && mods.shift && !mods.win && let Some(m) = monitor_key(vk) {
                 return Route::Monitor(m);
             }
-            if prefs.local_passthrough.contains(vk, mods.bits()) {
+            let bare_mod_match = prefs.local_passthrough.is_passthrough_bare_vk(vk)
+                && match vk {
+                    0xA2 | 0xA3 => !mods.alt && !mods.shift && !mods.win && !held(CTRL),
+                    0xA5 => !mods.ctrl && !mods.shift && !mods.win && !held(ALT),
+                    0xA1 => !mods.ctrl && !mods.alt && !mods.win && !held(SHIFT),
+                    _ => mods.bits() == 0,
+                };
+            if bare_mod_match || prefs.local_passthrough.contains(vk, mods.bits()) {
                 self.passthrough_down.insert(scan);
-                if mods.bits() != 0 {
+                if !bare_mod_match && mods.bits() != 0 {
                     for &m in CTRL.iter().chain(&ALT).chain(&SHIFT).chain(&WIN) {
                         if self.remote.remove(&m) {
                             self.passthrough_release.push(m);
@@ -600,6 +612,43 @@ mod tests {
         // Plain A (without Ctrl+Shift) still goes Remote.
         assert_eq!(r.route(b'A'.into(), 0x1E, true, NONE, with_lp), Route::Remote { scan: 0x1E, down: true });
         assert_eq!(r.route(b'A'.into(), 0x1E, false, NONE, with_lp), Route::Remote { scan: 0x1E, down: false });
+    }
+
+    #[test]
+    fn local_passthrough_bare_modifiers_and_capslock_route_locally() {
+        let mut r = KeyRouter::default();
+        let lp = hotkeys::LocalPassthrough::parse_csv("RAlt,LCtrl,CapsLock,Win+H").unwrap();
+        let with_lp = KeyboardPrefs { actions: Hotkeys::default(), local_passthrough: lp };
+
+        // Bare RAlt routes Local even when GetAsyncKeyState already reports Alt down.
+        let alt = Mods { alt: true, ..NONE };
+        assert_eq!(r.route(0xA5, 0xE038, true, alt, with_lp), Route::Local);
+        assert!(r.take_passthrough_release().is_empty());
+        assert_eq!(r.route(0xA5, 0xE038, false, NONE, with_lp), Route::Local);
+
+        // Bare LCtrl routes Local even when local Ctrl is reported down.
+        let ctrl = Mods { ctrl: true, ..NONE };
+        assert_eq!(r.route(0xA2, 0x1D, true, ctrl, with_lp), Route::Local);
+        assert!(r.take_passthrough_release().is_empty());
+        assert_eq!(r.route(0xA2, 0x1D, false, NONE, with_lp), Route::Local);
+
+        // Ctrl+RAlt is NOT bare RAlt -> goes Remote.
+        assert_eq!(r.route(0xA5, 0xE038, true, Mods { ctrl: true, alt: true, ..NONE }, with_lp), Route::Remote { scan: 0xE038, down: true });
+        assert_eq!(r.route(0xA5, 0xE038, false, NONE, with_lp), Route::Remote { scan: 0xE038, down: false });
+
+        // Bare CapsLock routes Local; Shift+CapsLock goes Remote.
+        assert_eq!(r.route(0x14, 0x3A, true, NONE, with_lp), Route::Local);
+        assert_eq!(r.route(0x14, 0x3A, false, NONE, with_lp), Route::Local);
+        assert_eq!(r.route(0x14, 0x3A, true, Mods { shift: true, ..NONE }, with_lp), Route::Remote { scan: 0x3A, down: true });
+        assert_eq!(r.route(0x14, 0x3A, false, NONE, with_lp), Route::Remote { scan: 0x3A, down: false });
+
+        // Win+H routes Local and releases remote LWin if it was forwarded.
+        assert_eq!(r.route(0x5B, 0xE05B, true, NONE, with_lp), Route::Remote { scan: 0xE05B, down: true });
+        assert_eq!(r.route(b'H'.into(), 0x23, true, NONE, with_lp), Route::Local);
+        assert_eq!(r.take_passthrough_release(), vec![0xE05B]);
+        assert_eq!(r.route(b'H'.into(), 0x23, false, NONE, with_lp), Route::Local);
+        assert_eq!(r.route(0x5B, 0xE05B, false, NONE, with_lp), Route::Local);
+        assert!(is_win_vk(0x5B) && is_win_vk(0x5C) && !is_win_vk(0xA2));
     }
 
     #[cfg(target_os = "macos")]
