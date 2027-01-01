@@ -16,9 +16,13 @@ use std::{
     cell::RefCell,
     hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, atomic::AtomicIsize, mpsc},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicIsize, AtomicU32, Ordering},
+        mpsc,
+    },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -114,10 +118,16 @@ impl Content {
         }
     }
 
-    fn digest(&self) -> u64 {
-        let mut h = DefaultHasher::new();
-        self.hash(&mut h);
-        h.finish()
+    /// Lightweight digest for plain-text deduplication only (avoids hashing 40MP images on the STA).
+    fn text_digest(&self) -> Option<u64> {
+        match self {
+            Content::Text(t) => {
+                let mut h = DefaultHasher::new();
+                t.hash(&mut h);
+                Some(h.finish())
+            }
+            _ => None,
+        }
     }
 
     /// Format byte and bytes on the wire (files are listed by `clipsync`).
@@ -296,10 +306,154 @@ static SERVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 const WM_APP_SET: u32 = WM_APP + 1;
 const WM_APP_SYNC: u32 = WM_APP + 2;
 const DEBOUNCE_TIMER: usize = 1;
-/// Apps often update the clipboard in several steps; read once it settles.
+const RESTORE_TIMER: usize = 2;
+/// Apps often update non-text clipboard formats in several steps; read once it settles.
 const DEBOUNCE: Duration = Duration::from_millis(150);
+/// Delay overwriting a just-applied host remote text (e.g. voice-tool clipboard restore)
+/// so the remote app's `Ctrl+V` reads the first text before it is restored.
+const PASTE_RESTORE_DELAY: Duration = Duration::from_millis(55);
+/// Maximum wait for the viewer-side paste fence (`WaitClipSeq`).
+pub const PASTE_FENCE_TIMEOUT: Duration = Duration::from_millis(50);
 /// Reads again when nothing known was on the clipboard (see `on_settled`).
 const RETRIES: u8 = 5;
+
+/// Wrap-safe `u32` sequence comparison: true when `done` has reached or passed `target`.
+#[inline]
+pub(crate) fn seq_reached(done: u32, target: u32) -> bool {
+    done.wrapping_sub(target) < 0x8000_0000
+}
+
+/// Lock-free viewer paste-fence state backed by Windows `GetClipboardSequenceNumber`.
+pub(crate) struct PasteFence {
+    hwnd: AtomicIsize,
+    wire_seq: AtomicU32,
+    notify: (Mutex<()>, Condvar),
+}
+
+impl PasteFence {
+    pub(crate) fn new() -> Self {
+        Self {
+            hwnd: AtomicIsize::new(0),
+            wire_seq: AtomicU32::new(unsafe { GetClipboardSequenceNumber() }),
+            notify: (Mutex::new(()), Condvar::new()),
+        }
+    }
+
+    fn set_hwnd(&self, hwnd: isize) {
+        self.hwnd.store(hwnd, Ordering::Release);
+    }
+
+    pub(crate) fn reset(&self, seq: u32) {
+        self.wire_seq.store(seq, Ordering::Release);
+        let _g = self.notify.0.lock().unwrap();
+        self.notify.1.notify_all();
+    }
+
+    pub(crate) fn mark_done(&self, seq: u32) {
+        if seq == 0 {
+            return;
+        }
+        let mut cur = self.wire_seq.load(Ordering::Acquire);
+        loop {
+            if cur != 0 && seq_reached(cur, seq) {
+                return;
+            }
+            match self.wire_seq.compare_exchange_weak(cur, seq, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        let _g = self.notify.0.lock().unwrap();
+        self.notify.1.notify_all();
+    }
+
+    /// Lock-free check against `GetClipboardSequenceNumber()`. If local clipboard just
+    /// updated, nudges the STA and waits up to `timeout` (capped at 50 ms) until that
+    /// sequence has been pushed onto the wire (or skipped).
+    pub(crate) fn wait_clip_seq(&self, timeout: Duration) -> bool {
+        let target = unsafe { GetClipboardSequenceNumber() };
+        if target == 0 {
+            return true;
+        }
+        let done = self.wire_seq.load(Ordering::Acquire);
+        if done != 0 && seq_reached(done, target) {
+            return true;
+        }
+        let hwnd = self.hwnd.load(Ordering::Acquire);
+        if hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_SYNC, WPARAM(0), LPARAM(0));
+            }
+        }
+        let deadline = Instant::now() + timeout.min(PASTE_FENCE_TIMEOUT);
+        let (lock, cv) = &self.notify;
+        let mut guard = lock.lock().unwrap();
+        loop {
+            let cur = self.wire_seq.load(Ordering::Acquire);
+            if cur != 0 && seq_reached(cur, target) {
+                return true;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (g, res) = cv.wait_timeout(guard, rem).unwrap();
+            guard = g;
+            if res.timed_out() {
+                let cur = self.wire_seq.load(Ordering::Acquire);
+                return cur != 0 && seq_reached(cur, target);
+            }
+        }
+    }
+}
+
+/// Host-side paste fence: tracks the latest remote `ClipText` wire sequence applied by STA.
+#[derive(Default)]
+pub(crate) struct AppliedFence {
+    applied_seq: AtomicU32,
+    notify: (Mutex<()>, Condvar),
+}
+
+impl AppliedFence {
+    pub(crate) fn mark_applied(&self, seq: u32) {
+        if seq == 0 {
+            return;
+        }
+        let mut cur = self.applied_seq.load(Ordering::Acquire);
+        loop {
+            if cur >= seq {
+                return;
+            }
+            match self.applied_seq.compare_exchange_weak(cur, seq, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        let _g = self.notify.0.lock().unwrap();
+        self.notify.1.notify_all();
+    }
+
+    pub(crate) fn wait_applied(&self, target_seq: u32, timeout: Duration) -> bool {
+        if target_seq == 0 || self.applied_seq.load(Ordering::Acquire) >= target_seq {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        let (lock, cv) = &self.notify;
+        let mut guard = lock.lock().unwrap();
+        while self.applied_seq.load(Ordering::Acquire) < target_seq {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (g, res) = cv.wait_timeout(guard, rem).unwrap();
+            guard = g;
+            if res.timed_out() {
+                return self.applied_seq.load(Ordering::Acquire) >= target_seq;
+            }
+        }
+        true
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Selection {
@@ -321,19 +475,15 @@ impl TabOwner {
     }
 
     pub(crate) fn activate(&self) {
-        let changed = {
+        {
             let mut selected = self.selection.lock().unwrap();
-            if selected.active == Some(self.id) {
-                false
-            } else {
+            if selected.active != Some(self.id) {
                 selected.epoch = selected.epoch.wrapping_add(1);
                 selected.active = Some(self.id);
-                true
             }
-        };
-        if changed {
-            self.wake();
         }
+        // Always nudge the STA on refocus so a copy made while the window was unfocused syncs.
+        self.wake();
     }
 
     pub(crate) fn activate_if_unowned(&self) {
@@ -393,23 +543,30 @@ impl TabOwner {
     }
 }
 
-type Changes = UnboundedSender<(Content, u64)>;
+type Changes = UnboundedSender<(Content, u64, u32)>;
 
 enum Command {
     Bind(Option<Changes>),
-    Set(Changes, Content, u64),
+    Set(Changes, Content, u64, u32),
 }
 
 struct ThreadState {
     changed: Option<Changes>,
     owner: Option<TabOwner>,
+    is_host: bool,
+    paste_fence: Arc<PasteFence>,
+    applied_fence: Arc<AppliedFence>,
     /// Ignore notifications/timers for a copy made before this binding.
     bind_sequence: u32,
     /// Sequence number last sent to the other side.
     last_sent_seq: Option<u32>,
     incoming: mpsc::Receiver<Command>,
-    /// What both sides have: last sent or last set. Not sent again.
+    /// Lightweight text-only dedup: last sent or last set text digest & epoch.
     synced: Option<(u64, u64)>,
+    /// When the host STA last wrote remote text (for paste-restore deferral).
+    last_remote_text_at: Option<Instant>,
+    /// Latest deferred remote text awaiting `RESTORE_TIMER`.
+    deferred_set: Option<(Content, u64, u32)>,
     /// The other side's files, as last put on the clipboard here.
     files: Option<IDataObject>,
     /// Reads since the last update that found nothing known.
@@ -449,15 +606,25 @@ thread_local! {
 pub struct Clipboard {
     hwnd: isize,
     set_tx: mpsc::Sender<Command>,
+    paste_fence: Arc<PasteFence>,
+    applied_fence: Arc<AppliedFence>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Clipboard {
-    pub(crate) fn start_with_owner(service: bool, owner: Option<TabOwner>) -> Result<Clipboard> {
-        SERVICE.store(service, std::sync::atomic::Ordering::Relaxed);
+    pub(crate) fn start_with_fence(
+        service: bool,
+        owner: Option<TabOwner>,
+        is_host: bool,
+        paste_fence: Arc<PasteFence>,
+    ) -> Result<Clipboard> {
+        SERVICE.store(service, Ordering::Relaxed);
+        let applied_fence = Arc::new(AppliedFence::default());
         let (set_tx, set_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<isize>>();
         let sink = crate::session_log::current();
+        let thread_paste = paste_fence.clone();
+        let thread_applied = applied_fence.clone();
         let thread = std::thread::Builder::new().name("clipboard".into()).spawn(move || crate::session_log::thread(sink, || {
             // The OLE clipboard (the other side's files) needs a single-threaded apartment.
             let ole = unsafe { OleInitialize(None) };
@@ -471,16 +638,22 @@ impl Clipboard {
                     return;
                 }
             };
+            thread_paste.set_hwnd(hwnd.0 as isize);
             if let Some(owner) = &owner {
                 owner.set_wake_hwnd(hwnd.0 as isize);
             }
             TS.set(Some(ThreadState {
                 changed: None,
                 owner,
+                is_host,
+                paste_fence: thread_paste,
+                applied_fence: thread_applied,
                 bind_sequence: 0,
                 last_sent_seq: None,
                 incoming: set_rx,
                 synced: None,
+                last_remote_text_at: None,
+                deferred_set: None,
                 files: None,
                 retries: 0,
             }));
@@ -496,7 +669,7 @@ impl Clipboard {
             }
         }))?;
         let hwnd = ready_rx.recv().map_err(|_| anyhow!("clipboard thread ended"))??;
-        Ok(Clipboard { hwnd, set_tx, thread: Some(thread) })
+        Ok(Clipboard { hwnd, set_tx, paste_fence, applied_fence, thread: Some(thread) })
     }
 
     fn post(&self, cmd: Command) -> Result<()> {
@@ -510,8 +683,16 @@ impl Clipboard {
         self.post(Command::Bind(changed))
     }
 
-    pub fn set(&self, binding: &Changes, c: Content, epoch: u64) -> Result<()> {
-        self.post(Command::Set(binding.clone(), c, epoch))
+    pub(crate) fn set_with_seq(&self, binding: &Changes, c: Content, epoch: u64, wire_seq: u32) -> Result<()> {
+        self.post(Command::Set(binding.clone(), c, epoch, wire_seq))
+    }
+
+    pub(crate) fn mark_wire_sent(&self, win_seq: u32) {
+        self.paste_fence.mark_done(win_seq);
+    }
+
+    pub(crate) fn applied_fence(&self) -> Arc<AppliedFence> {
+        self.applied_fence.clone()
     }
 }
 
@@ -575,6 +756,19 @@ fn open(hwnd: HWND) -> Result<()> {
     open_retry(hwnd, 20, Duration::from_millis(25))
 }
 
+fn open_fast(hwnd: HWND) -> Result<()> {
+    for &ms in &[1u64, 2, 4, 8, 15] {
+        if unsafe { OpenClipboard(Some(hwnd)) }.is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+    if unsafe { OpenClipboard(Some(hwnd)) }.is_ok() {
+        return Ok(());
+    }
+    bail!("the clipboard stayed busy")
+}
+
 fn open_ui(hwnd: HWND) -> Result<()> {
     open_retry(hwnd, 6, Duration::from_millis(5))
 }
@@ -615,6 +809,24 @@ pub(crate) fn get_text(hwnd: HWND) -> Result<Option<String>> {
 
 pub(crate) fn set_text(hwnd: HWND, text: String) -> Result<()> {
     replace_clipboard(hwnd, true, None, || write_text(&text))
+}
+
+fn read_text_fast(hwnd: HWND) -> Result<Option<String>> {
+    open_fast(hwnd)?;
+    let r = (|| unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok() {
+            return Ok(None);
+        }
+        let Some(text) = unicode_text()? else { return Ok(None) };
+        if text.is_empty() || text.len() > MAX_TEXT {
+            return Ok(None);
+        }
+        Ok(Some(text))
+    })();
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    r
 }
 
 fn read(hwnd: HWND) -> Result<Option<Content>> {
@@ -710,17 +922,22 @@ fn write(hwnd: HWND, c: &Content, epoch: u64) -> Result<()> {
             let obj = clipfiles::data_object(r.src.clone(), r.entries.clone());
             let mut tries = 0;
             loop {
-                let result = {
-                    let mut guard = owner.as_ref().map(|tab| tab.commit(epoch)).transpose()?;
-                    let result = unsafe { OleSetClipboard(&obj) };
-                    if result.is_ok() {
-                        if let Some(selected) = guard.as_mut() {
+                if let Some(tab) = &owner {
+                    // Validate ownership before entering OleSetClipboard; never hold the
+                    // selection lock across OLE calls that can re-enter the STA pump.
+                    drop(tab.commit(epoch)?);
+                }
+                let result = unsafe { OleSetClipboard(&obj) };
+                if result.is_ok() {
+                    if let Some(tab) = &owner {
+                        let mut selected = tab.selection.lock().unwrap();
+                        if selected.active == Some(tab.id) && selected.epoch == epoch {
                             selected.remote_seq = Some(unsafe { GetClipboardSequenceNumber() });
                         }
                     }
-                    result
-                };
-                let Err(e) = result else { break };
+                    break;
+                }
+                let Err(e) = result else { unreachable!() };
                 tries += 1;
                 if tries == 20 {
                     bail!("OleSetClipboard: {e}");
@@ -792,10 +1009,73 @@ fn write_global(format: u32, size: usize, fill: impl FnOnce(&mut [u8])) -> Resul
     }
 }
 
+fn send_content(content: Content, epoch: u64, sequence: u32) {
+    let text_digest = content.text_digest();
+    TS.with_borrow_mut(|ts| {
+        let Some(ts) = ts else { return };
+        if ts.epoch() != Some(epoch) {
+            ts.paste_fence.mark_done(sequence);
+            return;
+        }
+        if let Some(digest) = text_digest && ts.synced == Some((digest, epoch)) {
+            ts.last_sent_seq = Some(sequence);
+            ts.paste_fence.mark_done(sequence);
+            return;
+        }
+        let sent = ts.changed.as_ref().is_some_and(|changed| changed.send((content, epoch, sequence)).is_ok());
+        if sent {
+            ts.last_sent_seq = Some(sequence);
+            ts.synced = text_digest.map(|digest| (digest, epoch));
+        } else {
+            ts.paste_fence.mark_done(sequence);
+        }
+    });
+}
+
+fn try_send_text_now(hwnd: HWND) -> bool {
+    let Some((epoch, sequence)) = TS.with_borrow(|ts| ts.as_ref()?.changed_epoch()) else {
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        TS.with_borrow(|ts| {
+            if let Some(ts) = ts && ts.last_sent_seq != Some(seq) {
+                ts.paste_fence.mark_done(seq);
+            }
+        });
+        return true;
+    };
+    if unsafe { GetClipboardOwner() }.is_ok_and(|o| o == hwnd) || holds_ours() {
+        TS.with_borrow(|ts| if let Some(ts) = ts { ts.paste_fence.mark_done(sequence); });
+        return true;
+    }
+    let text_only = unsafe {
+        IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok()
+            && IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_err()
+    };
+    if !text_only {
+        return false;
+    }
+    match read_text_fast(hwnd) {
+        Ok(Some(text)) => {
+            unsafe { let _ = KillTimer(Some(hwnd), DEBOUNCE_TIMER); }
+            send_content(Content::Text(text), epoch, sequence);
+            true
+        }
+        Ok(None) | Err(_) => false,
+    }
+}
+
 fn on_settled(hwnd: HWND) {
-    let Some((epoch, sequence)) = TS.with_borrow(|ts| ts.as_ref()?.changed_epoch()) else { return };
+    let Some((epoch, sequence)) = TS.with_borrow(|ts| ts.as_ref()?.changed_epoch()) else {
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        TS.with_borrow(|ts| {
+            if let Some(ts) = ts && ts.last_sent_seq != Some(seq) {
+                ts.paste_fence.mark_done(seq);
+            }
+        });
+        return;
+    };
     // Our own write: the other side has it already.
     if unsafe { GetClipboardOwner() }.is_ok_and(|o| o == hwnd) || holds_ours() {
+        TS.with_borrow(|ts| if let Some(ts) = ts { ts.paste_fence.mark_done(sequence); });
         return;
     }
     let content = match read(hwnd).map(|content| {
@@ -816,25 +1096,17 @@ fn on_settled(hwnd: HWND) {
             });
             if let Some(n) = again {
                 unsafe { SetTimer(Some(hwnd), DEBOUNCE_TIMER, (DEBOUNCE.as_millis() as u32) << n, None) };
+            } else {
+                TS.with_borrow(|ts| if let Some(ts) = ts { ts.paste_fence.mark_done(sequence); });
             }
             return;
         }
-        Err(e) => return log!("clipboard: not sent: {e:#}"),
+        Err(e) => {
+            TS.with_borrow(|ts| if let Some(ts) = ts { ts.paste_fence.mark_done(sequence); });
+            return log!("clipboard: not sent: {e:#}");
+        }
     };
-    let digest = content.digest();
-    TS.with_borrow_mut(|ts| {
-        let Some(ts) = ts else { return };
-        // Files are listed again on each copy: they may have changed.
-        if ts.epoch() != Some(epoch) || (ts.synced == Some((digest, epoch)) && !matches!(content, Content::Files(_))) {
-            return;
-        }
-        ts.synced = Some((digest, epoch));
-        if let Some(changed) = &ts.changed {
-            if changed.send((content, epoch)).is_ok() {
-                ts.last_sent_seq = Some(sequence);
-            }
-        }
-    });
+    send_content(content, epoch, sequence);
 }
 
 /// OLE can re-enter the message pump; don't hold a RefCell borrow across a clear.
@@ -856,77 +1128,179 @@ fn clear_owned_files() {
 }
 
 /// Coalesce pending data, never across a disconnect or a writer change.
-fn take_current_set(hwnd: HWND) -> Option<(Content, u64)> {
-    let mut pending = None;
+fn take_current_set(hwnd: HWND) -> Option<(Content, u64, u32)> {
+    let mut pending: Option<(Content, u64, u32)> = None;
     while let Some(cmd) = TS.with_borrow(|ts| ts.as_ref()?.incoming.try_recv().ok()) {
         match cmd {
             Command::Bind(changed) => {
-                pending = None;
+                if let Some((_, _, old_seq)) = pending.take() && old_seq != 0 {
+                    TS.with_borrow(|ts| if let Some(ts) = ts { ts.applied_fence.mark_applied(old_seq); });
+                }
                 clear_owned_files();
-                unsafe { let _ = KillTimer(Some(hwnd), DEBOUNCE_TIMER); }
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), DEBOUNCE_TIMER);
+                    let _ = KillTimer(Some(hwnd), RESTORE_TIMER);
+                }
                 TS.with_borrow_mut(|ts| {
                     let ts = ts.as_mut().expect("clipboard thread running");
+                    if let Some((_, _, old_seq)) = ts.deferred_set.take() && old_seq != 0 {
+                        ts.applied_fence.mark_applied(old_seq);
+                    }
                     ts.changed = changed;
                     ts.bind_sequence = unsafe { GetClipboardSequenceNumber() };
+                    ts.paste_fence.reset(ts.bind_sequence);
                     ts.last_sent_seq = None;
                     ts.synced = None;
+                    ts.last_remote_text_at = None;
                     ts.retries = 0;
                 });
             }
-            Command::Set(source, c, epoch) => {
-                if TS.with_borrow(|ts| ts.as_ref().is_some_and(|ts| {
+            Command::Set(source, c, epoch, wire_seq) => {
+                let valid = TS.with_borrow(|ts| ts.as_ref().is_some_and(|ts| {
                     ts.epoch() == Some(epoch)
                         && ts.changed.as_ref().is_some_and(|active| active.same_channel(&source))
-                })) {
-                    pending = Some((c, epoch));
+                }));
+                if valid {
+                    if let Some((_, _, old_seq)) = pending.replace((c, epoch, wire_seq)) && old_seq != 0 {
+                        TS.with_borrow(|ts| if let Some(ts) = ts { ts.applied_fence.mark_applied(old_seq); });
+                    }
+                } else if wire_seq != 0 {
+                    TS.with_borrow(|ts| if let Some(ts) = ts { ts.applied_fence.mark_applied(wire_seq); });
                 }
             }
         }
     }
-    pending.filter(|(_, epoch)| TS.with_borrow(|ts| ts.as_ref()?.epoch()) == Some(*epoch))
+    match pending {
+        Some((c, epoch, wire_seq)) if TS.with_borrow(|ts| ts.as_ref()?.epoch()) == Some(epoch) => {
+            Some((c, epoch, wire_seq))
+        }
+        Some((_, _, wire_seq)) => {
+            if wire_seq != 0 {
+                TS.with_borrow(|ts| if let Some(ts) = ts { ts.applied_fence.mark_applied(wire_seq); });
+            }
+            None
+        }
+        None => None,
+    }
 }
 
-fn on_set(hwnd: HWND) {
-    let Some((c, epoch)) = take_current_set(hwnd) else { return };
+fn apply_set(hwnd: HWND, c: Content, epoch: u64, wire_seq: u32) {
+    let is_text = matches!(c, Content::Text(_));
     match write(hwnd, &c, epoch) {
         Ok(()) => {
+            let seq = unsafe { GetClipboardSequenceNumber() };
             TS.with_borrow_mut(|ts| {
                 if let Some(ts) = ts {
                     ts.last_sent_seq = None;
-                    ts.synced = Some((c.digest(), epoch));
+                    ts.synced = c.text_digest().map(|d| (d, epoch));
+                    if ts.is_host && is_text {
+                        ts.last_remote_text_at = Some(Instant::now());
+                    }
+                    ts.paste_fence.mark_done(seq);
+                    if wire_seq != 0 {
+                        ts.applied_fence.mark_applied(wire_seq);
+                    }
                 }
             });
             log!("clipboard: set {}", c.describe());
         }
-        Err(e) => log!("clipboard: could not set {}: {e:#}", c.describe()),
+        Err(e) => {
+            if wire_seq != 0 {
+                TS.with_borrow(|ts| if let Some(ts) = ts { ts.applied_fence.mark_applied(wire_seq); });
+            }
+            log!("clipboard: could not set {}: {e:#}", c.describe());
+        }
+    }
+}
+
+fn on_set(hwnd: HWND) {
+    let Some((c, epoch, wire_seq)) = take_current_set(hwnd) else { return };
+    let mut item = Some((c, epoch, wire_seq));
+    let defer_ms = TS.with_borrow_mut(|ts| {
+        let ts = ts.as_mut()?;
+        let is_text = matches!(item.as_ref().unwrap().0, Content::Text(_));
+        if !ts.is_host || !is_text {
+            if let Some((_, _, old_seq)) = ts.deferred_set.take() && old_seq != 0 {
+                ts.applied_fence.mark_applied(old_seq);
+            }
+            return None;
+        }
+        let elapsed = ts.last_remote_text_at?.elapsed();
+        if elapsed < PASTE_RESTORE_DELAY {
+            let wait = (PASTE_RESTORE_DELAY - elapsed).as_millis().max(1) as u32;
+            if let Some((_, _, old_seq)) = ts.deferred_set.replace(item.take().unwrap()) && old_seq != 0 {
+                ts.applied_fence.mark_applied(old_seq);
+            }
+            return Some(wait);
+        }
+        None
+    });
+    if let Some(wait) = defer_ms {
+        unsafe { SetTimer(Some(hwnd), RESTORE_TIMER, wait, None) };
+        return;
+    }
+    unsafe { let _ = KillTimer(Some(hwnd), RESTORE_TIMER); }
+    if let Some((c, epoch, wire_seq)) = item {
+        apply_set(hwnd, c, epoch, wire_seq);
     }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        WM_CLIPBOARDUPDATE => unsafe {
+        WM_CLIPBOARDUPDATE => {
             TS.with_borrow_mut(|ts| {
                 if let Some(ts) = ts {
                     ts.retries = 0;
                 }
             });
-            SetTimer(Some(hwnd), DEBOUNCE_TIMER, DEBOUNCE.as_millis() as u32, None);
-        },
+            if !try_send_text_now(hwnd) {
+                unsafe {
+                    SetTimer(Some(hwnd), DEBOUNCE_TIMER, DEBOUNCE.as_millis() as u32, None);
+                }
+            }
+        }
         WM_TIMER if wparam.0 == DEBOUNCE_TIMER => {
             unsafe {
                 let _ = KillTimer(Some(hwnd), DEBOUNCE_TIMER);
             }
             on_settled(hwnd);
         }
+        WM_TIMER if wparam.0 == RESTORE_TIMER => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), RESTORE_TIMER);
+            }
+            let deferred = TS.with_borrow_mut(|ts| {
+                let ts = ts.as_mut()?;
+                let (c, epoch, wire_seq) = ts.deferred_set.take()?;
+                if ts.epoch() == Some(epoch) {
+                    Some((c, epoch, wire_seq))
+                } else {
+                    if wire_seq != 0 {
+                        ts.applied_fence.mark_applied(wire_seq);
+                    }
+                    None
+                }
+            });
+            if let Some((c, epoch, wire_seq)) = deferred {
+                apply_set(hwnd, c, epoch, wire_seq);
+            }
+        }
         WM_APP_SET => on_set(hwnd),
-        WM_APP_SYNC => on_settled(hwnd),
+        WM_APP_SYNC => {
+            if !try_send_text_now(hwnd) {
+                on_settled(hwnd);
+            }
+        }
         WM_DESTROY => unsafe {
             let _ = RemoveClipboardFormatListener(hwnd);
             // The other side's files cannot be pasted once the session is over.
             clear_owned_files();
             TS.with_borrow(|ts| {
-                if let Some(owner) = ts.as_ref().and_then(|ts| ts.owner.as_ref()) {
-                    owner.set_wake_hwnd(0);
+                if let Some(ts) = ts {
+                    ts.paste_fence.set_hwnd(0);
+                    if let Some(owner) = ts.owner.as_ref() {
+                        owner.set_wake_hwnd(0);
+                    }
                 }
             });
             TS.set(None);
@@ -951,15 +1325,20 @@ mod tests {
         TS.set(Some(ThreadState {
             changed: None,
             owner: None,
+            is_host: false,
+            paste_fence: Arc::new(PasteFence::new()),
+            applied_fence: Arc::new(AppliedFence::default()),
             bind_sequence: 0,
             last_sent_seq: None,
             incoming,
             synced: None,
+            last_remote_text_at: None,
+            deferred_set: None,
             files: None,
             retries: 0,
         }));
         let put = |binding: &Changes, text: &str| {
-            tx.send(Command::Set(binding.clone(), Content::Text(text.into()), 0)).unwrap();
+            tx.send(Command::Set(binding.clone(), Content::Text(text.into()), 0, 0)).unwrap();
         };
         tx.send(Command::Bind(Some(old.clone()))).unwrap();
         put(&old, "queued before disconnect");
@@ -970,7 +1349,7 @@ mod tests {
         put(&new, "first");
         put(&new, "newest");
         put(&old, "completed after rebind");
-        assert_eq!(take_current_set(hwnd), Some((Content::Text("newest".into()), 0)));
+        assert_eq!(take_current_set(hwnd), Some((Content::Text("newest".into()), 0, 0)));
         assert!(!holds_ours());
         unsafe { DestroyWindow(hwnd).unwrap(); }
     }
@@ -986,15 +1365,20 @@ mod tests {
         TS.set(Some(ThreadState {
             changed: None,
             owner: Some(owner.clone()),
+            is_host: false,
+            paste_fence: Arc::new(PasteFence::new()),
+            applied_fence: Arc::new(AppliedFence::default()),
             bind_sequence: 0,
             last_sent_seq: None,
             incoming,
             synced: None,
+            last_remote_text_at: None,
+            deferred_set: None,
             files: None,
             retries: 0,
         }));
         tx.send(Command::Bind(Some(chan.clone()))).unwrap();
-        tx.send(Command::Set(chan.clone(), Content::Text("while active".into()), old)).unwrap();
+        tx.send(Command::Set(chan.clone(), Content::Text("while active".into()), old, 1)).unwrap();
         // Tab switched away before STA drains the queued write.
         owner.release();
         assert!(take_current_set(hwnd).is_none());
@@ -1003,10 +1387,10 @@ mod tests {
         let new = owner.epoch().unwrap();
         assert_ne!(old, new);
         assert!(owner.commit(old).is_err());
-        tx.send(Command::Set(chan.clone(), Content::Text("stale".into()), old)).unwrap();
+        tx.send(Command::Set(chan.clone(), Content::Text("stale".into()), old, 2)).unwrap();
         assert!(take_current_set(hwnd).is_none());
-        tx.send(Command::Set(chan, Content::Text("active again".into()), new)).unwrap();
-        assert_eq!(take_current_set(hwnd), Some((Content::Text("active again".into()), new)));
+        tx.send(Command::Set(chan, Content::Text("active again".into()), new, 3)).unwrap();
+        assert_eq!(take_current_set(hwnd), Some((Content::Text("active again".into()), new, 3)));
         unsafe { DestroyWindow(hwnd).unwrap(); }
     }
 
@@ -1036,13 +1420,33 @@ mod tests {
         ThreadState {
             changed: Some(changed),
             owner,
+            is_host: false,
+            paste_fence: Arc::new(PasteFence::new()),
+            applied_fence: Arc::new(AppliedFence::default()),
             bind_sequence,
             last_sent_seq,
             incoming,
             synced: None,
+            last_remote_text_at: None,
+            deferred_set: None,
             files: None,
             retries: 0,
         }
+    }
+
+    #[test]
+    fn seq_reached_handles_u32_wrap_and_applied_fence_unblocks() {
+        assert!(seq_reached(5, 5));
+        assert!(seq_reached(6, 5));
+        assert!(!seq_reached(4, 5));
+        assert!(seq_reached(0, u32::MAX));
+        assert!(!seq_reached(u32::MAX, 0));
+
+        let fence = Arc::new(AppliedFence::default());
+        assert!(fence.wait_applied(0, Duration::from_millis(5)));
+        fence.mark_applied(7);
+        assert!(fence.wait_applied(7, Duration::from_millis(5)));
+        assert!(!fence.wait_applied(8, Duration::from_millis(5)));
     }
 
     #[test]

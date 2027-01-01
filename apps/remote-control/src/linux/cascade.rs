@@ -1243,22 +1243,17 @@ fn build_more_menu(keys: &Hotkeys) -> Vec<CascadeItem> {
         let configured = !lp.is_empty();
         let active = configured && !super::window::local_passthrough_paused();
         let pt_sub = if active { tr("已开启", "On") } else { tr("已关闭", "Off") };
-        let pt_toggle_label = if active {
-            tr("关闭快捷键透传", "Turn Off Hotkey Passthrough")
-        } else {
-            tr("开启快捷键透传", "Turn On Hotkey Passthrough")
-        };
         let pt_note = if !input {
-            tr("只读会话不能更改快捷键透传", "Read-only session cannot change passthrough")
+            tr("只读会话不能更改本机快捷键", "Read-only session cannot change local hotkeys")
         } else if !configured {
-            tr("尚未在设置中添加透传按键", "No passthrough keys configured yet")
+            tr("尚未在设置中添加本机快捷键", "No local hotkeys configured yet")
         } else if active {
-            tr("以下按键直接交由本机处理", "Listed keys pass directly to local OS")
+            tr("以下按键直接交由本机处理", "Listed keys are handled locally")
         } else {
             tr("本次会话已暂停，按键照常发往远端", "Paused for this session; keys go to host")
         };
         let mut pt_children = vec![
-            CascadeItem::check(pt_toggle_label, active, CascadeAction::ToggleLocalPassthrough)
+            CascadeItem::check(tr("启用本机快捷键", "Enable Local Hotkeys"), active, CascadeAction::ToggleLocalPassthrough)
                 .sub_str(pt_note)
                 .icon(ActionIcon::SendSas)
                 .disabled(!input || !configured),
@@ -1270,12 +1265,12 @@ fn build_more_menu(keys: &Hotkeys) -> Vec<CascadeItem> {
                 pt_children.push(CascadeItem::note(key.label()));
             }
         } else {
-            pt_children.push(CascadeItem::note(tr("暂未添加透传快捷键", "No passthrough keys added")));
+            pt_children.push(CascadeItem::note(tr("暂未添加本机快捷键", "No local hotkeys added")));
         }
         pt_children.push(CascadeItem::Separator);
         pt_children.push(CascadeItem::note(tr("可在大厅「设置」中修改", "Configure in Lobby Settings")));
         items.push(
-            CascadeItem::submenu("more_passthrough", tr("快捷键透传", "Hotkey passthrough"), pt_children)
+            CascadeItem::submenu("more_passthrough", tr("本机快捷键", "Local hotkeys"), pt_children)
                 .sub_str(pt_sub)
                 .icon(ActionIcon::SendSas),
         );

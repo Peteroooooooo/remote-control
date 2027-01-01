@@ -68,14 +68,35 @@ const NAMED: &[(&str, u8)] = &[
     ("Oem102", 0xe2),
 ];
 
+pub(crate) const VK_CAPITAL: u8 = 0x14;
+pub(crate) const VK_RSHIFT: u8 = 0xa1;
+pub(crate) const VK_LCONTROL: u8 = 0xa2;
+pub(crate) const VK_RCONTROL: u8 = 0xa3;
+pub(crate) const VK_RMENU: u8 = 0xa5;
+
+const BARE_PASSTHROUGH: &[(&str, u8)] = &[
+    ("CapsLock", VK_CAPITAL),
+    ("LCtrl", VK_LCONTROL),
+    ("RCtrl", VK_RCONTROL),
+    ("RShift", VK_RSHIFT),
+    ("RAlt", VK_RMENU),
+];
+
+pub(crate) fn is_bare_passthrough_vk(vk: u8) -> bool {
+    BARE_PASSTHROUGH.iter().any(|&(_, code)| code == vk)
+}
+
 impl Hotkey {
     pub(crate) fn from_vk(vk: u8, mods: u8) -> Result<Self, &'static str> {
-        if mods & !ALL != 0
-            || !(vk.is_ascii_uppercase()
-                || vk.is_ascii_digit()
-                || (0x70..=0x87).contains(&vk)
-                || NAMED.iter().any(|&(_, code)| code == vk))
-        {
+        if mods & !ALL != 0 {
+            return Err("unsupported shortcut key");
+        }
+        let standard = vk.is_ascii_uppercase()
+            || vk.is_ascii_digit()
+            || (0x70..=0x87).contains(&vk)
+            || NAMED.iter().any(|&(_, code)| code == vk);
+        let bare = mods == 0 && is_bare_passthrough_vk(vk);
+        if !standard && !bare {
             return Err("unsupported shortcut key");
         }
         Ok(Self { vk, mods })
@@ -126,6 +147,7 @@ impl std::str::FromStr for Hotkey {
             _ => {
                 if let Some(&(_, vk)) = NAMED
                     .iter()
+                    .chain(BARE_PASSTHROUGH)
                     .find(|(name, _)| name.eq_ignore_ascii_case(main))
                 {
                     vk
@@ -151,7 +173,7 @@ impl fmt::Display for Hotkey {
                 write!(f, "{name}+")?;
             }
         }
-        if let Some(&(name, _)) = NAMED.iter().find(|&&(_, vk)| vk == self.vk) {
+        if let Some(&(name, _)) = NAMED.iter().chain(BARE_PASSTHROUGH).find(|&&(_, vk)| vk == self.vk) {
             f.write_str(name)
         } else if (0x70..=0x87).contains(&self.vk) {
             write!(f, "F{}", self.vk - 0x6f)
@@ -333,12 +355,17 @@ pub(crate) struct LocalPassthrough {
 
 impl Default for LocalPassthrough {
     fn default() -> Self {
-        Self::EMPTY
+        Self::DEFAULT
     }
 }
 
 impl LocalPassthrough {
     pub(crate) const EMPTY: Self = Self { entries: [None; MAX_LOCAL_PASSTHROUGH], len: 0 };
+    pub(crate) const DEFAULT: Self = {
+        let mut entries = [None; MAX_LOCAL_PASSTHROUGH];
+        entries[0] = key(b'H', WIN);
+        Self { entries, len: 1 }
+    };
 
     fn is_reserved(h: Hotkey) -> bool {
         // Bare Esc cancels recording / exits game mouse; Ctrl+Alt+Del is kernel SAS;
@@ -355,6 +382,25 @@ impl LocalPassthrough {
 
     pub(crate) fn contains(self, vk: u32, mods: u8) -> bool {
         self.keys().any(|h| h.matches(vk, mods))
+    }
+
+    /// True if `vk` itself is configured as a bare local-passthrough key
+    /// (`RAlt`, `RCtrl`, `RShift`, `LCtrl`, or `CapsLock`).
+    #[allow(dead_code)] // Consumed by window/input.rs in wave 2.
+    pub(crate) fn is_passthrough_bare_vk(self, vk: u32) -> bool {
+        u8::try_from(vk).is_ok_and(is_bare_passthrough_vk) && self.contains(vk, 0)
+    }
+
+    /// True if bare `CapsLock` (`0x14`) is in `local_passthrough`.
+    #[allow(dead_code)] // Consumed by window/input.rs in wave 2.
+    pub(crate) fn is_capslock_local_passthrough(self) -> bool {
+        self.contains(u32::from(VK_CAPITAL), 0)
+    }
+
+    /// True if any `local_passthrough` binding uses the `Win` modifier.
+    #[allow(dead_code)] // Consumed by window/input.rs in wave 2.
+    pub(crate) fn has_win_passthrough(self) -> bool {
+        self.keys().any(|h| h.modifiers() & WIN != 0)
     }
 
     pub(crate) fn keys(self) -> impl Iterator<Item = Hotkey> {
@@ -807,5 +853,56 @@ mod tests {
         assert!(LocalPassthrough::parse_csv("Esc").is_err());
         assert!(LocalPassthrough::parse_csv("{").is_err());
         assert!("{".parse::<Hotkey>().is_err());
+    }
+
+    #[test]
+    fn local_passthrough_default_win_h_and_bare_modifiers() {
+        let defaults = Hotkeys::default();
+        // Default local_passthrough contains Win+H.
+        let def = LocalPassthrough::default();
+        assert_eq!(def.format_csv(), "Win+H");
+        assert!(def.contains(b'H'.into(), WIN));
+        assert!(!def.contains(b'H'.into(), 0));
+        assert!(def.has_win_passthrough());
+        assert!(!def.is_capslock_local_passthrough());
+        assert!(!def.is_passthrough_bare_vk(b'H'.into()));
+
+        // Parse, format, and match Win+H + all bare passthrough keys.
+        let lp = LocalPassthrough::parse_csv("Win+H,RAlt,RCtrl,RShift,LCtrl,CapsLock").unwrap();
+        assert_eq!(lp.format_csv(), "Win+H,RAlt,RCtrl,RShift,LCtrl,CapsLock");
+        assert_eq!(
+            LocalPassthrough::parse_csv("win+h, ralt, rctrl, rshift, lctrl, capslock"),
+            Ok(lp)
+        );
+        assert!(lp.has_win_passthrough());
+        assert!(lp.is_capslock_local_passthrough());
+        for vk in [VK_RMENU, VK_RCONTROL, VK_RSHIFT, VK_LCONTROL, VK_CAPITAL] {
+            assert!(lp.contains(u32::from(vk), 0), "vk {vk:#x}");
+            assert!(!lp.contains(u32::from(vk), CTRL), "vk {vk:#x}");
+            assert!(lp.is_passthrough_bare_vk(u32::from(vk)), "vk {vk:#x}");
+        }
+        assert!(!lp.is_passthrough_bare_vk(0x7B));
+
+        // Adding bare modifiers via add() succeeds; adding with extra modifiers fails.
+        let built = LocalPassthrough::EMPTY
+            .add(VK_RMENU, 0, defaults).unwrap()
+            .add(VK_RCONTROL, 0, defaults).unwrap()
+            .add(VK_RSHIFT, 0, defaults).unwrap()
+            .add(VK_LCONTROL, 0, defaults).unwrap()
+            .add(VK_CAPITAL, 0, defaults).unwrap();
+        assert!(!built.has_win_passthrough());
+        assert!(built.is_capslock_local_passthrough());
+        assert_eq!(built.add(VK_RMENU, CTRL, defaults), Err(PassthroughError::Unsupported));
+        assert_eq!(built.add(VK_CAPITAL, SHIFT, defaults), Err(PassthroughError::Unsupported));
+        for bad in ["Ctrl+RAlt", "Alt+LCtrl", "Shift+RCtrl", "Win+RShift", "Ctrl+CapsLock"] {
+            assert!(bad.parse::<Hotkey>().is_err(), "{bad}");
+        }
+
+        // Viewer actions still reject bare modifiers and CapsLock.
+        for name in ["RAlt", "RCtrl", "RShift", "LCtrl", "CapsLock"] {
+            let hk: Hotkey = name.parse().unwrap();
+            assert!(defaults.with(Action::Fullscreen, Some(hk)).is_err(), "{name}");
+            assert!(defaults.with(Action::Boss, Some(hk)).is_err(), "{name}");
+        }
     }
 }

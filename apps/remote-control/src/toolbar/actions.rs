@@ -677,6 +677,7 @@ fn changed() {
     {
         invalidate_caption(owner);
     }
+    window::sync_tsf_active();
 }
 
 /// Hovering onto or off a cascading submenu: relayout and repaint only `pop_hwnd`,
@@ -1174,6 +1175,7 @@ fn strip_mouse(hwnd: HWND, msg: u32, lp: LPARAM, bar: bool) -> Option<LRESULT> {
                     sync_ui(bar_hwnd, SyncDirty::MOVE_ONLY);
                 }
             }
+            let had_drag = drag.is_some();
             if let Some((drag, from)) = drag
                 && drag.active
             {
@@ -1195,9 +1197,13 @@ fn strip_mouse(hwnd: HWND, msg: u32, lp: LPARAM, bar: bool) -> Option<LRESULT> {
                         window::reorder_tab(win_id, from, to);
                     }
                 }
+                window::sync_tsf_active();
                 return Some(LRESULT(0));
             }
             activate_click(hit);
+            if had_drag {
+                window::sync_tsf_active();
+            }
             Some(LRESULT(0))
         }
         WM_MBUTTONDOWN => {
@@ -1263,6 +1269,7 @@ fn strip_mouse(hwnd: HWND, msg: u32, lp: LPARAM, bar: bool) -> Option<LRESULT> {
                     sync_ui(bar_hwnd, SyncDirty::MOVE_ONLY);
                 }
             }
+            window::sync_tsf_active();
             Some(LRESULT(0))
         }
         _ => None,

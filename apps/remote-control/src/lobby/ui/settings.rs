@@ -39,7 +39,7 @@ fn passthrough_err_msg(err: PassthroughError) -> String {
     match err {
         PassthroughError::Unsupported => tr("不支持该快捷键", "Shortcut is not supported").into(),
         PassthroughError::Duplicate => tr("该快捷键已在列表中", "Shortcut is already in the list").into(),
-        PassthroughError::Full => tr("透传快捷键数量已达上限", "Maximum number of passthrough shortcuts reached").into(),
+        PassthroughError::Full => tr("本机快捷键数量已达上限", "Maximum number of local hotkeys reached").into(),
         PassthroughError::Conflict(act) => {
             let name = action_short_name(act);
             if is_en() {
@@ -105,7 +105,7 @@ impl App {
                             match Hotkey::from_vk(vk, mods).and_then(|key| keys.with(action, Some(key))) {
                                 Ok(next) => {
                                     if self.local_passthrough.is_some_and(|lp| lp.validate_against(next).is_err()) {
-                                        self.toast(Tone::Err, tr("与「快捷键透传」冲突", "Conflicts with a passthrough hotkey"));
+                                        self.toast(Tone::Err, tr("与「本机快捷键」冲突", "Conflicts with a local hotkey"));
                                     } else {
                                         update = Some(next);
                                     }
@@ -277,9 +277,9 @@ impl App {
                         head
                     }
                 }
-                _ => tr("远控时透传给本机系统，不发往远端", "Pass through to local system during remote control").to_owned(),
+                _ => tr("远控时由本机处理，不发往远端", "Handled locally during remote control, not sent to host").to_owned(),
             };
-            Item::new(Lead::Icon(ic::DESKTOP), tr("快捷键透传", "Hotkey passthrough"))
+            Item::new(Lead::Icon(ic::DESKTOP), tr("本机快捷键", "Local hotkeys"))
                 .desc(&lp_summary)
                 .first(false)
                 .right_width(120.0)
@@ -331,7 +331,7 @@ impl App {
                         let hint = if recording_lp {
                             tr("按任意单键或组合键保存 · Esc 取消", "Press any key or shortcut to save · Esc cancels")
                         } else if lp.is_empty() {
-                            tr("远控时透传给本机系统，不发往远端 · 支持任意单键与组合键", "Passed to local system during remote control · single keys or combos")
+                            tr("远控时由本机处理，不发往远端 · 支持任意单键与组合键", "Handled locally during remote control · single keys or combos")
                         } else {
                             tr("点击按键可移除 · 支持任意单键与组合键", "Click a shortcut to remove · single keys or combos")
                         };
@@ -376,6 +376,8 @@ impl App {
         } else if let Some(target) = start_record {
             if let Some(recording) = &mut self.recording {
                 recording.target = target;
+                #[cfg(windows)]
+                host::set_record_bare_mod(target == RecordTarget::LocalPassthrough);
             } else {
                 #[cfg(not(windows))]
                 let boss_was_registered = super::super::tray::boss_registered();
@@ -393,6 +395,8 @@ impl App {
                     Ok(()) => {
                         self.recording = Some(HotkeyRecording { target, boss_was_registered });
                         host::record_hotkey(true);
+                        #[cfg(windows)]
+                        host::set_record_bare_mod(target == RecordTarget::LocalPassthrough);
                     }
                     Err(e) => self.toast(Tone::Err, format!("{e:#}")),
                 }

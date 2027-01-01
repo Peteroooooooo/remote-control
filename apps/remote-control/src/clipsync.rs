@@ -54,17 +54,36 @@ pub struct SessionClipboard {
 }
 
 impl SessionClipboard {
-    pub fn new(service: bool) -> Result<Self> {
-        Self::new_for_tab(service, None)
-    }
-
-    pub(crate) fn new_for_tab(service: bool, tab: Option<&TabClipboard>) -> Result<Self> {
+    pub(crate) fn new_with_role(service: bool, is_host: bool) -> Result<Self> {
         #[cfg(not(windows))]
-        let _ = tab;
+        let _ = is_host;
         Ok(Self {
             service,
             #[cfg(windows)]
-            sta: Arc::new(Clipboard::start_with_owner(service, tab.cloned())?),
+            sta: Arc::new(Clipboard::start_with_fence(
+                service,
+                None,
+                is_host,
+                Arc::new(crate::clipboard::PasteFence::new()),
+            )?),
+        })
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn new_for_tab(service: bool, tab: Option<&TabClipboard>) -> Result<Self> {
+        let _ = tab;
+        Ok(Self { service })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn new_for_tab_with_fence(
+        service: bool,
+        tab: Option<&TabClipboard>,
+        paste_fence: Arc<crate::clipboard::PasteFence>,
+    ) -> Result<Self> {
+        Ok(Self {
+            service,
+            sta: Arc::new(Clipboard::start_with_fence(service, tab.cloned(), false, paste_fence)?),
         })
     }
 
@@ -149,23 +168,44 @@ pub(crate) struct ViewerClipboard {
     tx: std::sync::mpsc::Sender<Option<(Connection, mpsc::UnboundedSender<Msg>, Arc<PendingClip>)>>,
     #[cfg(windows)]
     tab: Option<TabClipboard>,
+    #[cfg(windows)]
+    paste_fence: Arc<crate::clipboard::PasteFence>,
+}
+
+enum PendingMsg {
+    Offer(u32),
+    Text { seq: u32, seen: u32, text: String },
 }
 
 #[derive(Default)]
 pub(crate) struct PendingClip {
-    state: Mutex<(Option<Arc<ClipSync>>, Option<u32>)>,
+    state: Mutex<(Option<Arc<ClipSync>>, Option<PendingMsg>)>,
     ready: tokio::sync::watch::Sender<bool>,
 }
 
 impl PendingClip {
     pub(crate) fn offer(&self, seq: u32) {
         let mut state = self.state.lock().unwrap();
-        if let Some(sync) = &state.0 { sync.on_offer(seq); } else { state.1 = Some(seq); }
+        if let Some(sync) = &state.0 { sync.on_offer(seq); } else { state.1 = Some(PendingMsg::Offer(seq)); }
+    }
+
+    pub(crate) fn text(&self, seq: u32, seen: u32, text: String) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(sync) = &state.0 {
+            let _ = sync.on_text(seq, seen, text);
+        } else {
+            state.1 = Some(PendingMsg::Text { seq, seen, text });
+        }
     }
 
     fn complete(&self, sync: Option<Arc<ClipSync>>) {
         let mut state = self.state.lock().unwrap();
-        if let (Some(sync), Some(seq)) = (&sync, state.1.take()) { sync.on_offer(seq); }
+        if let (Some(sync), Some(pending)) = (&sync, state.1.take()) {
+            match pending {
+                PendingMsg::Offer(seq) => sync.on_offer(seq),
+                PendingMsg::Text { seq, seen, text } => { let _ = sync.on_text(seq, seen, text); }
+            }
+        }
         state.0 = sync;
         self.ready.send_replace(true);
     }
@@ -181,9 +221,17 @@ impl ViewerClipboard {
         let gate = ClipGate { enabled, tab: tab.clone() };
         let (tx, rx) = std::sync::mpsc::channel::<Option<(Connection, mpsc::UnboundedSender<Msg>, Arc<PendingClip>)>>();
         let sta_tab = tab.clone();
+        #[cfg(windows)]
+        let paste_fence = Arc::new(crate::clipboard::PasteFence::new());
+        #[cfg(windows)]
+        let sta_fence = paste_fence.clone();
         std::thread::Builder::new().name("viewer-clipboard".into()).spawn(crate::session_log::worker(move || {
             let _runtime = rt.enter();
-            let sta = match SessionClipboard::new_for_tab(false, sta_tab.as_ref()) {
+            #[cfg(windows)]
+            let sta_result = SessionClipboard::new_for_tab_with_fence(false, sta_tab.as_ref(), sta_fence);
+            #[cfg(not(windows))]
+            let sta_result = SessionClipboard::new_for_tab(false, sta_tab.as_ref());
+            let sta = match sta_result {
                 Ok(c) => Some(c),
                 Err(e) => { log!("clipboard sharing off: {e:#}"); None }
             };
@@ -203,7 +251,21 @@ impl ViewerClipboard {
             }
             if let Some(sta) = &sta { sta.disconnect(); }
         }))?;
-        Ok(Self { tx, #[cfg(windows)] tab })
+        Ok(Self { tx, #[cfg(windows)] tab, #[cfg(windows)] paste_fence })
+    }
+
+    /// Viewer-side paste fence: waits up to `timeout` (capped at 50 ms on Windows)
+    /// for the current local clipboard copy to reach the control stream.
+    pub(crate) fn wait_clip_seq(&self, timeout: Duration) -> bool {
+        #[cfg(windows)]
+        {
+            self.paste_fence.wait_clip_seq(timeout)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = timeout;
+            true
+        }
     }
 
     pub(crate) fn bind(&self, conn: &Connection, tx: mpsc::UnboundedSender<Msg>, pending: Arc<PendingClip>) {
@@ -224,7 +286,7 @@ pub struct ClipSync {
     #[cfg(windows)]
     clip: Arc<Clipboard>,
     #[cfg(windows)]
-    binding: mpsc::UnboundedSender<(Content, u64)>,
+    binding: mpsc::UnboundedSender<(Content, u64, u32)>,
     #[cfg(target_os = "linux")]
     decode: Arc<tokio::sync::Semaphore>,
     order: Mutex<ClipOrder>,
@@ -245,7 +307,7 @@ impl ClipSync {
         host: bool,
         service: bool,
     ) -> Result<Arc<ClipSync>> {
-        Self::attach(conn, ctrl, host, &SessionClipboard::new(service)?, ClipGate { enabled: Arc::new(AtomicBool::new(true)), tab: None })
+        Self::attach(conn, ctrl, host, &SessionClipboard::new_with_role(service, host)?, ClipGate { enabled: Arc::new(AtomicBool::new(true)), tab: None })
     }
 
     fn attach(
@@ -311,6 +373,42 @@ impl ClipSync {
         let mut order = self.order.lock().unwrap();
         if self.is_enabled() { order.heard(seq); } else { order.skip_remote(seq); }
     }
+
+    pub fn on_text(&self, seq: u32, seen: u32, text: String) -> bool {
+        let Some(epoch) = self.gate.epoch() else {
+            self.order.lock().unwrap().skip_remote(seq);
+            return false;
+        };
+        if text.is_empty() || text.len() > rc_proto::proto::MAX_CLIP_TEXT_BYTES {
+            self.order.lock().unwrap().skip_remote(seq);
+            return false;
+        }
+        let mut order = self.order.lock().unwrap();
+        if self.gate.epoch() != Some(epoch) {
+            order.skip_remote(seq);
+            return false;
+        }
+        order.heard(seq);
+        if !order.apply(seq, seen) {
+            return false;
+        }
+        let len = text.len();
+        log!("clipboard: received text ({len} bytes inline)");
+        let content = Content::Text(text);
+        #[cfg(windows)]
+        if let Err(e) = self.clip.set_with_seq(&self.binding, content, epoch, seq) {
+            log!("clipboard: could not enqueue inline text: {e:#}");
+            return false;
+        }
+        #[cfg(not(windows))]
+        self.clip.set(content, epoch);
+        true
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn applied_fence(&self) -> Arc<crate::clipboard::AppliedFence> {
+        self.clip.applied_fence()
+    }
 }
 
 struct AbortOnDrop(Option<AbortHandle>);
@@ -325,7 +423,9 @@ impl Drop for AbortOnDrop {
 
 #[cfg(target_os = "linux")]
 type Changes = tokio::sync::watch::Receiver<Mutex<Option<(Content, u64)>>>;
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+type Changes = mpsc::UnboundedReceiver<(Content, u64, u32)>;
+#[cfg(all(not(windows), not(target_os = "linux")))]
 type Changes = mpsc::UnboundedReceiver<(Content, u64)>;
 
 #[cfg(target_os = "linux")]
@@ -346,22 +446,49 @@ async fn send_loop(
         let next = next_change(&mut changed);
         #[cfg(not(target_os = "linux"))]
         let next = changed.recv();
-        let (content, epoch) = tokio::select! {
+        let next_item = tokio::select! {
             _ = conn.closed() => break,
             c = next => match c {
                 Some(c) => c,
                 None => break,
             },
         };
+        #[cfg(windows)]
+        let (content, epoch, win_seq) = next_item;
+        #[cfg(not(windows))]
+        let (content, epoch) = next_item;
         let (seq, seen, service) = {
             let Some(s) = sync.upgrade() else { break };
             if s.gate.epoch() != Some(epoch) {
                 if let Some(h) = current.0.take() { h.abort(); }
+                #[cfg(windows)]
+                s.clip.mark_wire_sent(win_seq);
                 continue;
             }
             let (seq, seen) = s.order.lock().unwrap().local_copy();
             (seq, seen, s.service)
         };
+        // Fast path: UTF-8 text up to 64 KiB goes inline on the control stream.
+        if let Content::Text(text) = &content
+            && !text.is_empty()
+            && text.len() <= rc_proto::proto::MAX_CLIP_TEXT_BYTES
+        {
+            let Content::Text(text) = content else { unreachable!() };
+            let len = text.len();
+            if let Some(h) = current.0.take() {
+                h.abort();
+            }
+            let sent = ctrl.send(Msg::ClipText { seq, seen, text }).is_ok();
+            #[cfg(windows)]
+            if let Some(s) = sync.upgrade() {
+                s.clip.mark_wire_sent(win_seq);
+            }
+            if !sent {
+                break;
+            }
+            log!("clipboard: sent text ({len} bytes inline)");
+            continue;
+        }
         let mut what = content.describe();
         let t0 = Instant::now();
         let encoded = match content {
@@ -398,6 +525,8 @@ async fn send_loop(
             let Some(s) = sync.upgrade() else { break };
             let Some((format, data, paths)) = encoded.filter(|_| s.gate.epoch() == Some(epoch)) else {
                 s.order.lock().unwrap().unsent();
+                #[cfg(windows)]
+                s.clip.mark_wire_sent(win_seq);
                 continue;
             };
             if let Some(paths) = paths {
@@ -409,7 +538,12 @@ async fn send_loop(
             }
             (format, data, s.gate.clone())
         };
-        if ctrl.send(Msg::ClipOffer { seq, seen, format, bytes: data.len() as u32 }).is_err() {
+        let sent = ctrl.send(Msg::ClipOffer { seq, seen, format, bytes: data.len() as u32 }).is_ok();
+        #[cfg(windows)]
+        if let Some(s) = sync.upgrade() {
+            s.clip.mark_wire_sent(win_seq);
+        }
+        if !sent {
             break;
         }
         // A newer copy replaces one still being sent.
@@ -615,7 +749,7 @@ async fn receive_clipboard(mut r: RecvStream, sync: &ClipSync, conn: &Connection
     }
     log!("clipboard: received {} ({} KB in {recv_ms} ms)", content.describe(), len.div_ceil(1024));
     #[cfg(windows)]
-    sync.clip.set(&sync.binding, content, epoch.expect("active clipboard"))?;
+    sync.clip.set_with_seq(&sync.binding, content, epoch.expect("active clipboard"), seq)?;
     #[cfg(not(windows))]
     sync.clip.set(content, epoch.expect("active clipboard"));
     Ok(())
@@ -645,7 +779,13 @@ mod tests {
         assert_ne!(ga.epoch(), old_epoch);
         b.activate();
         let (tx, rx) = std::sync::mpsc::channel();
-        super::ViewerClipboard { tx, #[cfg(windows)] tab: Some(a) }.disconnect();
+        super::ViewerClipboard {
+            tx,
+            #[cfg(windows)]
+            tab: Some(a),
+            #[cfg(windows)]
+            paste_fence: Arc::new(crate::clipboard::PasteFence::new()),
+        }.disconnect();
         assert!(rx.recv().unwrap().is_none());
         assert!(!ga.open() && gb.open());
         gb.enabled.store(false, super::Ordering::Release);

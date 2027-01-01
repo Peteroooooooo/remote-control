@@ -1164,7 +1164,7 @@ async fn rejoin(
     }
 }
 
-type WriterSwap = Option<(SendStream, mpsc::UnboundedReceiver<Msg>)>;
+type WriterSwap = Option<(SendStream, mpsc::UnboundedReceiver<Msg>, mpsc::UnboundedReceiver<Msg>)>;
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
@@ -1364,7 +1364,9 @@ fn spawn_control_writer(
     let task = tokio::spawn(async move {
         let coalescer = InputCoalescer(WheelPolicy::SameDirectionChecked);
         let mut pacer = MousePacer::default();
-        let mut current: WriterSwap = None;
+        let mut cur_stream: Option<SendStream> = None;
+        let mut cur_clip_rx: Option<mpsc::UnboundedReceiver<Msg>> = None;
+        let mut cur_out_rx: Option<mpsc::UnboundedReceiver<Msg>> = None;
         let mut batch: Vec<StampedMsg> = Vec::with_capacity(16);
         let mut ctrl_batch: Vec<Msg> = Vec::with_capacity(16);
         let mut wire: Vec<u8> = Vec::with_capacity(256);
@@ -1372,20 +1374,50 @@ fn spawn_control_writer(
             tokio::select! {
                 biased;
                 w = writer_rx.recv() => match w {
-                    Some(Some((stream, out_rx))) => {
+                    Some(Some((stream, clip_rx, out_rx))) => {
                         pacer = MousePacer::default();
                         // Prioritize input/control ahead of audio and clipboard streams.
                         let _ = stream.set_priority(100);
                         // Drop pre-reconnect inputs so stale clicks/keys never land on a fresh host InputGuard.
                         while input_rx.try_recv().is_ok() {}
-                        current = Some((stream, out_rx));
+                        cur_stream = Some(stream);
+                        cur_clip_rx = Some(clip_rx);
+                        cur_out_rx = Some(out_rx);
                     }
                     Some(None) => {
                         pacer = MousePacer::default();
-                        current = None;
+                        cur_stream = None;
+                        cur_clip_rx = None;
+                        cur_out_rx = None;
                     }
                     None => break,
                 },
+                m = async { cur_clip_rx.as_mut().expect("active clip_rx").recv().await }, if cur_clip_rx.is_some() => {
+                    let Some(first) = m else {
+                        pacer = MousePacer::default();
+                        cur_stream = None;
+                        cur_clip_rx = None;
+                        cur_out_rx = None;
+                        continue;
+                    };
+                    ctrl_batch.clear();
+                    ctrl_batch.push(first);
+                    if let Some(rx) = cur_clip_rx.as_mut() {
+                        while let Ok(next) = rx.try_recv() {
+                            ctrl_batch.push(next);
+                        }
+                    }
+                    if let Some(s) = cur_stream.as_mut() {
+                        wire.clear();
+                        encode_stamped_batch(&mut wire, ctrl_batch.drain(..).map(StampedMsg::plain));
+                        if s.write_all(&wire).await.is_err() {
+                            cur_stream = None;
+                            cur_clip_rx = None;
+                            cur_out_rx = None;
+                            pacer = MousePacer::default();
+                        }
+                    }
+                }
                 m = input_rx.recv() => {
                     let Some(first) = m else { break };
                     batch.clear();
@@ -1393,7 +1425,7 @@ fn spawn_control_writer(
                     while let Ok(next) = input_rx.try_recv() {
                         batch.push(next);
                     }
-                    if current.is_none() {
+                    if cur_stream.is_none() {
                         batch.clear();
                         pacer = MousePacer::default();
                         continue;
@@ -1405,33 +1437,39 @@ fn spawn_control_writer(
                     coalescer.compact(&mut batch);
                     pacer.pace(&mut batch, Instant::now());
                     if batch.is_empty() { continue; }
-                    if let Some((s, _)) = current.as_mut() {
+                    if let Some(s) = cur_stream.as_mut() {
                         wire.clear();
                         encode_stamped_batch(&mut wire, batch.drain(..));
                         if s.write_all(&wire).await.is_err() {
-                            current = None;
+                            cur_stream = None;
+                            cur_clip_rx = None;
+                            cur_out_rx = None;
                             pacer = MousePacer::default();
                         }
                     }
                 }
-                m = async { current.as_mut().expect("active writer").1.recv().await }, if current.is_some() => {
+                m = async { cur_out_rx.as_mut().expect("active out_rx").recv().await }, if cur_out_rx.is_some() => {
                     let Some(first) = m else {
                         pacer = MousePacer::default();
-                        current = None;
+                        cur_stream = None;
+                        cur_clip_rx = None;
+                        cur_out_rx = None;
                         continue;
                     };
                     ctrl_batch.clear();
                     ctrl_batch.push(first);
-                    if let Some((_, rx)) = current.as_mut() {
+                    if let Some(rx) = cur_out_rx.as_mut() {
                         while let Ok(next) = rx.try_recv() {
                             ctrl_batch.push(next);
                         }
                     }
-                    if let Some((s, _)) = current.as_mut() {
+                    if let Some(s) = cur_stream.as_mut() {
                         wire.clear();
                         encode_stamped_batch(&mut wire, ctrl_batch.drain(..).map(StampedMsg::plain));
                         if s.write_all(&wire).await.is_err() {
-                            current = None;
+                            cur_stream = None;
+                            cur_clip_rx = None;
+                            cur_out_rx = None;
                             pacer = MousePacer::default();
                         }
                     }
@@ -1440,12 +1478,14 @@ fn spawn_control_writer(
                     tokio::time::sleep_until(pacer.deadline().expect("pending move").into()).await;
                 }, if pacer.deadline().is_some() => {
                     if let Some(m) = pacer.flush(Instant::now())
-                        && let Some((s, _)) = current.as_mut()
+                        && let Some(s) = cur_stream.as_mut()
                     {
                         wire.clear();
                         encode_stamped_batch(&mut wire, std::iter::once(m));
                         if s.write_all(&wire).await.is_err() {
-                            current = None;
+                            cur_stream = None;
+                            cur_clip_rx = None;
+                            cur_out_rx = None;
                         }
                     }
                 }
@@ -1470,11 +1510,12 @@ fn spawn_conn_tasks(
     token: u64,
 ) -> ConnTasks {
     let (out_tx, out_rx) = mpsc::unbounded_channel::<Msg>();
+    let (clip_ctrl_tx, clip_ctrl_rx) = mpsc::unbounded_channel::<Msg>();
     let (rx_ev_tx, rx_ev_rx) = mpsc::unbounded_channel::<RxEvent>();
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<Msg>();
     let (aux_in_tx, aux_rx) = mpsc::unbounded_channel::<Msg>();
-    let clip = Arc::new(crate::clipboard::ClipSession::new(conn.clone(), out_tx.clone()));
-    let _ = writer_tx.send(Some((send, out_rx)));
+    let clip = Arc::new(crate::clipboard::ClipSession::new(conn.clone(), clip_ctrl_tx));
+    let _ = writer_tx.send(Some((send, clip_ctrl_rx, out_rx)));
 
     let reader = tokio::spawn(async move {
         let mut scratch = Vec::new();
@@ -2189,6 +2230,13 @@ async fn run_session(
                 }
                 Msg::ClipOffer { seq, .. } => {
                     tasks.clip.on_offer(seq);
+                }
+                Msg::ClipText { seq, seen, text } => {
+                    if peer.clipboard_sync.load(Ordering::Relaxed) {
+                        tasks.clip.on_text(seq, seen, &text, &cb, token);
+                    } else {
+                        tasks.clip.skip_remote(seq);
+                    }
                 }
                 _ => {}
             },

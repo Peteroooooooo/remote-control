@@ -197,6 +197,7 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
             if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
                 if crate::toolbar::dismiss() {
+                    super::sync_tsf_active();
                     super::invalidate_absolute_position();
                     let bit = match msg {
                         WM_LBUTTONDOWN => 1u8 << 0,
@@ -231,6 +232,7 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 }
             }
             if active() && !crate::toolbar::has_modal_popup() && !crate::toolbar::has_popup() {
+                super::input::flush_deferred_win();
                 let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16;
                 send(Msg::Wheel { delta, horizontal: msg == WM_MOUSEHWHEEL });
             }
@@ -255,6 +257,7 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 if msg == WM_KEYDOWN && wparam.0 == VK_ESCAPE.0 as usize {
                     super::invalidate_absolute_position();
                     crate::toolbar::dismiss();
+                    super::sync_tsf_active();
                     refresh_cursor(hwnd);
                     return LRESULT(0);
                 }
@@ -276,6 +279,7 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             install_hook();
             set_focused(true);
             sync_lock_keys();
+            super::sync_tsf_active();
             if captured()
                 && !crate::toolbar::has_popup()
                 && !crate::toolbar::has_modal_popup()
@@ -285,6 +289,9 @@ unsafe fn picture_proc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
         }
         WM_KILLFOCUS => {
+            if let Some(tsf) = native_ctx.tsf.borrow().as_ref() {
+                tsf.set_active(false);
+            }
             set_focused(false);
             release_on_focus_loss();
             native_ctx.input.skip_up.set(0);
@@ -661,6 +668,7 @@ unsafe fn wndproc_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) 
             return unsafe { DefWindowProcW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
         }
         WM_DESTROY => {
+            super::ui_ctx().tsf.borrow_mut().take();
             win.displays.cancel_dock();
             super::unlock_dialog::destroy_on_ui();
             super::keymap_dialog::destroy_on_ui();

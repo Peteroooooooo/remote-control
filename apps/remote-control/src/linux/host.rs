@@ -774,6 +774,7 @@ struct Channels {
     audio: watch::Sender<proto::AudioCfg>,
     audio_wanted: AtomicBool,
     clips: watch::Sender<Option<share::Decision>>,
+    clip_transfers: mpsc::Sender<share::Transfer>,
     allow_lock_wait: bool,
     allow_privacy: bool,
     privacy: Arc<crate::privacy::BacklightPrivacy>,
@@ -1139,6 +1140,7 @@ async fn stream(
         audio,
         audio_wanted: AtomicBool::new(false),
         clips,
+        clip_transfers: incoming.clone(),
         output: lease.output.clone(),
         gate: gate.clone(),
         allow_lock_wait,
@@ -1566,6 +1568,41 @@ async fn handle_with_guard(
                 ch.gate.reject(reason.into());
             }
         }
+        Msg::ClipText { seq, seen, text } => {
+            let offer = (seq, seen, rc_viewer::clipboard::FORMAT_TEXT, text.len());
+            // A late duplicate must not revive a superseded or rejected offer.
+            if ch.clips.borrow().is_some_and(|last| last.offer.0 >= seq) {
+                return Ok(());
+            }
+            let enabled = ch.gate.clip_sync.load(Ordering::Acquire);
+            let reason = if !enabled {
+                None
+            } else if !active || !access.clipboard {
+                Some("Clipboard is paused or not authorized.")
+            } else if seq == 0 {
+                Some("Invalid clipboard sequence.")
+            } else if text.is_empty()
+                || text.len() > rc_proto::proto::MAX_CLIP_TEXT_BYTES
+                || text.as_bytes().contains(&0)
+            {
+                Some("Clipboard text must be between 1 byte and 64 KiB without NUL bytes.")
+            } else {
+                None
+            };
+            let allowed = enabled && reason.is_none();
+            let decision = share::Decision {
+                offer,
+                allowed,
+                generation,
+                file_gen: ch.gate.files.lock().unwrap().generation,
+            };
+            ch.clips.send_replace(Some(decision));
+            if let Some(reason) = reason {
+                ch.gate.reject(reason.into());
+            } else if allowed {
+                let _ = ch.clip_transfers.try_send(share::Transfer::text(decision, text));
+            }
+        }
         Msg::SetPrivacyScreen { on, .. } => {
             if !on {
                 ch.privacy.disable().await;
@@ -1827,6 +1864,7 @@ mod tests {
             audio: watch::channel(proto::AudioCfg { enabled: false, ..Default::default() }).0,
             audio_wanted: AtomicBool::new(false),
             clips: watch::channel(None).0,
+            clip_transfers: mpsc::channel(4).0,
             allow_lock_wait: false,
             allow_privacy: false,
             privacy: Arc::new(crate::privacy::BacklightPrivacy::default()),
@@ -2159,6 +2197,12 @@ mod tests {
         assert!(!ch.clips.borrow().unwrap().allowed);
         handle(offer(3), &access, &ch, &tx).await?;
         assert!(ch.clips.borrow().unwrap().allowed);
+        let (clip_tx, mut clip_rx) = mpsc::channel(4);
+        ch.clip_transfers = clip_tx;
+        handle(Msg::ClipText { seq: 4, seen: 0, text: "hello".into() }, &access, &ch, &tx).await?;
+        assert!(ch.clips.borrow().unwrap().allowed);
+        let transfer = clip_rx.try_recv().expect("inline text delivered");
+        assert!(matches!(transfer.content(), IncomingClip::Text(s) if s == "hello"));
         Ok(())
     }
 

@@ -422,6 +422,9 @@ fn deactivate_tab_on_ui(ui: Rc<ViewerUiCtx>, session: Arc<WindowInstance>) {
         rh.suspend();
     }
     with_ui_and_session(ui, session.clone(), || {
+        if let Some(tsf) = super::ui_ctx().tsf.borrow().as_ref() {
+            tsf.set_active(false);
+        }
         input::release_remote_keys();
         super::game_mouse::clear_auto();
         input::release_mouse_capture();
@@ -469,8 +472,14 @@ fn activate_tab_on_ui(
             unsafe {
                 let _ = SetFocus(Some(picture));
             }
-        } else if let Some(tc) = session.tab_clipboard.get() {
-            tc.activate_if_unowned();
+            super::sync_tsf_active();
+        } else {
+            if let Some(tsf) = super::ui_ctx().tsf.borrow().as_ref() {
+                tsf.set_active(false);
+            }
+            if let Some(tc) = session.tab_clipboard.get() {
+                tc.activate_if_unowned();
+            }
         }
         show_title(hwnd);
         placement::place_picture(hwnd);

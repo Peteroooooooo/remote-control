@@ -1843,7 +1843,7 @@ enum InjectCmd {
     Pen { display: DisplayRect, phase: u8, x: u16, y: u16, pressure: u16, tilt_x: i8, tilt_y: i8, flags: u8 },
     Wheel { display: DisplayRect, delta: i16, horizontal: bool },
     Magnify { display: DisplayRect, phase: u8, delta: i16 },
-    Key { display: DisplayRect, scan: u16, down: bool },
+    Key { display: DisplayRect, scan: u16, down: bool, clip_seq: u32 },
     LockKeys { valid: u8, mask: u8 },
     Text { display: DisplayRect, text: String },
     FocusWindow {
@@ -2402,6 +2402,8 @@ async fn control_loop(
     let ime_session = Arc::new(crate::ime_target::Session::new(conn.clone(), sh.clone(), privacy.clone(), sampled.clone()));
     #[cfg(any(windows, target_os = "macos"))]
     let ime = Arc::downgrade(&ime_session);
+    #[cfg(windows)]
+    let inj_applied_fence = clip.map(ClipSync::applied_fence);
     let inj_thread = std::thread::Builder::new().name("inject".into()).spawn(move || {
         #[cfg(windows)]
         let mut inj = Injector::new(init_display).with_extra_info(inject_tag);
@@ -2423,6 +2425,8 @@ async fn control_loop(
         let mut last_touch_check = Instant::now();
         #[cfg(windows)]
         let mut input_generation = touch_output.output.generation();
+        #[cfg(windows)]
+        let (mut lctrl_down, mut rctrl_down, mut lshift_down, mut rshift_down) = (false, false, false, false);
         #[cfg(any(windows, target_os = "macos"))]
         let mut left_down = None;
         loop {
@@ -2462,6 +2466,7 @@ async fn control_loop(
                 let current = touch_output.output.generation();
                 if input_generation != current {
                     left_down = None;
+                    (lctrl_down, rctrl_down, lshift_down, rshift_down) = (false, false, false, false);
                     inj.release_all("display_changed");
                     inj.refresh_virtual_desktop(true);
                     if let Some(gp) = &mut gamepad_host { gp.release_all(); }
@@ -2556,7 +2561,27 @@ async fn control_loop(
                     inj.magnify(phase, delta);
                 }
                 InjectCmd::LockKeys { valid, mask } => inj.sync_lock_keys(valid, mask),
-                InjectCmd::Key { display, scan, down } => {
+                InjectCmd::Key { display, scan, down, clip_seq } => {
+                    #[cfg(not(windows))]
+                    let _ = clip_seq;
+                    #[cfg(windows)]
+                    {
+                        match scan {
+                            0x1D => lctrl_down = down,
+                            0xE01D => rctrl_down = down,
+                            0x2A => lshift_down = down,
+                            0x36 => rshift_down = down,
+                            _ => {}
+                        }
+                        if down
+                            && ((scan == 0x2F && (lctrl_down || rctrl_down))
+                                || (scan == 0xE052 && (lshift_down || rshift_down)))
+                            && clip_seq != 0
+                            && let Some(fence) = &inj_applied_fence
+                        {
+                            fence.wait_applied(clip_seq, Duration::from_millis(45));
+                        }
+                    }
                     inj.set_display(display);
                     inj.key(scan, down);
                 }
@@ -2579,6 +2604,8 @@ async fn control_loop(
                 InjectCmd::ReleaseAll { display, reason } => {
                     #[cfg(any(windows, target_os = "macos"))]
                     { left_down = None; }
+                    #[cfg(windows)]
+                    { (lctrl_down, rctrl_down, lshift_down, rshift_down) = (false, false, false, false); }
                     inj.set_display(display);
                     inj.release_all(reason);
                     if let Some(gp) = &mut gamepad_host { gp.release_all(); }
@@ -2651,6 +2678,7 @@ async fn control_loop(
     let guard_epoch = Instant::now();
     let mut input_guard = crate::input_guard::InputGuard::new();
     let mut batch_verdict = crate::input_guard::InputVerdict::Accept;
+    let mut last_clip_seq: u32 = 0;
     let mut last_client_key_req: Option<Instant> = None;
     const MIN_CLIENT_KEYFRAME_GAP: Duration = Duration::from_millis(450);
     let result = loop {
@@ -2798,7 +2826,7 @@ async fn control_loop(
             }
             Msg::Key { scan, down } => {
                 if matches!(batch_verdict, crate::input_guard::InputVerdict::Accept) {
-                    let _ = send_input(InjectCmd::Key { display, scan, down });
+                    let _ = send_input(InjectCmd::Key { display, scan, down, clip_seq: last_clip_seq });
                 }
             }
             Msg::TextInput { text } => {
@@ -3067,7 +3095,7 @@ async fn control_loop(
             Msg::SendSas => {
                 if !read_only {
                     for (scan, down) in [(0x38, true), (0x1D, true), (0x01, true), (0x01, false), (0x1D, false), (0x38, false)] {
-                        let _ = send_input(InjectCmd::Key { display, scan, down });
+                        let _ = send_input(InjectCmd::Key { display, scan, down, clip_seq: 0 });
                     }
                 }
             }
@@ -3303,6 +3331,11 @@ async fn control_loop(
             Msg::ClipOffer { seq, .. } => {
                 if let Some(c) = clip {
                     c.on_offer(seq);
+                }
+            }
+            Msg::ClipText { seq, seen, text } => {
+                if let Some(c) = clip && c.on_text(seq, seen, text) {
+                    last_clip_seq = seq;
                 }
             }
             Msg::Audio(cfg) => {

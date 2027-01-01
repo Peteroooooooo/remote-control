@@ -354,6 +354,11 @@ pub(super) fn spawn_ctrl_read(
                         c.offer(seq);
                     }
                 }
+                Msg::ClipText { seq, seen, text } => {
+                    if let Some(c) = &clip {
+                        c.text(seq, seen, text);
+                    }
+                }
                 Msg::HostAudioState { volume, muted } if !window::detached() => {
                     crate::audio::config::on_host_audio_state(volume, muted);
                 }

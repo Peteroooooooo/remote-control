@@ -503,7 +503,7 @@ impl Default for Settings {
             file_save_dir: None,
             group_order: Vec::new(),
             hotkeys: hotkeys::Hotkeys::default(),
-            local_passthrough: hotkeys::LocalPassthrough::EMPTY,
+            local_passthrough: hotkeys::LocalPassthrough::default(),
         }
     }
 }
@@ -622,9 +622,17 @@ impl Settings {
         if let Some(raw) = local_passthrough_raw {
             match hotkeys::LocalPassthrough::parse_csv(&raw) {
                 Ok(lp) if lp.validate_against(s.hotkeys).is_ok() => s.local_passthrough = lp,
-                Ok(_) => crate::log!("local_passthrough in {} conflicts with app shortcuts; ignoring", path.display()),
-                Err(err) => crate::log!("invalid local_passthrough in {}: {err}; ignoring", path.display()),
+                Ok(_) => {
+                    crate::log!("local_passthrough in {} conflicts with app shortcuts; ignoring", path.display());
+                    s.local_passthrough = hotkeys::LocalPassthrough::EMPTY;
+                }
+                Err(err) => {
+                    crate::log!("invalid local_passthrough in {}: {err}; ignoring", path.display());
+                    s.local_passthrough = hotkeys::LocalPassthrough::EMPTY;
+                }
             }
+        } else if s.local_passthrough.validate_against(s.hotkeys).is_err() {
+            s.local_passthrough = hotkeys::LocalPassthrough::EMPTY;
         }
         s.relays.retain(|r| !given.contains(&r.urls));
         s.primary &= s.relays.first().is_some_and(|r| r.enabled);
@@ -677,8 +685,13 @@ impl Settings {
                 text += &format!("{}={value}\n", action.setting());
             }
         }
-        if !self.local_passthrough.is_empty() {
-            text += &format!("local_passthrough={}\n", self.local_passthrough.format_csv());
+        if self.local_passthrough != hotkeys::LocalPassthrough::default() {
+            let value = if self.local_passthrough.is_empty() {
+                "-".to_owned()
+            } else {
+                self.local_passthrough.format_csv()
+            };
+            text += &format!("local_passthrough={value}\n");
         }
         write_atomic(path, text.as_bytes())
     }
@@ -1096,15 +1109,17 @@ mod tests {
 
     #[test]
     #[cfg(feature = "desktop")]
-    fn local_passthrough_persists_omits_empty_and_ignores_conflicts() {
+    fn local_passthrough_persists_omits_default_and_ignores_conflicts() {
         let dir = temp("local-passthrough");
         let path = settings_path(&dir.join("device.key"));
         let mut s = Settings { name: "fixture".into(), ..Settings::default() };
+        assert_eq!(s.local_passthrough.format_csv(), "Win+H");
         s.save(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("local_passthrough="));
+        assert_eq!(Settings::load(&path).local_passthrough, hotkeys::LocalPassthrough::default());
 
-        let lp = hotkeys::LocalPassthrough::parse_csv("F12,Ctrl+Shift+A,PrintScreen").unwrap();
+        let lp = hotkeys::LocalPassthrough::parse_csv("Win+H,F12,Ctrl+Shift+A,RAlt,CapsLock").unwrap();
         s.save_local_passthrough(&path, lp).unwrap();
         assert_eq!(Settings::load(&path).local_passthrough, lp);
 
@@ -1113,12 +1128,15 @@ mod tests {
         assert_eq!(Settings::load(&path).local_passthrough, hotkeys::LocalPassthrough::EMPTY);
         std::fs::write(&path, "local_passthrough=Ctrl+Alt+Shift+Q\n").unwrap();
         assert_eq!(Settings::load(&path).local_passthrough, hotkeys::LocalPassthrough::EMPTY);
+        // Existing custom shortcut on Win+H disables default Win+H passthrough instead of conflicting.
+        std::fs::write(&path, "hk_fullscreen=Win+H\n").unwrap();
+        assert_eq!(Settings::load(&path).local_passthrough, hotkeys::LocalPassthrough::EMPTY);
 
         // Lock-time validation catches disk-vs-memory divergence in both directions.
         std::fs::write(&path, "hk_fullscreen=F12\n").unwrap();
         let mut stale = Settings::default();
         assert!(stale.save_local_passthrough(&path, lp).is_err());
-        assert_eq!(stale.local_passthrough, hotkeys::LocalPassthrough::EMPTY);
+        assert_eq!(stale.local_passthrough, hotkeys::LocalPassthrough::default());
 
         std::fs::write(&path, "local_passthrough=F12\n").unwrap();
         let f12_fs = hotkeys::Hotkeys::default()
@@ -1126,9 +1144,14 @@ mod tests {
         assert!(stale.save_hotkeys(&path, f12_fs).is_err());
         assert_eq!(stale.hotkeys, hotkeys::Hotkeys::default());
 
+        // Explicit empty persists as `-` and reloads as EMPTY (does not revert to Win+H).
         s.save_local_passthrough(&path, hotkeys::LocalPassthrough::EMPTY).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("local_passthrough="));
+        assert!(text.lines().any(|l| l == "local_passthrough=-"));
+        assert_eq!(Settings::load(&path).local_passthrough, hotkeys::LocalPassthrough::EMPTY);
+        // Explicit empty value in file also loads as EMPTY.
+        std::fs::write(&path, "local_passthrough=\n").unwrap();
+        assert_eq!(Settings::load(&path).local_passthrough, hotkeys::LocalPassthrough::EMPTY);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -487,6 +487,10 @@ pub(super) fn run_connected(
                     )
                     .map_err(|e| log!("clipboard sharing off: {e:#}"))
                     .ok();
+                    #[cfg(windows)]
+                    if let Some(c) = &clipboard {
+                        window::set_clipboard_fence(c.clone());
+                    }
                 }
             }
             sh.hint.store(crate::proto::HINT_NONE, Ordering::SeqCst);
@@ -512,7 +516,7 @@ pub(super) fn run_connected(
             }
             let (conn_ctrl_tx, conn_ctrl_rx) = mpsc::unbounded_channel::<Msg>();
             let v_handle = rt
-                .spawn(crate::session_log::task(video_rx::run(conn.clone(), frames.clone(), first_video.received.clone(), conn_ctrl_tx, Some(rx_ev_rx), counters.clone(), make_sim(a), primary.then(|| audio_tx.clone()))));
+                .spawn(crate::session_log::task(video_rx::run(conn.clone(), frames.clone(), first_video.received.clone(), conn_ctrl_tx.clone(), Some(rx_ev_rx), counters.clone(), make_sim(a), primary.then(|| audio_tx.clone()))));
             let asked = Instant::now();
             let res = rt.block_on(while_open(Some(&conn), async {
                 loop {
@@ -551,7 +555,7 @@ pub(super) fn run_connected(
             }))?;
             match res {
                 Ok((w, h, enc)) => {
-                    if let (Some(clipboard), Some(clip)) = (&clipboard, clip) { clipboard.bind(&conn, plain_tx.clone(), clip); }
+                    if let (Some(clipboard), Some(clip)) = (&clipboard, clip) { clipboard.bind(&conn, conn_ctrl_tx, clip); }
                     *sh.active_conn.lock().unwrap() = conn.clone();
                     *sh.last_heard.lock().unwrap() = Instant::now();
                     let _ = writer_tx.send(Some((send, lock_keys.clone(), conn_ctrl_rx)));
@@ -711,11 +715,10 @@ pub(super) fn run_connected(
         }));
     }
     {
-        let (sh, wstate, clipboard, plain_tx, writer_tx, frames, counters, audio_tx, audio_reset) = (
+        let (sh, wstate, clipboard, writer_tx, frames, counters, audio_tx, audio_reset) = (
             sh.clone(),
             wstate.clone(),
             clipboard.clone(),
-            plain_tx.clone(),
             writer_tx.clone(),
             frames.clone(),
             counters.clone(),
@@ -1066,7 +1069,7 @@ pub(super) fn run_connected(
                     let scope_current = !rescope || crate::popout_link::next(bound_scope, &window::pinned_display().unwrap_or_default())
                         .is_some_and(|(v, _)| v == attempt_scope);
                     if ready && scope_current && new_conn.close_reason().is_none() {
-                        if let (Some(clipboard), Some(clip)) = (&clipboard, new_clip) { clipboard.bind(&new_conn, plain_tx.clone(), clip); }
+                        if let (Some(clipboard), Some(clip)) = (&clipboard, new_clip) { clipboard.bind(&new_conn, conn_ctrl_tx.clone(), clip); }
                         if rescope {
                             bound_scope = attempt_scope;
                             popout_picture_wait(false);
