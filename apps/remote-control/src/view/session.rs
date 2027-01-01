@@ -1500,6 +1500,7 @@ mod tests {
             net::CLOSE_NOT_MET,
             net::CLOSE_BUSY,
             net::CLOSE_LOCKED,
+            net::CLOSE_RDP,
             net::CLOSE_DISCONNECTED,
             net::CLOSE_STOPPED,
             net::CLOSE_SHUTDOWN,
@@ -1508,7 +1509,7 @@ mod tests {
         ] {
             assert_eq!(rejoin_for(&app_close(code), false), None, "code {code}");
         }
-        for code in [net::CLOSE_DENIED, net::CLOSE_BUSY, net::CLOSE_LOCKED, net::CLOSE_NO_ANSWER] {
+        for code in [net::CLOSE_DENIED, net::CLOSE_BUSY, net::CLOSE_LOCKED, net::CLOSE_RDP, net::CLOSE_NO_ANSWER] {
             assert_eq!(terminal_close_code(&app_close(code)), Some(code));
         }
         assert_eq!(terminal_close_code(&app_close(net::CLOSE_HANDOFF)), None);

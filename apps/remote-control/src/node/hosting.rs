@@ -564,15 +564,16 @@ fn file_grant(sh: &Shared, st: &St, peer: EndpointId, #[cfg(linux_desktop)] unlo
     } else {
         Err(net::CLOSE_NOT_MET)
     };
-    inbound_desktop_grant(candidate, unlocked, st.settings.lock_control, private, busy)
+    inbound_desktop_grant(candidate, unlocked, st.settings.lock_control, private, busy, locked_or_rdp_close())
 }
 
 #[cfg(feature = "desktop")]
 fn inbound_desktop_grant(
-    candidate: Result<FileAccess, u32>, unlocked: bool, lock_control: bool, private: bool, busy: bool,
+    candidate: Result<FileAccess, u32>, unlocked: bool, lock_control: bool, private: bool, busy: bool, locked_code: u32,
 ) -> Result<FileAccess, u32> {
     if candidate == Ok(FileAccess::Own) && (unlocked || lock_control) { return candidate; }
-    if !unlocked || private { return Err(net::CLOSE_LOCKED); }
+    if !unlocked { return Err(locked_code); }
+    if private { return Err(net::CLOSE_LOCKED); }
     if busy { return Err(net::CLOSE_BUSY); }
     candidate
 }
@@ -587,15 +588,17 @@ fn file_outbound_grants_ignore_receive_only_guards() {
     store.add(peer).auto_accept = true;
     let own = outbound_grant(me, false, &store, peer, false);
     assert_eq!(own, Ok(FileAccess::Own));
-    assert_eq!(inbound_desktop_grant(own, false, false, false, false), Err(net::CLOSE_LOCKED));
-    assert_eq!(inbound_desktop_grant(own, false, true, false, false), own);
+    assert_eq!(inbound_desktop_grant(own, false, false, false, false, net::CLOSE_LOCKED), Err(net::CLOSE_LOCKED));
+    assert_eq!(inbound_desktop_grant(own, false, false, false, false, net::CLOSE_RDP), Err(net::CLOSE_RDP));
+    assert_eq!(inbound_desktop_grant(own, false, true, false, false, net::CLOSE_RDP), own);
     store.get_mut(&peer).unwrap().auto_accept = false;
     let ask = outbound_grant(me, false, &store, peer, false);
     assert_eq!(ask, Ok(FileAccess::Ask));
-    assert_eq!(inbound_desktop_grant(ask, false, true, false, false), Err(net::CLOSE_LOCKED));
-    assert_eq!(inbound_desktop_grant(ask, true, false, true, false), Err(net::CLOSE_LOCKED));
-    assert_eq!(inbound_desktop_grant(ask, true, false, false, true), Err(net::CLOSE_BUSY));
-    assert_eq!(inbound_desktop_grant(ask, true, false, false, false), ask);
+    assert_eq!(inbound_desktop_grant(ask, false, true, false, false, net::CLOSE_LOCKED), Err(net::CLOSE_LOCKED));
+    assert_eq!(inbound_desktop_grant(ask, false, true, false, false, net::CLOSE_RDP), Err(net::CLOSE_RDP));
+    assert_eq!(inbound_desktop_grant(ask, true, false, true, false, net::CLOSE_RDP), Err(net::CLOSE_LOCKED));
+    assert_eq!(inbound_desktop_grant(ask, true, false, false, true, net::CLOSE_LOCKED), Err(net::CLOSE_BUSY));
+    assert_eq!(inbound_desktop_grant(ask, true, false, false, false, net::CLOSE_LOCKED), ask);
     assert_eq!(outbound_grant(me, false, &store, unknown, true), ask);
     assert_eq!(outbound_grant(me, false, &store, unknown, false), Err(net::CLOSE_NOT_MET));
     assert_eq!(outbound_grant(me, true, &store, peer, true), Err(net::CLOSE_NOT_MET));
@@ -707,7 +710,7 @@ async fn admit_files(sh: &Shared, conn: &Connection, peer: EndpointId, preview: 
         let name = sh.shown_name(&st, &peer);
         if access != FileAccess::Ask { return Ok((access, name)); }
         #[cfg(win_mac_desktop)]
-        if !consent_desktop_shown() { return Err(net::CLOSE_LOCKED); }
+        if !consent_desktop_shown() { return Err(locked_or_rdp_close()); }
         st.reserve_access_prompt(&name)?;
         name
     };
@@ -716,7 +719,7 @@ async fn admit_files(sh: &Shared, conn: &Connection, peer: EndpointId, preview: 
     sh.st.lock().unwrap().asking = None;
     sh.changed();
     #[cfg(win_mac_desktop)]
-    if !consent_desktop_shown() { return Err(net::CLOSE_LOCKED); }
+    if !consent_desktop_shown() { return Err(locked_or_rdp_close()); }
     approved?;
     Ok((FileAccess::Ask, name))
 }
@@ -743,7 +746,7 @@ pub(super) fn text_access(sh: &Shared) -> Result<(), u16> {
             && desktop::session_username(session).is_some()
     };
     #[cfg(windows)]
-    let unlocked = desktop::session_locked(false).map(|locked| !locked && desktop::user_desktop_shown());
+    let unlocked = desktop::session_locked(desktop::enabled()).map(|locked| !locked && desktop::user_desktop_shown());
     #[cfg(target_os = "macos")]
     let (logged_in, unlocked) = match desktop::lock_state() {
         desktop::LockState::Unlocked => (true, Some(true)),
@@ -1566,10 +1569,32 @@ async fn send_admin_denied(send: &mut iroh::endpoint::SendStream) {
     let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
 }
 
+fn rdp_active() -> bool {
+    #[cfg(windows)]
+    { desktop::active_rdp_session() }
+    #[cfg(not(windows))]
+    { false }
+}
+
+fn locked_close_code(rdp: bool) -> u32 {
+    if rdp { net::CLOSE_RDP } else { net::CLOSE_LOCKED }
+}
+
+fn locked_or_rdp_close() -> u32 {
+    locked_close_code(rdp_active())
+}
+
 // Check before consulting any current session, LINGER slot or service handoff.
 pub(super) fn check_access(
     st: &St, device: &EndpointId, access: Access, unlocked: impl FnOnce() -> bool,
 ) -> Result<(), u32> {
+    check_access_for(st, device, access, unlocked, false)
+}
+
+pub(super) fn check_access_for(
+    st: &St, device: &EndpointId, access: Access, unlocked: impl FnOnce() -> bool, rdp: bool,
+) -> Result<(), u32> {
+    let locked_code = locked_close_code(rdp);
     match access {
         Access::AdminWrite => {
             let saved = st.store.get(device).ok_or(net::CLOSE_NOT_MET)?;
@@ -1579,7 +1604,7 @@ pub(super) fn check_access(
             if !st.store.get(device).is_some_and(|d| d.auto_accept) {
                 #[cfg(win_mac_desktop)]
                 {
-                    if !unlocked() { return Err(net::CLOSE_LOCKED); }
+                    if !unlocked() { return Err(locked_code); }
                     return Ok(());
                 }
                 #[cfg(not(win_mac_desktop))]
@@ -1598,7 +1623,7 @@ pub(super) fn check_access(
         #[cfg(win_mac_desktop)]
         Access::Desktop => {}
     }
-    if !st.settings.lock_control && !unlocked() { return Err(net::CLOSE_LOCKED); }
+    if !st.settings.lock_control && !unlocked() { return Err(locked_code); }
     Ok(())
 }
 
@@ -1728,7 +1753,7 @@ async fn admit_inner(
         if !desktop_shown() && st.hosting.as_ref().is_some_and(|h| h.term_granted && h.uses == 0) {
             st.hosting = None;
         }
-        check_access(&st, &device, access, desktop_shown)?;
+        check_access_for(&st, &device, access, desktop_shown, rdp_active())?;
         #[cfg(win_mac_desktop)]
         check_update_handoff(&sh.pending_update)?;
         let name = sh.shown_name(&st, &device);
@@ -1801,7 +1826,7 @@ async fn admit_inner(
         #[cfg(win_mac_desktop)]
         {
             if !consent_desktop_shown() {
-                return Err(net::CLOSE_LOCKED);
+                return Err(locked_or_rdp_close());
             }
             let is_term = matches!(access, Access::Shell | Access::Command);
             if is_term && st.hosting.as_ref().is_some_and(|h| h.id == device && h.term_granted) {
@@ -1934,7 +1959,7 @@ async fn admit_inner(
         st.asking = None;
         #[cfg(win_mac_desktop)]
         check_update_handoff(&sh.pending_update)?;
-        if !consent_desktop_shown() { return Err(net::CLOSE_LOCKED); }
+        if !consent_desktop_shown() { return Err(locked_or_rdp_close()); }
         match answer {
             Answer::Deny => return Err(net::CLOSE_DENIED),
             Answer::NoAnswer | Answer::Cancelled => return Err(net::CLOSE_NO_ANSWER),

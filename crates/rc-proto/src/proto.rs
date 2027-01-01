@@ -91,6 +91,8 @@ pub const CLOSE_LAYOUT_BUSY: u32 = 16;
 pub const CLOSE_REPLACED: u32 = 17;
 /// Privacy screen protection was interrupted (e.g. secure desktop / UAC) and the session was closed to protect local privacy.
 pub const CLOSE_PRIVACY_INTERRUPTED: u32 = 18;
+/// The host's console is occupied by an active Windows Remote Desktop (RDP) session.
+pub const CLOSE_RDP: u32 = 19;
 
 
 /// Largest control message accepted. Bulk data (clipboard) goes on its own streams.

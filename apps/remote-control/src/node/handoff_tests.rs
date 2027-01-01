@@ -2372,6 +2372,13 @@ fn terminal_and_admin_writes_require_current_owner_and_lock_policy() -> Result<(
             }
             // AdminWrite strictly requires auto_accept on every platform.
             assert_eq!(check_access(&st, &paired, Access::AdminWrite, || true), Err(net::CLOSE_LOCKED));
+            assert_eq!(super::hosting::check_access_for(&st, &paired, Access::AdminWrite, || true, true), Err(net::CLOSE_LOCKED));
+            #[cfg(win_mac_desktop)]
+            {
+                let expected = if lock_control { Ok(()) } else { Err(net::CLOSE_RDP) };
+                assert_eq!(super::hosting::check_access_for(&st, &allowed, Access::Desktop, || false, true), expected);
+                assert_eq!(super::hosting::check_access_for(&st, &paired, Access::Shell, || false, true), Err(net::CLOSE_RDP));
+            }
             assert_eq!(check_access(&st, &removed, Access::AdminWrite, || true), Err(net::CLOSE_NOT_MET));
             assert_eq!(check_access(&st, &id(96), Access::AdminWrite, || true), Err(net::CLOSE_NOT_MET));
             assert_eq!(check_access(&st, &allowed, Access::AdminWrite, || false).is_ok(), lock_control);

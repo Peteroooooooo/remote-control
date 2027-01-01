@@ -29,7 +29,7 @@ use rc_proto::{
     i18n::{is_english, tr, tr_for},
     proto::{
         ALPN, AudioCfg, CAN_HEVC, CLOSE_BUSY, CLOSE_DENIED, CLOSE_DISCONNECTED, CLOSE_HANDOFF,
-        CLOSE_CAPTURE_FAILED, CLOSE_DISPLAY_UNAVAILABLE, CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_SHUTDOWN,
+        CLOSE_CAPTURE_FAILED, CLOSE_DISPLAY_UNAVAILABLE, CLOSE_LOCKED, CLOSE_NO_ANSWER, CLOSE_NO_DIRECT, CLOSE_NOT_MET, CLOSE_RDP, CLOSE_SHUTDOWN,
         CLOSE_STOPPED, CLOSE_TAKEN_OVER, CLOSE_USER_EXIT, CLOSE_PRIVACY_REBIND, CLOSE_LAYOUT_BUSY,
         CLOSE_REPLACED, CLOSE_PRIVACY_INTERRUPTED, CursorImage, HINT_ELEVATED, HINT_LOCKED, HINT_MAC_PERMISSION,
         HINT_NO_DISPLAY, HINT_NONE, HINT_RDP, HINT_UAC, Msg, Quality, STREAM_AUDIO, STREAM_AUX,
@@ -578,6 +578,11 @@ fn close_reason_text_for(err: &ConnectionError, en: bool, privacy_error: Option<
             en,
             "对方电脑已锁屏。如需锁屏连接，请在电脑端开启「允许锁屏控制」并将本设备设为「我的设备」",
             "The computer is locked. To connect, enable control while locked on the computer and add this device to My Devices.",
+        ),
+        CLOSE_RDP => tr_for(
+            en,
+            "对方正被 Windows 远程桌面 (RDP) 占用，请先断开 RDP 后再连接",
+            "The computer is in a Windows Remote Desktop (RDP) session. Disconnect RDP first, then reconnect.",
         ),
         CLOSE_NO_DIRECT => tr_for(en, "未能建立直连或自建中转通道", "Couldn't connect directly or through a self-hosted relay."),
         CLOSE_DISCONNECTED => tr_for(en, "对方已主动断开连接", "The computer ended the connection."),
@@ -2710,6 +2715,7 @@ mod tests {
             CLOSE_NOT_MET,
             CLOSE_BUSY,
             CLOSE_LOCKED,
+            CLOSE_RDP,
             CLOSE_DISCONNECTED,
             CLOSE_TAKEN_OVER,
             CLOSE_STOPPED,
@@ -2898,6 +2904,7 @@ mod tests {
             (true, "is locked", "capture the screen", "can't send video"),
         ] {
             assert!(close_reason_text_for(&app_close(CLOSE_LOCKED), en, None).contains(locked));
+            assert!(close_reason_text_for(&app_close(CLOSE_RDP), en, None).contains("RDP"));
             assert!(close_reason_text_for(&failed, en, None).contains(capture));
             assert!(close_reason_text_for(&failed, en, None).ends_with(": detail"));
             assert!(close_reason_text_for(&app_close(9999), en, None).contains("code 9999"));

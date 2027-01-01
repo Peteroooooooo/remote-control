@@ -372,7 +372,7 @@ pub fn ask_with_preview(name: &str, kind: Kind, wait: Duration, preview: &str) -
             Err(e) => log!("confirmation popup: {e:#}"),
             _ => {}
         }
-        if popup.kind == Kind::Text && crate::desktop::session_locked(false) != Some(false) { return; }
+        if popup.kind == Kind::Text && crate::desktop::session_locked(crate::desktop::enabled()) != Some(false) { return; }
         if let Err(e) = run(popup, &h, &c) {
             log!("confirmation popup could not open: {e:#}");
         }
