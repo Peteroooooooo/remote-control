@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" role="img" aria-label="Illustrative macOS device hub layout">
+  <defs>
+    <linearGradient id="wall" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#121d2d"/><stop offset=".55" stop-color="#0d1420"/><stop offset="1" stop-color="#050812"/></linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#ffffff" stop-opacity=".18"/><stop offset="1" stop-color="#9fc7ee" stop-opacity=".08"/></linearGradient>
+    <linearGradient id="blue" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#b5d2f2"/><stop offset="1" stop-color="#4c76ad"/></linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="160%"><feDropShadow dx="0" dy="26" stdDeviation="28" flood-color="#000" flood-opacity=".45"/></filter>
+    <filter id="blur"><feGaussianBlur stdDeviation="26"/></filter>
+  </defs>
+  <rect width="1600" height="900" fill="url(#wall)"/>
+  <ellipse cx="800" cy="130" rx="420" ry="90" fill="#5c8ec6" opacity=".22" filter="url(#blur)"/>
+  <ellipse cx="220" cy="430" rx="220" ry="240" fill="#2a9f98" opacity=".14" filter="url(#blur)"/>
+  <ellipse cx="1370" cy="470" rx="220" ry="240" fill="#8470b8" opacity=".12" filter="url(#blur)"/>
+  <rect x="118" y="76" width="1364" height="748" rx="42" fill="#07101d" stroke="#b5d2f2" stroke-opacity=".18" filter="url(#shadow)"/>
+  <rect x="118" y="76" width="1364" height="748" rx="42" fill="url(#glass)" opacity=".8"/>
+  <rect x="118" y="76" width="1364" height="64" rx="42" fill="#15263e" opacity=".74"/>
+  <circle cx="164" cy="108" r="9" fill="#f26b62"/><circle cx="194" cy="108" r="9" fill="#f3c95e"/><circle cx="224" cy="108" r="9" fill="#56c56c"/>
+  <text x="280" y="116" fill="#eaf2ff" font-family="Inter,Arial,sans-serif" font-size="24" font-weight="700">Remote Control · Device Hub</text>
+  <rect x="152" y="174" width="300" height="600" rx="28" fill="#091322" stroke="#ffffff" stroke-opacity=".08"/>
+  <text x="188" y="224" fill="#eaf2ff" font-family="Inter,Arial,sans-serif" font-size="28" font-weight="700">Devices</text>
+  <text x="188" y="266" fill="#87a0bd" font-family="Inter,Arial,sans-serif" font-size="17">Available now</text>
+  <g font-family="Inter,Arial,sans-serif" font-size="18" fill="#dbe8f7">
+    <rect x="178" y="300" width="248" height="72" rx="18" fill="#1b3c63" stroke="#7da6d8" stroke-opacity=".55"/><circle cx="208" cy="336" r="17" fill="#b5d2f2"/><text x="242" y="332">Studio Mac</text><text x="242" y="354" fill="#7da6d8" font-size="14">Online · 6 ms</text>
+    <rect x="178" y="388" width="248" height="72" rx="18" fill="#132235"/><circle cx="208" cy="424" r="17" fill="#89a1bd"/><text x="242" y="420">MacBook Pro</text><text x="242" y="442" fill="#7da6d8" font-size="14">Online · 12 ms</text>
+    <rect x="178" y="476" width="248" height="72" rx="18" fill="#132235"/><circle cx="208" cy="512" r="17" fill="#89a1bd"/><text x="242" y="508">Home PC</text><text x="242" y="530" fill="#7da6d8" font-size="14">Online · 18 ms</text>
+  </g>
+  <rect x="492" y="174" width="944" height="600" rx="30" fill="#091321" stroke="#ffffff" stroke-opacity=".08"/>
+  <rect x="532" y="220" width="864" height="84" rx="22" fill="#12263e"/><text x="572" y="272" fill="#eaf2ff" font-family="Inter,Arial,sans-serif" font-size="27" font-weight="700">Studio Mac</text><text x="1170" y="270" fill="#56d77b" font-family="Inter,Arial,sans-serif" font-size="18">● Online · Direct</text>
+  <rect x="532" y="334" width="864" height="356" rx="24" fill="#0c1727"/>
+  <rect x="564" y="368" width="512" height="286" rx="20" fill="#101c2d" stroke="#7da6d8" stroke-opacity=".35"/>
+  <rect x="590" y="400" width="250" height="16" rx="8" fill="#7da6d8" opacity=".62"/><rect x="590" y="438" width="420" height="12" rx="6" fill="#3f5c7d"/><rect x="590" y="466" width="364" height="12" rx="6" fill="#314964"/><rect x="590" y="494" width="438" height="12" rx="6" fill="#314964"/><rect x="590" y="522" width="290" height="12" rx="6" fill="#314964"/>
+  <rect x="1110" y="368" width="252" height="286" rx="20" fill="#13253a"/><circle cx="1236" cy="450" r="50" fill="url(#blue)" opacity=".7"/><rect x="1164" y="536" width="144" height="12" rx="6" fill="#52789f"/>
+  <text x="532" y="730" fill="#7d93ac" font-family="Inter,Arial,sans-serif" font-size="15">Illustrative layout · built from the live macOS device hub reference</text>
+</svg>
+

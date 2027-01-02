@@ -1,0 +1,600 @@
+/* ==========================================================================
+   Bespoke Screen Animation — Verify (ThinkPad X1 Carbon, Windows, #fbc081)
+   ========================================================================== */
+/* === Verify (ThinkPad X1 Carbon / Windows) — Bespoke Log Audit & Pull Animation === */
+.anim-verify {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  overflow: hidden;
+  box-sizing: border-box;
+  --v-accent: var(--station, #fbc081);
+  --v-green: #4ade80;
+  --v-green-deep: #062818;
+  --v-surface: rgba(11, 16, 24, 0.88);
+  --v-border: rgba(251, 192, 129, 0.3);
+}
+.anim-verify *,
+.anim-verify *::before,
+.anim-verify *::after {
+  box-sizing: border-box;
+}
+
+/* Dark ThinkPad inspector window sitting cleanly above the Windows taskbar */
+.verify-win {
+  position: absolute;
+  top: 5.5cqw;
+  bottom: 11cqw;
+  left: 10cqw;
+  width: 80cqw;
+  display: flex;
+  flex-direction: column;
+  border-radius: 3.4cqw;
+  background: var(--v-surface);
+  border: 1cqw solid var(--v-border);
+  box-shadow:
+    0 3cqw 8cqw rgba(0, 0, 0, 0.44),
+    inset 0 0.7cqw 0 rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(1cqw);
+  -webkit-backdrop-filter: blur(1cqw);
+  overflow: hidden;
+  transform-origin: left center;
+  transition: transform 0.5s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.35s ease;
+}
+
+/* Windows-style dark titlebar */
+.verify-titlebar {
+  flex: none;
+  height: 7.8cqw;
+  padding: 0 3.2cqw;
+  display: flex;
+  align-items: center;
+  gap: 2.2cqw;
+  background: rgba(255, 255, 255, 0.045);
+  border-bottom: 0.7cqw solid rgba(255, 255, 255, 0.09);
+}
+.verify-led {
+  width: 2.5cqw;
+  height: 2.5cqw;
+  border-radius: 50%;
+  flex: none;
+  background: var(--v-accent);
+  box-shadow: 0 0 2.4cqw rgba(251, 192, 129, 0.7);
+  transition: background 0.3s ease, box-shadow 0.3s ease;
+}
+.verify-title-bar {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: #fff3e2;
+  font: 600 3.8cqw/1 ui-monospace, Consolas, monospace;
+}
+.verify-win-ctrls {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2.2cqw;
+  opacity: 0.55;
+}
+.verify-win-ctrls i {
+  display: block;
+  width: 2.4cqw;
+  height: 2.4cqw;
+  position: relative;
+}
+.verify-win-ctrls i:nth-child(1)::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0.4cqw;
+  height: 0.75cqw;
+  border-radius: 0.5cqw;
+  background: #e2e8f0;
+}
+.verify-win-ctrls i:nth-child(2) {
+  border: 0.7cqw solid #e2e8f0;
+  border-radius: 0.45cqw;
+}
+.verify-win-ctrls i:nth-child(3)::before,
+.verify-win-ctrls i:nth-child(3)::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 2.8cqw;
+  height: 0.7cqw;
+  border-radius: 0.5cqw;
+  background: #e2e8f0;
+  translate: -50% -50%;
+}
+.verify-win-ctrls i:nth-child(3)::before { rotate: 45deg; }
+.verify-win-ctrls i:nth-child(3)::after { rotate: -45deg; }
+
+/* Log row stack */
+.verify-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  margin: 1.5cqw 2cqw;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-around;
+  overflow: hidden;
+}
+.verify-row {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 2.4cqw;
+  flex: 0 1 23%;
+  min-height: 0;
+  padding: 0 2cqw;
+  border-radius: 1.8cqw;
+  background: rgba(255, 255, 255, 0.04);
+  border: 0.6cqw solid rgba(255, 255, 255, 0.05);
+  transition: background 0.3s ease, border-color 0.3s ease;
+}
+.verify-pip {
+  width: 2.2cqw;
+  height: 2.2cqw;
+  border-radius: 0.7cqw;
+  flex: none;
+  background: rgba(251, 192, 129, 0.45);
+  transition: background 0.3s ease;
+}
+.verify-lines {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 2cqw;
+}
+.verify-stub {
+  width: var(--stub-w, 18%);
+  height: 2cqw;
+  border-radius: 1cqw;
+  flex: none;
+  background: rgba(251, 192, 129, 0.32);
+}
+.verify-bar {
+  width: var(--bar-w, 56%);
+  height: 2.2cqw;
+  border-radius: 1.1cqw;
+  background: rgba(235, 244, 255, 0.56);
+  transition: background 0.3s ease;
+}
+.verify-tick {
+  margin-left: auto;
+  flex: none;
+  height: min(5.2cqw, 90%);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: rgba(251, 192, 129, 0.08);
+  border: 0.9cqw solid rgba(251, 192, 129, 0.38);
+  color: var(--v-green-deep);
+  transition: background 0.25s ease, border-color 0.25s ease, box-shadow 0.25s ease;
+}
+.verify-tick svg {
+  width: 72%;
+  height: 72%;
+  display: block;
+  opacity: 0;
+  transform: scale(0.35);
+  transition: opacity 0.25s ease, transform 0.25s ease;
+}
+
+/* Warm amber scanning beam */
+.verify-beam {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 11cqw;
+  z-index: 2;
+  opacity: 0;
+  background: linear-gradient(
+    180deg,
+    rgba(251, 192, 129, 0) 0%,
+    rgba(251, 192, 129, 0.24) 68%,
+    rgba(251, 192, 129, 0.88) 94%,
+    #fff4de 100%
+  );
+  border-bottom: 1.2cqw solid var(--v-accent);
+  box-shadow: 0 1cqw 5cqw rgba(251, 192, 129, 0.72);
+  transform: translateY(-100%);
+}
+
+/* Stylized report document card (right export lane) */
+.verify-doc {
+  position: absolute;
+  right: 4.5cqw;
+  bottom: calc(16% + 19cqw);
+  width: 17cqw;
+  height: 17cqw;
+  z-index: 2;
+  opacity: 0;
+  transform: translateY(10cqw) scale(0.8);
+  transition: opacity 0.35s ease, transform 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.verify-doc-sheet {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  padding: 2cqw 1.8cqw;
+  border-radius: 2.6cqw;
+  background: linear-gradient(160deg, #fffdf9 0%, #f4e9d8 100%);
+  border: 1.1cqw solid var(--v-accent);
+  box-shadow:
+    0 2.6cqw 6.5cqw rgba(0, 0, 0, 0.45),
+    0 0 0 0.7cqw rgba(251, 192, 129, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 1cqw;
+  transition: border-color 0.35s ease, box-shadow 0.35s ease;
+}
+.verify-doc-fold {
+  position: absolute;
+  top: -0.4cqw;
+  right: -0.4cqw;
+  width: 6.2cqw;
+  height: 6.2cqw;
+  border-bottom-left-radius: 1.4cqw;
+  background: linear-gradient(225deg, #0b131d 48%, #e9c99b 50%, #f7dcb0 100%);
+}
+.verify-doc-tag {
+  width: 58%;
+  height: 2.8cqw;
+  border-radius: 1.2cqw;
+  background: #d9822b;
+}
+.verify-doc-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 1cqw;
+}
+.verify-doc-lines span {
+  display: flex;
+  align-items: center;
+  gap: 1.4cqw;
+}
+.verify-doc-lines span::before {
+  content: '';
+  flex: 1;
+  height: 1.8cqw;
+  border-radius: 1cqw;
+  background: rgba(30, 41, 59, 0.34);
+}
+.verify-doc-lines span:nth-child(2)::before {
+  flex: 0.78;
+}
+.verify-doc-lines span:nth-child(3)::before {
+  flex: 0.9;
+}
+.verify-doc-lines span::after {
+  content: '';
+  width: 2.2cqw;
+  height: 2.2cqw;
+  border-radius: 50%;
+  flex: none;
+  background: #16a34a;
+}
+
+/* Upward transfer arrow shown during export */
+.verify-doc-lift {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 1.4cqw);
+  width: 8cqw;
+  height: 7.5cqw;
+  translate: -50% 0;
+  color: var(--v-accent);
+  opacity: 0;
+  filter: drop-shadow(0 0 2.2cqw rgba(251, 192, 129, 0.75));
+}
+.verify-doc-lift svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+/* Synced confirmation badge on the report card */
+.verify-doc-sync {
+  position: absolute;
+  right: -2.6cqw;
+  bottom: -2.6cqw;
+  width: 9.2cqw;
+  height: 9.2cqw;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--v-green);
+  border: 1.2cqw solid #0b141e;
+  color: var(--v-green-deep);
+  box-shadow: 0 0 3.2cqw rgba(74, 222, 128, 0.65);
+  opacity: 0;
+  transform: scale(0.45);
+  transition: opacity 0.3s ease, transform 0.35s cubic-bezier(0.22, 1.5, 0.38, 1);
+}
+.verify-doc-sync svg {
+  width: 68%;
+  height: 68%;
+  display: block;
+}
+
+/* === Static / Reduced-Motion / Paused States === */
+/* Step 1 static snapshot: mid-audit beam + first 2 rows verified + lifted report */
+.agent-scenario-board[data-step="1"] .verify-win {
+  transform: translateX(-7cqw) scale(0.81);
+  border-color: rgba(251, 192, 129, 0.62);
+}
+.agent-scenario-board[data-step="1"] .verify-beam {
+  opacity: 0.92;
+  top: 54%;
+  transform: translateY(-100%);
+}
+.agent-scenario-board[data-step="1"] .verify-row[data-row="1"],
+.agent-scenario-board[data-step="1"] .verify-row[data-row="2"] {
+  background: rgba(74, 222, 128, 0.08);
+  border-color: rgba(74, 222, 128, 0.16);
+}
+.agent-scenario-board[data-step="1"] .verify-row[data-row="3"] {
+  background: rgba(251, 192, 129, 0.18);
+  border-color: rgba(251, 192, 129, 0.42);
+}
+.agent-scenario-board[data-step="1"] .verify-row[data-row="1"] .verify-pip,
+.agent-scenario-board[data-step="1"] .verify-row[data-row="2"] .verify-pip {
+  background: var(--v-green);
+}
+.agent-scenario-board[data-step="1"] .verify-row[data-row="1"] .verify-tick,
+.agent-scenario-board[data-step="1"] .verify-row[data-row="2"] .verify-tick {
+  background: var(--v-green);
+  border-color: var(--v-green);
+  box-shadow: 0 0 2.4cqw rgba(74, 222, 128, 0.5);
+}
+.agent-scenario-board[data-step="1"] .verify-row[data-row="1"] .verify-tick svg,
+.agent-scenario-board[data-step="1"] .verify-row[data-row="2"] .verify-tick svg {
+  opacity: 1;
+  transform: scale(1);
+}
+.agent-scenario-board[data-step="1"] .verify-doc {
+  opacity: 1;
+  transform: translateY(-1cqw) scale(1);
+}
+.agent-scenario-board[data-step="1"] .verify-doc-lift {
+  opacity: 0.95;
+}
+
+/* Step 2 (Gather): all rows verified green, report card rests cleanly synced */
+.agent-scenario-board[data-step="2"] .verify-win {
+  transform: translateX(-7cqw) scale(0.81);
+  border-color: rgba(117, 245, 198, 0.46);
+}
+.agent-scenario-board[data-step="2"] .verify-led {
+  background: var(--v-green);
+  box-shadow: 0 0 2.6cqw rgba(74, 222, 128, 0.78);
+}
+.agent-scenario-board[data-step="2"] .verify-row {
+  background: rgba(74, 222, 128, 0.08);
+  border-color: rgba(74, 222, 128, 0.16);
+}
+.agent-scenario-board[data-step="2"] .verify-pip {
+  background: var(--v-green);
+}
+.agent-scenario-board[data-step="2"] .verify-bar {
+  background: rgba(236, 253, 245, 0.82);
+}
+.agent-scenario-board[data-step="2"] .verify-tick {
+  background: var(--v-green);
+  border-color: var(--v-green);
+  box-shadow: 0 0 2.4cqw rgba(74, 222, 128, 0.48);
+}
+.agent-scenario-board[data-step="2"] .verify-tick svg {
+  opacity: 1;
+  transform: scale(1);
+}
+.agent-scenario-board[data-step="2"] .verify-doc {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+.agent-scenario-board[data-step="2"] .verify-doc-sheet {
+  border-color: var(--v-green);
+  box-shadow:
+    0 2.4cqw 6cqw rgba(0, 0, 0, 0.4),
+    0 0 0 1cqw rgba(74, 222, 128, 0.28);
+}
+.agent-scenario-board[data-step="2"] .verify-doc-sync {
+  opacity: 1;
+  transform: scale(1);
+}
+
+/* === Keyframe Choreography (Motion-Safe Only) === */
+@media (prefers-reduced-motion: no-preference) {
+  /* Step 0 (Observe): calm live-standby pulse */
+  .agent-scenario-board[data-running="true"][data-step="0"] .anim-verify .verify-led {
+    animation: verify-led-breathe 2.2s ease-in-out infinite;
+  }
+  .agent-scenario-board[data-running="true"][data-step="0"] .anim-verify .verify-row {
+    animation: verify-row-standby 2.4s ease-in-out calc(var(--row-delay) * 0.45) infinite;
+  }
+
+  /* Step 1 (Dispatch): amber beam sweeps top-to-bottom -> sequential green ticks -> doc lifts */
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-verify .verify-win {
+    animation: verify-win-shift 0.6s cubic-bezier(0.22, 1, 0.36, 1) calc(1.3s + var(--lag, 0ms)) both;
+  }
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-verify .verify-beam {
+    animation: verify-beam-sweep 1.28s linear calc(0.15s + var(--lag, 0ms)) both;
+  }
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-verify .verify-row {
+    animation: verify-row-scan 0.55s ease-out calc(var(--row-delay) + var(--lag, 0ms)) both;
+  }
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-verify .verify-pip {
+    animation: verify-pip-ok 0.4s ease-out calc(var(--row-delay) + var(--lag, 0ms)) both;
+  }
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-verify .verify-bar {
+    animation: verify-bar-ok 0.42s ease-out calc(var(--row-delay) + var(--lag, 0ms)) both;
+  }
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-verify .verify-tick {
+    animation: verify-tick-pop 0.46s cubic-bezier(0.22, 1.55, 0.38, 1) calc(var(--row-delay) + var(--lag, 0ms)) both;
+  }
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-verify .verify-tick svg {
+    animation: verify-check-in 0.38s cubic-bezier(0.22, 1.4, 0.38, 1) calc(var(--row-delay) + 0.07s + var(--lag, 0ms)) both;
+  }
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-verify .verify-doc {
+    animation: verify-doc-uplift 1.45s cubic-bezier(0.22, 1, 0.36, 1) calc(1.45s + var(--lag, 0ms)) both;
+  }
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-verify .verify-doc-lift {
+    animation: verify-arrow-float 0.85s ease-out calc(1.6s + var(--lag, 0ms)) 2 both;
+  }
+
+  /* Step 2 (Gather): crisp synced dock & confirmation badge pop */
+  .agent-scenario-board[data-running="true"][data-step="2"] .anim-verify .verify-doc {
+    animation: verify-doc-settle 0.55s cubic-bezier(0.22, 1, 0.36, 1) var(--lag, 0ms) both;
+  }
+  .agent-scenario-board[data-running="true"][data-step="2"] .anim-verify .verify-doc-sheet {
+    animation: verify-sync-glow 0.95s ease-out calc(0.1s + var(--lag, 0ms)) both;
+  }
+  .agent-scenario-board[data-running="true"][data-step="2"] .anim-verify .verify-doc-sync {
+    animation: verify-badge-pop 0.5s cubic-bezier(0.22, 1.65, 0.38, 1) calc(0.14s + var(--lag, 0ms)) both;
+  }
+
+@keyframes verify-led-breathe {
+  0%, 100% { opacity: 0.6; transform: scale(0.92); }
+  50% { opacity: 1; transform: scale(1.1); }
+}
+
+@keyframes verify-row-standby {
+  0%, 100% { border-color: rgba(255, 255, 255, 0.05); }
+  50% { border-color: rgba(251, 192, 129, 0.24); }
+}
+
+@keyframes verify-beam-sweep {
+  0% { opacity: 0; top: 0; }
+  10% { opacity: 1; }
+  88% { opacity: 0.96; }
+  100% { opacity: 0; top: 100%; }
+}
+
+@keyframes verify-row-scan {
+  0% {
+    background: rgba(255, 255, 255, 0.04);
+    border-color: rgba(255, 255, 255, 0.05);
+  }
+  38% {
+    background: rgba(251, 192, 129, 0.26);
+    border-color: rgba(251, 192, 129, 0.58);
+  }
+  100% {
+    background: rgba(74, 222, 128, 0.08);
+    border-color: rgba(74, 222, 128, 0.16);
+  }
+}
+
+@keyframes verify-pip-ok {
+  0% { background: rgba(251, 192, 129, 0.45); }
+  38% { background: #fbc081; }
+  100% { background: #4ade80; }
+}
+
+@keyframes verify-bar-ok {
+  0% { background: rgba(235, 244, 255, 0.56); }
+  38% { background: #fff4de; }
+  100% { background: rgba(236, 253, 245, 0.84); }
+}
+
+@keyframes verify-tick-pop {
+  0% {
+    background: rgba(251, 192, 129, 0.08);
+    border-color: rgba(251, 192, 129, 0.38);
+    box-shadow: none;
+    transform: scale(0.92);
+  }
+  45% {
+    background: #4ade80;
+    border-color: #4ade80;
+    box-shadow: 0 0 3.4cqw rgba(74, 222, 128, 0.85);
+    transform: scale(1.18);
+  }
+  100% {
+    background: #4ade80;
+    border-color: #4ade80;
+    box-shadow: 0 0 2.4cqw rgba(74, 222, 128, 0.48);
+    transform: scale(1);
+  }
+}
+
+@keyframes verify-check-in {
+  0% { opacity: 0; transform: scale(0.3); }
+  65% { opacity: 1; transform: scale(1.12); }
+  100% { opacity: 1; transform: scale(1); }
+}
+
+@keyframes verify-win-shift {
+  0% {
+    transform: translateX(0) scale(1);
+    border-color: rgba(251, 192, 129, 0.6);
+  }
+  100% {
+    transform: translateX(-7cqw) scale(0.81);
+    border-color: rgba(251, 192, 129, 0.46);
+  }
+}
+
+@keyframes verify-doc-uplift {
+  0% {
+    opacity: 0;
+    transform: translateY(4cqw) scale(0.76);
+  }
+  32% {
+    opacity: 1;
+    transform: translateY(-1.2cqw) scale(1.04);
+  }
+  68% {
+    opacity: 1;
+    transform: translateY(-0.6cqw) scale(1);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(-1cqw) scale(1);
+  }
+}
+
+@keyframes verify-arrow-float {
+  0% { opacity: 0; transform: translateY(2.4cqw); }
+  35% { opacity: 1; transform: translateY(0); }
+  100% { opacity: 0; transform: translateY(-3.2cqw); }
+}
+
+@keyframes verify-doc-settle {
+  0% { transform: translateY(-2.4cqw) scale(1.02); }
+  100% { transform: translateY(0) scale(1); }
+}
+
+@keyframes verify-sync-glow {
+  0% {
+    box-shadow:
+      0 2.4cqw 6cqw rgba(0, 0, 0, 0.4),
+      0 0 0 0.4cqw rgba(74, 222, 128, 0.72);
+  }
+  100% {
+    box-shadow:
+      0 2.4cqw 6cqw rgba(0, 0, 0, 0.4),
+      0 0 0 1cqw rgba(74, 222, 128, 0.28);
+  }
+}
+
+@keyframes verify-badge-pop {
+  0% { opacity: 0; transform: scale(0.35); }
+  65% { opacity: 1; transform: scale(1.16); }
+  100% { opacity: 1; transform: scale(1); }
+}
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .anim-verify * { transition: none; }
+}

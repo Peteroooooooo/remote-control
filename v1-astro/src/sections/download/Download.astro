@@ -1,0 +1,874 @@
+---
+// Section 11: download (DESIGN.md §3.11 + §8.9)
+// Platform cards (Windows, Android, iOS prerelease with 4 visible sideload steps),
+// private relay card (with 3 required ports), online demo card (with shared.demoCaveat),
+// and footer links. Visitor OS card orders first via html[data-os].
+import { demoPath, repoDoc, type Lang } from '../../lib/i18n.ts';
+import {
+  CNB_RELEASES_URL,
+  RELEASES_URL,
+  REPO_URL,
+  formatDate,
+  formatSize,
+  shortHash,
+  type Asset,
+  type Platform,
+  type Releases,
+} from '../../lib/release.ts';
+import { shared } from '../../lib/ui-copy.ts';
+import SectionHead from '../../components/SectionHead.astro';
+import Tag from '../../components/Tag.astro';
+import Icon from '../../components/Icon.astro';
+import { copy } from './copy.ts';
+
+interface Props {
+  lang: Lang;
+  release: Releases;
+}
+
+const { lang, release } = Astro.props;
+const c = copy[lang];
+const s = shared[lang];
+
+const esc = (str: string) =>
+  str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+function metaHtml(template: string, platform: Platform, asset: Asset): string {
+  return template
+    .split(/(\{version\}|\{date\}|\{size\})/)
+    .map((part) => {
+      if (part === '{version}') return `<span data-rc-version="${platform}">${esc(asset.version)}</span>`;
+      if (part === '{date}') return `<span data-rc-date="${platform}">${esc(formatDate(asset.publishedAt))}</span>`;
+      if (part === '{size}') return `<span data-rc-size="${platform}">${esc(formatSize(asset.size))}</span>`;
+      return esc(part);
+    })
+    .join('');
+}
+
+function iosLinkHtml(template: string, ios: Asset): string {
+  return template
+    .split(/(\{version\})/)
+    .map((part) =>
+      part === '{version}' ? `<span data-rc-version="ios">${esc(ios.version)}</span>` : esc(part),
+    )
+    .join('');
+}
+
+const androidGuideUrl = repoDoc('docs/guides/android.md', lang);
+const relayDocsUrl = repoDoc('apps/rc-relay/README.md', lang);
+const homeRelayUrl = repoDoc('docs/guides/home-relay.md', lang);
+const iosReleaseUrl = `${RELEASES_URL}/tag/${release.ios.tag}`;
+
+const win = release.windows;
+const and = release.android;
+const ios = release.ios;
+---
+
+<section id="download" class="section section--band download" aria-labelledby="download-h">
+  <div class="container">
+    <SectionHead id="download" label={c.label} title={c.title} lead={c.lead} />
+
+    <p class="small dl-stale" data-rc-stale hidden>
+      <Icon name="info" size={16} />
+      <span>{c.stale}</span>
+    </p>
+
+    <div class="dl-stack">
+      <!-- Row 1: Windows, Android, iOS -->
+      <div class="dl-platforms" data-reveal-group>
+        <!-- Windows -->
+        <article class="card dl-card dl-card--windows" data-reveal>
+          <header class="dl-card__head">
+            <div class="dl-card__title-group">
+              <span class="dl-card__icon" aria-hidden="true">
+                <Icon name="laptop" size={20} />
+              </span>
+              <div>
+                <h3 class="h3">{c.windows.title}</h3>
+                <p class="small dl-card__role">{c.windows.role}</p>
+              </div>
+            </div>
+            <span class="dl-detected">{c.detected}</span>
+          </header>
+
+          <div class="dl-file">
+            <span class="dl-file__name mono">{c.windows.file}</span>
+            <span class="dl-file__meta mono" set:html={metaHtml(c.meta, 'windows', win)} />
+          </div>
+
+          <div class="dl-actions">
+            <a class="btn btn--primary btn--sm" href={win.url} data-rc-href="windows">
+              <Icon name="download" size={16} />
+              <span>{c.windows.github}</span>
+            </a>
+            {
+              win.cnbUrl && (
+                <a class="btn btn--secondary btn--sm" href={win.cnbUrl} data-rc-href="windows-cnb">
+                  <Icon name="mirror" size={16} />
+                  <span>{c.windows.cnb}</span>
+                </a>
+              )
+            }
+          </div>
+
+          <ul class="dl-req">
+            {c.windows.req.map((item) => <li>{item}</li>)}
+          </ul>
+
+          <div class="dl-verify-block">
+            <button
+              type="button"
+              class="dl-sha"
+              data-copy={win.sha256 ?? ''}
+              aria-label={c.copyHash}
+              title={c.copyHash}
+            >
+              <span class="dl-sha__lbl mono">{c.sha}</span>
+              <code class="dl-sha__val mono" data-rc-sha="windows">
+                {win.sha256 ? shortHash(win.sha256) : '—'}
+              </code>
+              <span class="dl-sha__copy">
+                <Icon name="copy" size={13} />
+                <span data-copy-label>{s.copy}</span>
+              </span>
+            </button>
+
+            <div class="dl-cmd">
+              <code class="dl-cmd__code mono" id="dl-verify-windows" data-lenis-prevent>{c.windows.verify}</code>
+              <button
+                type="button"
+                class="dl-cmd__copy"
+                data-copy="#dl-verify-windows"
+                aria-label={s.copy}
+              >
+                <Icon name="copy" size={13} />
+                <span data-copy-label>{s.copy}</span>
+              </button>
+            </div>
+          </div>
+        </article>
+
+        <!-- Android -->
+        <article class="card dl-card dl-card--android" data-reveal>
+          <header class="dl-card__head">
+            <div class="dl-card__title-group">
+              <span class="dl-card__icon" aria-hidden="true">
+                <Icon name="phone" size={20} />
+              </span>
+              <div>
+                <h3 class="h3">{c.android.title}</h3>
+                <p class="small dl-card__role">{c.android.role}</p>
+              </div>
+            </div>
+            <span class="dl-detected">{c.detected}</span>
+          </header>
+
+          <div class="dl-file">
+            <span class="dl-file__name mono">{c.android.file}</span>
+            <span class="dl-file__meta mono" set:html={metaHtml(c.meta, 'android', and)} />
+          </div>
+
+          <div class="dl-actions">
+            <a class="btn btn--primary btn--sm" href={and.url} data-rc-href="android">
+              <Icon name="download" size={16} />
+              <span>{c.android.github}</span>
+            </a>
+            {
+              and.cnbUrl && (
+                <a class="btn btn--secondary btn--sm" href={and.cnbUrl} data-rc-href="android-cnb">
+                  <Icon name="mirror" size={16} />
+                  <span>{c.android.cnb}</span>
+                </a>
+              )
+            }
+            <a
+              class="btn btn--ghost btn--sm dl-guide"
+              href={androidGuideUrl}
+              target="_blank"
+              rel="noopener"
+            >
+              <span>{c.android.guide}</span>
+              <Icon name="external" size={14} />
+            </a>
+          </div>
+
+          <ul class="dl-req">
+            {c.android.req.map((item) => <li>{item}</li>)}
+          </ul>
+
+          <div class="dl-verify-block">
+            <button
+              type="button"
+              class="dl-sha"
+              data-copy={and.sha256 ?? ''}
+              aria-label={c.copyHash}
+              title={c.copyHash}
+            >
+              <span class="dl-sha__lbl mono">{c.sha}</span>
+              <code class="dl-sha__val mono" data-rc-sha="android">
+                {and.sha256 ? shortHash(and.sha256) : '—'}
+              </code>
+              <span class="dl-sha__copy">
+                <Icon name="copy" size={13} />
+                <span data-copy-label>{s.copy}</span>
+              </span>
+            </button>
+
+            <div class="dl-cmd">
+              <code class="dl-cmd__code mono" id="dl-verify-android" data-lenis-prevent>{c.android.verify}</code>
+              <button
+                type="button"
+                class="dl-cmd__copy"
+                data-copy="#dl-verify-android"
+                aria-label={s.copy}
+              >
+                <Icon name="copy" size={13} />
+                <span data-copy-label>{s.copy}</span>
+              </button>
+            </div>
+          </div>
+        </article>
+
+        <!-- iOS / iPadOS (prerelease) -->
+        <article id="download-ios" class="card dl-card dl-card--ios" data-reveal>
+          <header class="dl-card__head">
+            <div class="dl-card__title-group">
+              <span class="dl-card__icon" aria-hidden="true">
+                <Icon name="tablet" size={20} />
+              </span>
+              <div>
+                <h3 class="h3">{c.ios.title}</h3>
+                <p class="small dl-card__role">{c.ios.role}</p>
+              </div>
+            </div>
+            <div class="dl-card__badges">
+              <span class="dl-detected">{c.detected}</span>
+              <Tag kind="prerelease" lang={lang} />
+            </div>
+          </header>
+
+          <div class="dl-file">
+            <span class="dl-file__name mono">{c.ios.file}</span>
+            <span class="dl-file__meta mono" set:html={metaHtml(c.metaIos, 'ios', ios)} />
+          </div>
+
+          <div class="dl-actions">
+            <a class="btn btn--primary btn--sm" href={ios.url} data-rc-href="ios">
+              <Icon name="download" size={16} />
+              <span>{c.ios.github}</span>
+            </a>
+            <a
+              class="btn btn--secondary btn--sm"
+              href={iosReleaseUrl}
+              data-rc-href="ios-release"
+              target="_blank"
+              rel="noopener"
+            >
+              <span>{c.ios.release}</span>
+              <Icon name="external" size={14} />
+            </a>
+          </div>
+
+          <ul class="dl-req">
+            {c.ios.req.map((item) => <li>{item}</li>)}
+          </ul>
+
+          <div class="dl-ios-guide">
+            <h4 class="dl-subhead">{c.ios.stepsTitle}</h4>
+            <ol class="dl-steps">
+              {c.ios.steps.map((step) => <li>{step}</li>)}
+            </ol>
+            <p class="small dl-ios-note">{c.ios.note}</p>
+          </div>
+
+          <div class="dl-verify-block">
+            <button
+              type="button"
+              class="dl-sha"
+              data-copy={ios.sha256 ?? ''}
+              aria-label={c.copyHash}
+              title={c.copyHash}
+            >
+              <span class="dl-sha__lbl mono">{c.sha}</span>
+              <code class="dl-sha__val mono" data-rc-sha="ios">
+                {ios.sha256 ? shortHash(ios.sha256) : '—'}
+              </code>
+              <span class="dl-sha__copy">
+                <Icon name="copy" size={13} />
+                <span data-copy-label>{s.copy}</span>
+              </span>
+            </button>
+
+            <div class="dl-cmd">
+              <code class="dl-cmd__code mono" id="dl-verify-ios" data-lenis-prevent>{c.ios.verify}</code>
+              <button
+                type="button"
+                class="dl-cmd__copy"
+                data-copy="#dl-verify-ios"
+                aria-label={s.copy}
+              >
+                <Icon name="copy" size={13} />
+                <span data-copy-label>{s.copy}</span>
+              </button>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <!-- Row 2: Private relay (cols 1-8) + Online demo (cols 9-12) -->
+      <div class="dl-secondary" data-reveal-group>
+        <article class="card dl-card dl-card--relay" data-reveal>
+          <div class="dl-relay__top">
+            <div class="dl-card__title-group">
+              <span class="dl-card__icon" aria-hidden="true">
+                <Icon name="relay" size={20} />
+              </span>
+              <div>
+                <h3 class="h3">{c.relay.title}</h3>
+                <p class="small dl-card__role">{c.relay.role}</p>
+              </div>
+            </div>
+
+            <div class="dl-relay__specs">
+              {c.relay.req.map((item) => <span class="dl-spec-pill mono">{item}</span>)}
+            </div>
+          </div>
+
+          <div class="dl-image-row">
+            <div class="dl-image-box">
+              <Icon name="docker" size={16} />
+              <code class="mono dl-image-name" id="dl-relay-image" data-lenis-prevent>{c.relay.image}</code>
+            </div>
+            <button
+              type="button"
+              class="btn btn--secondary btn--sm dl-image-btn"
+              data-copy="#dl-relay-image"
+            >
+              <Icon name="copy" size={15} />
+              <span data-copy-label>{c.relay.copyImage}</span>
+            </button>
+          </div>
+
+          <div class="dl-relay__links">
+            <a class="btn btn--secondary btn--sm" href="#relay">
+              <span>{c.relay.steps}</span>
+              <Icon name="arrow-right" size={15} />
+            </a>
+            <a class="btn btn--ghost btn--sm" href={relayDocsUrl} target="_blank" rel="noopener">
+              <span>{c.relay.docs}</span>
+              <Icon name="external" size={14} />
+            </a>
+            <a class="btn btn--ghost btn--sm" href={homeRelayUrl} target="_blank" rel="noopener">
+              <span>{c.relay.home}</span>
+              <Icon name="external" size={14} />
+            </a>
+          </div>
+        </article>
+
+        <article class="card dl-card dl-card--demo" data-reveal>
+          <div class="dl-card__title-group">
+            <span class="dl-card__icon" aria-hidden="true">
+              <Icon name="monitors" size={20} />
+            </span>
+            <h3 class="h3">{c.demo.title}</h3>
+          </div>
+
+          {/* Direct parent holds both demoCaveat and the /demo/ link (lint-html demo-link rule). */}
+          <p class="small dl-demo-caveat">{s.demoCaveat}</p>
+          <a class="btn btn--secondary btn--sm dl-demo-btn" href={demoPath(lang)}>
+            <span>{c.demo.button}</span>
+            <Icon name="arrow-right" size={15} />
+          </a>
+        </article>
+      </div>
+
+      <!-- Row 3: Release & source links -->
+      <nav class="dl-links" aria-label={c.label} data-reveal>
+        <a class="dl-link" href={RELEASES_URL} target="_blank" rel="noopener">
+          <Icon name="github" size={15} />
+          <span>{c.links.all}</span>
+          <Icon name="external" size={13} />
+        </a>
+        <a class="dl-link" href={CNB_RELEASES_URL} target="_blank" rel="noopener">
+          <Icon name="mirror" size={15} />
+          <span>{c.links.cnb}</span>
+          <Icon name="external" size={13} />
+        </a>
+        <a class="dl-link" href={REPO_URL} target="_blank" rel="noopener">
+          <Icon name="code" size={15} />
+          <span>{c.links.source}</span>
+          <Icon name="external" size={13} />
+        </a>
+        <a
+          class="dl-link"
+          href={iosReleaseUrl}
+          data-rc-href="ios-release"
+          target="_blank"
+          rel="noopener"
+        >
+          <Icon name="tablet" size={15} />
+          <span set:html={iosLinkHtml(c.links.ios, ios)} />
+          <Icon name="external" size={13} />
+        </a>
+      </nav>
+    </div>
+  </div>
+</section>
+
+<style>
+  .dl-stale {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: var(--space-5);
+    padding: 8px 14px;
+    border: 1px solid rgb(125 184 255 / .3);
+    border-radius: var(--r-3);
+    background: rgb(125 184 255 / .08);
+    color: var(--sky);
+  }
+
+  .dl-stack {
+    display: grid;
+    gap: var(--space-5);
+  }
+
+  /* Row 1: Platform cards ------------------------------------------------------------------- */
+  .dl-platforms {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-5);
+    align-items: stretch;
+  }
+
+  .dl-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+    min-width: 0;
+  }
+
+  /* Detected visitor OS card moves first and highlights with --sky border + 40% --glow-remote */
+  :global(html[data-os="windows"]) .dl-card--windows,
+  :global(html[data-os="android"]) .dl-card--android,
+  :global(html[data-os="ios"]) .dl-card--ios {
+    order: -1;
+    border-color: var(--sky);
+    box-shadow: var(--shadow-top), 0 30px 140px -20px rgb(125 184 255 / .16);
+  }
+
+  :global(html[data-os="windows"]) .dl-card--windows:hover,
+  :global(html[data-os="android"]) .dl-card--android:hover,
+  :global(html[data-os="ios"]) .dl-card--ios:hover {
+    border-color: var(--sky);
+  }
+
+  .dl-detected {
+    display: none;
+    align-items: center;
+    height: 22px;
+    padding-inline: 9px;
+    border: 1px solid rgb(125 184 255 / .45);
+    border-radius: var(--r-pill);
+    background: rgb(125 184 255 / .14);
+    color: var(--sky);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1;
+    white-space: nowrap;
+  }
+
+  :global(html[data-os="windows"]) .dl-card--windows .dl-detected,
+  :global(html[data-os="android"]) .dl-card--android .dl-detected,
+  :global(html[data-os="ios"]) .dl-card--ios .dl-detected {
+    display: inline-flex;
+  }
+
+  .dl-card__head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--space-3);
+  }
+
+  .dl-card__title-group {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    min-width: 0;
+  }
+
+  .dl-card__icon {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 38px;
+    height: 38px;
+    border-radius: var(--r-3);
+    background: var(--hair-1);
+    border: 1px solid var(--hair-2);
+    color: var(--text);
+  }
+
+  :global(html[data-os="windows"]) .dl-card--windows .dl-card__icon,
+  :global(html[data-os="android"]) .dl-card--android .dl-card__icon,
+  :global(html[data-os="ios"]) .dl-card--ios .dl-card__icon {
+    background: rgb(125 184 255 / .14);
+    border-color: rgb(125 184 255 / .35);
+    color: var(--sky);
+  }
+
+  .dl-card__role {
+    margin-top: 2px;
+  }
+
+  .dl-card__badges {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  /* File + meta strip */
+  .dl-file {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 10px 12px;
+    border-radius: var(--r-3);
+    background: rgb(11 12 15 / .45);
+    border: 1px solid var(--hair-1);
+  }
+
+  .dl-file__name {
+    font-size: .875rem;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .dl-file__meta {
+    font-size: .78rem;
+    color: var(--dim);
+  }
+
+  /* Actions */
+  .dl-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .dl-actions .btn--primary,
+  .dl-actions .btn--secondary {
+    flex: 1 1 auto;
+  }
+
+  .dl-guide {
+    padding-inline: 8px;
+  }
+
+  /* Requirements list */
+  .dl-req {
+    display: grid;
+    gap: 6px;
+    padding-left: 1.15em;
+    font-size: var(--fs-small);
+    line-height: var(--lh-small);
+    color: var(--dim);
+  }
+
+  .dl-req li::marker {
+    color: var(--faint);
+  }
+
+  /* iOS 4-step sideload block (always visible, never collapsed) */
+  .dl-ios-guide {
+    display: grid;
+    gap: 8px;
+    padding: 12px 14px;
+    border-radius: var(--r-3);
+    background: rgb(11 12 15 / .36);
+    border: 1px solid var(--hair-1);
+  }
+
+  .dl-subhead {
+    font-size: .8125rem;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .dl-steps {
+    display: grid;
+    gap: 6px;
+    padding-left: 1.25em;
+    font-size: var(--fs-small);
+    line-height: var(--lh-small);
+    color: var(--text);
+  }
+
+  .dl-steps li::marker {
+    color: var(--sky);
+    font-family: var(--font-mono);
+    font-size: .78rem;
+  }
+
+  .dl-ios-note {
+    padding-top: 4px;
+    border-top: 1px solid var(--hair-1);
+  }
+
+  /* Verification footer pinned to card bottom */
+  .dl-verify-block {
+    margin-top: auto;
+    padding-top: var(--space-4);
+    border-top: 1px solid var(--hair-1);
+    display: grid;
+    gap: 8px;
+  }
+
+  .dl-sha {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 7px 10px;
+    border: 1px solid var(--hair-2);
+    border-radius: var(--r-2);
+    background: var(--term-bg);
+    font-size: .75rem;
+    line-height: 1.2;
+    text-align: left;
+    transition:
+      border-color var(--dur-hover) var(--ease-ui),
+      background-color var(--dur-hover) var(--ease-ui);
+  }
+
+  .dl-sha:hover {
+    border-color: var(--hair-3);
+    background: var(--layer);
+  }
+
+  .dl-sha[data-copied] {
+    border-color: rgb(63 185 80 / .45);
+  }
+
+  .dl-sha__lbl {
+    flex: none;
+    color: var(--dim);
+  }
+
+  .dl-sha__val {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text);
+    padding: 0;
+    border: 0;
+    background: none;
+  }
+
+  .dl-sha__copy {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--link);
+    font-weight: 500;
+  }
+
+  .dl-sha[data-copied] .dl-sha__copy {
+    color: var(--green);
+  }
+
+  .dl-cmd {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px 6px 10px;
+    border: 1px solid var(--hair-1);
+    border-radius: var(--r-2);
+    background: var(--term-bg);
+    min-width: 0;
+  }
+
+  .dl-cmd__code {
+    flex: 1;
+    min-width: 0;
+    overflow-x: auto;
+    white-space: nowrap;
+    font-size: .75rem;
+    line-height: 1.4;
+    color: var(--term-fg);
+    padding: 0;
+    border: 0;
+    background: none;
+    scrollbar-width: thin;
+  }
+
+  .dl-cmd__copy {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding-inline: 7px;
+    border: 1px solid var(--hair-2);
+    border-radius: var(--r-1);
+    color: var(--dim);
+    font-size: 11px;
+    line-height: 1;
+    transition:
+      color var(--dur-hover) var(--ease-ui),
+      border-color var(--dur-hover) var(--ease-ui);
+  }
+
+  .dl-cmd__copy:hover {
+    color: var(--text);
+    border-color: var(--hair-3);
+  }
+
+  .dl-cmd__copy[data-copied] {
+    color: var(--green);
+    border-color: rgb(63 185 80 / .45);
+  }
+
+  /* Row 2: Relay (cols 1-8) + Demo (cols 9-12) ---------------------------------------------- */
+  .dl-secondary {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-5);
+    align-items: stretch;
+  }
+
+  .dl-card--relay {
+    justify-content: space-between;
+  }
+
+  .dl-relay__top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--space-3);
+  }
+
+  .dl-relay__specs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .dl-spec-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 5px 10px;
+    border-radius: var(--r-pill);
+    background: rgb(11 12 15 / .45);
+    border: 1px solid var(--hair-1);
+    font-size: .75rem;
+    line-height: 1.25;
+    color: var(--dim);
+  }
+
+  .dl-image-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .dl-image-box {
+    flex: 1 1 260px;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: var(--r-2);
+    border: 1px solid var(--hair-2);
+    background: var(--term-bg);
+    color: var(--dim);
+  }
+
+  .dl-image-name {
+    min-width: 0;
+    overflow-x: auto;
+    white-space: nowrap;
+    font-size: .8125rem;
+    color: var(--text);
+    padding: 0;
+    border: 0;
+    background: none;
+  }
+
+  .dl-image-btn[data-copied] {
+    color: var(--green);
+    border-color: rgb(63 185 80 / .45);
+  }
+
+  .dl-relay__links {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .dl-card--demo {
+    justify-content: flex-start;
+  }
+
+  .dl-demo-caveat {
+    flex: 1;
+  }
+
+  .dl-demo-btn {
+    align-self: flex-start;
+  }
+
+  /* Row 3: Bottom links --------------------------------------------------------------------- */
+  .dl-links {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-3) var(--space-6);
+    padding-top: var(--space-3);
+    border-top: 1px solid var(--hair-1);
+  }
+
+  .dl-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--fs-small);
+    color: var(--dim);
+    text-decoration-color: transparent;
+  }
+
+  .dl-link:hover {
+    color: var(--link);
+    text-decoration-color: currentColor;
+  }
+
+  /* Breakpoints ----------------------------------------------------------------------------- */
+  @media (width >= 768px) {
+    .dl-secondary {
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+    }
+
+    .dl-card--relay {
+      grid-column: span 8;
+    }
+
+    .dl-card--demo {
+      grid-column: span 4;
+    }
+  }
+
+  @media (width >= 1024px) {
+    .dl-platforms {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+</style>

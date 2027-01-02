@@ -1,0 +1,120 @@
+---
+// Code in a window (DESIGN.md 2.8): `.win` chrome, `.term` body, copy button top-right.
+// No syntax colouring except comments in --dim.
+//   <CodeBlock code={yaml} lang="yaml" title="docker-compose.yml" locale={lang} />
+//   <CodeBlock code={bat} lang="bat" title="部署.bat" id="fleet-bat" locale={lang} />
+// `lang` is the code language; `locale` is the page language for the Copy label (default zh).
+// `id` (optional) names the <pre>; by default it is derived from the code text.
+// The copy button uses the global [data-copy="#id"] handler from copy-button.ts.
+import type { Lang } from '../lib/i18n.ts';
+import { shared } from '../lib/ui-copy.ts';
+import Icon from './Icon.astro';
+
+interface Props {
+  code: string;
+  lang?: 'powershell' | 'yaml' | 'bat' | 'text';
+  title?: string;
+  copy?: boolean;
+  locale?: Lang;
+  id?: string;
+  class?: string;
+}
+
+const { code, lang = 'text', title, copy = true, locale = 'zh', id, class: className } = Astro.props;
+
+function hash(s: string): string {
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+  return (h >>> 0).toString(36);
+}
+const preId = id ?? `code-${hash(`${title ?? ''}\n${code}`)}`;
+
+const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/** Index where a comment starts on this line, or -1. Quotes are respected for `#`. */
+function commentStart(line: string): number {
+  if (lang === 'bat') return /^\s*(rem\b|::)/i.test(line) ? 0 : -1;
+  if (lang !== 'powershell' && lang !== 'yaml') return -1;
+  let quote: string | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '#' && (i === 0 || /\s/.test(line[i - 1]))) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+const html = code
+  .replace(/\n$/, '')
+  .split('\n')
+  .map((line) => {
+    const at = commentStart(line);
+    if (at < 0) return esc(line);
+    return `${esc(line.slice(0, at))}<span class="c">${esc(line.slice(at))}</span>`;
+  })
+  .join('\n');
+const label = title ?? (lang === 'text' ? '' : lang);
+---
+
+<figure class:list={['win', 'codeblock', className]}>
+  <div class="win__bar">
+    <span class="win__title mono">{label}</span>
+    {
+      copy && (
+        <button type="button" class="codeblock__copy" data-copy={`#${preId}`}>
+          <Icon name="copy" size={14} />
+          <span data-copy-label>{shared[locale].copy}</span>
+        </button>
+      )
+    }
+  </div>
+  <pre class="term codeblock__pre" id={preId} data-lang={lang} data-lenis-prevent tabindex="0"><code set:html={html} /></pre>
+</figure>
+
+<style>
+  .codeblock {
+    margin: 0;
+  }
+
+  .codeblock .win__title {
+    font-size: 12px;
+  }
+
+  .codeblock__copy {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding-inline: 8px;
+    border: 1px solid var(--hair-2);
+    border-radius: var(--r-1);
+    color: var(--dim);
+    font-size: 12px;
+    line-height: 1;
+    transition: color var(--dur-hover) var(--ease-ui), border-color var(--dur-hover) var(--ease-ui);
+  }
+
+  .codeblock__copy:hover {
+    color: var(--text);
+    border-color: var(--hair-3);
+  }
+
+  .codeblock__copy[data-copied] {
+    color: var(--green);
+    border-color: rgb(63 185 80 / .45);
+  }
+
+  .codeblock__pre {
+    margin: 0;
+    display: block;
+  }
+
+  .codeblock__pre :global(.c) {
+    color: var(--dim);
+  }
+</style>

@@ -1,0 +1,355 @@
+/* ==========================================================================
+   Bespoke Screen Animation — Build (ROG Zephyrus G16, Windows, #81e2cb)
+   ========================================================================== */
+.anim-build {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  font-family: ui-monospace, 'SFMono-Regular', Consolas, monospace;
+}
+
+.anim-build-win {
+  position: absolute;
+  inset: 5% 7% calc(8.3cqw + 2%) 7%;
+  border-radius: 3.6cqw;
+  background: linear-gradient(128deg, transparent 76%, rgba(129, 226, 203, .07) 76% 77%, transparent 77% 80%, rgba(129, 226, 203, .05) 80% 81%, transparent 81%), #0a151d;
+  border: .85cqw solid rgba(129, 226, 203, .28);
+  box-shadow: 0 3.2cqw 8.5cqw rgba(0, 0, 0, .42), inset 0 .5cqw 0 rgba(255, 255, 255, .08);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  padding: 1.4cqw 2.6cqw;
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  gap: .7cqw;
+  overflow: hidden;
+  line-height: 1;
+}
+
+[data-step="1"] .anim-build-win {
+  border-color: rgba(129, 226, 203, .62);
+  box-shadow: 0 3.2cqw 9cqw rgba(0, 0, 0, .46), 0 0 8cqw rgba(129, 226, 203, .18), inset 0 .5cqw 0 rgba(255, 255, 255, .12);
+}
+
+[data-step="2"] .anim-build-win {
+  border-color: rgba(117, 245, 198, .72);
+  box-shadow: 0 3.2cqw 9cqw rgba(0, 0, 0, .44), 0 0 9cqw rgba(117, 245, 198, .22), inset 0 .5cqw 0 rgba(255, 255, 255, .14);
+}
+
+.anim-build-bar {
+  display: flex;
+  align-items: center;
+  gap: 2cqw;
+  padding-bottom: .65cqw;
+  border-bottom: .5cqw solid rgba(255, 255, 255, .09);
+}
+
+.anim-build-led {
+  width: 2.6cqw;
+  height: 2.6cqw;
+  border-radius: 50%;
+  background: #81e2cb;
+  box-shadow: 0 0 3cqw rgba(129, 226, 203, .75);
+  flex: 0 0 auto;
+}
+
+.anim-build-title {
+  font-size: 3.4cqw;
+  font-weight: 600;
+  letter-spacing: .04em;
+  color: rgba(215, 245, 238, .82);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.anim-build-ctrls {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 1.8cqw;
+}
+
+.anim-build-ctrls i {
+  width: 2.2cqw;
+  height: .7cqw;
+  border-radius: 1cqw;
+  background: rgba(255, 255, 255, .36);
+}
+
+.anim-build-ctrls i:nth-child(2) {
+  width: 2cqw;
+  height: 2cqw;
+  border-radius: .5cqw;
+  background: transparent;
+  border: .55cqw solid rgba(255, 255, 255, .36);
+}
+
+.anim-build-ctrls i:nth-child(3) {
+  width: 2.1cqw;
+  height: 2.1cqw;
+  border-radius: 50%;
+  background: rgba(255, 114, 114, .65);
+}
+
+.anim-build-cmd {
+  display: flex;
+  align-items: center;
+  gap: 1.6cqw;
+  padding: .65cqw 1.4cqw;
+  border-radius: 1.6cqw;
+  background: rgba(255, 255, 255, .05);
+  border: .5cqw solid rgba(129, 226, 203, .16);
+}
+
+.anim-build-prompt {
+  font-size: 4cqw;
+  font-weight: 700;
+  color: #81e2cb;
+  line-height: 1;
+}
+
+.anim-build-cmdtext {
+  font-size: 3.3cqw;
+  font-weight: 600;
+  color: #ecfdf8;
+  white-space: nowrap;
+  overflow: hidden;
+  display: inline-block;
+  clip-path: inset(0 100% 0 0);
+  opacity: 0;
+}
+
+[data-step="1"] .anim-build-cmdtext,
+[data-step="2"] .anim-build-cmdtext {
+  clip-path: inset(0 0 0 0);
+  opacity: 1;
+}
+
+.anim-build-caret {
+  width: 1.9cqw;
+  height: 3.8cqw;
+  border-radius: .5cqw;
+  background: #81e2cb;
+  flex: 0 0 auto;
+}
+
+[data-step="2"] .anim-build-caret {
+  opacity: 0;
+}
+
+.anim-build-logs {
+  min-height: 0;
+  display: grid;
+  grid-template-rows: repeat(4, minmax(0, 1fr));
+  gap: .4cqw;
+  margin-right: 23cqw;
+}
+
+.anim-build-row {
+  display: flex;
+  align-items: center;
+  gap: 2.2cqw;
+  opacity: .22;
+  transform: translateX(0);
+  padding-inline: .9cqw;
+}
+
+[data-step="1"] .anim-build-row {
+  opacity: .92;
+}
+
+[data-step="1"] .anim-build-row:nth-child(4) {
+  color: #81e2cb;
+  background: rgba(129, 226, 203, .13);
+  box-shadow: inset .65cqw 0 #81e2cb;
+}
+
+[data-step="2"] .anim-build-row {
+  opacity: 1;
+}
+
+.anim-build-tag {
+  flex: 0 0 12cqw;
+  font-size: 2.45cqw;
+  font-weight: 650;
+  color: #81e2cb;
+}
+
+.anim-build-row-l .anim-build-tag { color: #5eead4; }
+.anim-build-row-t .anim-build-tag { color: #38bdf8; }
+.anim-build-row-b .anim-build-tag { color: #75f5c6; }
+
+.anim-build-line {
+  height: 1cqw;
+  border-radius: 1.1cqw;
+  background: rgba(226, 244, 240, .42);
+  transform-origin: left center;
+}
+
+.anim-build-ok {
+  margin-left: auto;
+  width: 3.8cqw;
+  height: 3.8cqw;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: rgba(117, 245, 198, .2);
+  border: .55cqw solid rgba(117, 245, 198, .75);
+  color: #75f5c6;
+  opacity: 0;
+  transform: scale(.55);
+  flex: 0 0 auto;
+}
+
+.anim-build-ok svg {
+  width: 72%;
+  height: 72%;
+}
+
+[data-step="1"] .anim-build-row:nth-child(-n+3) .anim-build-ok,
+[data-step="2"] .anim-build-ok {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.anim-build-foot {
+  display: flex;
+  align-items: center;
+  gap: 2.8cqw;
+  margin-right: 23cqw;
+}
+
+.anim-build-prog {
+  flex: 1;
+  height: 2.4cqw;
+  border-radius: 1.4cqw;
+  background: rgba(255, 255, 255, .1);
+  overflow: hidden;
+}
+
+.anim-build-prog-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #38bdf8 0%, #81e2cb 55%, #75f5c6 100%);
+  transform-origin: left center;
+  transform: scaleX(0);
+}
+
+[data-step="1"] .anim-build-prog-fill {
+  transform: scaleX(.75);
+}
+
+[data-step="2"] .anim-build-prog-fill {
+  transform: scaleX(1);
+}
+
+.anim-build-pass {
+  display: inline-flex;
+  align-items: center;
+  gap: 1cqw;
+  padding: .8cqw 2cqw;
+  border-radius: 99px;
+  background: rgba(117, 245, 198, .18);
+  border: .6cqw solid rgba(117, 245, 198, .72);
+  color: #75f5c6;
+  font-size: 2.8cqw;
+  font-weight: 700;
+  letter-spacing: .06em;
+  line-height: 1;
+  opacity: 0;
+  transform: scale(.78);
+  flex: 0 0 auto;
+}
+
+.anim-build-pass svg {
+  width: 3.3cqw;
+  height: 3.3cqw;
+}
+
+[data-step="2"] .anim-build-pass {
+  opacity: 1;
+  transform: scale(1);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-running="true"][data-step="0"] .anim-build-caret {
+    animation: build-caret-blink 1.05s steps(1) infinite;
+  }
+
+  [data-running="true"][data-step="0"] .anim-build-led {
+    animation: build-led-breathe 2.2s ease-in-out infinite;
+  }
+
+  [data-running="true"][data-step="1"] .anim-build-cmdtext {
+    animation: build-type-cmd .72s steps(20) var(--lag) both;
+  }
+
+  [data-running="true"][data-step="1"] .anim-build-caret {
+    animation: build-caret-blink .55s steps(1) infinite;
+  }
+
+  [data-running="true"][data-step="1"] .anim-build-row {
+    animation: build-row-stream .42s cubic-bezier(.22, 1, .36, 1) calc(var(--r-delay) + var(--lag)) both;
+  }
+
+  [data-running="true"][data-step="1"] .anim-build-row .anim-build-line {
+    animation: build-line-grow .44s cubic-bezier(.22, 1, .36, 1) calc(var(--r-delay) + var(--lag)) both;
+  }
+
+  [data-running="true"][data-step="1"] .anim-build-row:nth-child(-n+3) .anim-build-ok {
+    animation: build-ok-pop .38s cubic-bezier(.22, 1.55, .36, 1) calc(var(--ok-delay) + var(--lag)) both;
+  }
+
+  [data-running="true"][data-step="1"] .anim-build-prog-fill {
+    animation: build-prog-sweep 2.15s cubic-bezier(.32, .08, .24, 1) calc(.32s + var(--lag)) both;
+  }
+
+  [data-running="true"][data-step="2"] .anim-build-pass {
+    animation: build-pass-settle .5s cubic-bezier(.22, 1.4, .36, 1) var(--lag) both;
+  }
+
+  @keyframes build-caret-blink {
+    0%, 49% { opacity: 1; }
+    50%, 100% { opacity: 0; }
+  }
+
+  @keyframes build-led-breathe {
+    0%, 100% { opacity: .65; transform: scale(.92); }
+    50% { opacity: 1; transform: scale(1.12); }
+  }
+
+  @keyframes build-type-cmd {
+    0% { clip-path: inset(0 100% 0 0); opacity: 1; }
+    100% { clip-path: inset(0 0 0 0); opacity: 1; }
+  }
+
+  @keyframes build-row-stream {
+    0% { opacity: 0; transform: translateX(-4cqw); }
+    100% { opacity: 1; transform: translateX(0); }
+  }
+
+  @keyframes build-line-grow {
+    0% { transform: scaleX(.12); }
+    100% { transform: scaleX(1); }
+  }
+
+  @keyframes build-ok-pop {
+    0% { opacity: 0; transform: scale(.45); }
+    100% { opacity: 1; transform: scale(1); }
+  }
+
+  @keyframes build-prog-sweep {
+    0% { transform: scaleX(0); }
+    28% { transform: scaleX(.34); }
+    62% { transform: scaleX(.68); }
+    100% { transform: scaleX(.75); }
+  }
+
+  @keyframes build-pass-settle {
+    0% { opacity: .65; transform: scale(.92); }
+    100% { opacity: 1; transform: scale(1); }
+  }
+}

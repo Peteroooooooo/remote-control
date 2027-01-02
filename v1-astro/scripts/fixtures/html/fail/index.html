@@ -1,0 +1,32 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Remote Control fixture (fails lint-html)</title></head><body>
+<main id="main">
+<!-- h1: two of them -->
+<section id="hero" class="section" aria-labelledby="hero-h">
+  <h1 id="hero-h">Let Claude Code and Codex work on your other Windows PCs</h1>
+  <!-- demo-link: the caveat is a sibling of the link's parent, so it passes only with caveat-depth 2 -->
+  <div class="cta">
+    <div class="buttons"><a href="/demo/?lang=en">Try the online demo</a></div>
+    <p class="small">Interactive web preview: a web mock-up of the lobby. It shows a few features that are not in v0.5.6, such as virtual displays.</p>
+  </div>
+  <!-- img: App Store and TestFlight badges -->
+  <img src="/images/badge.svg" alt="Download on the App Store">
+  <picture><source srcset="/images/testflight-badge.svg"><img src="/images/badge.png" alt=""></picture>
+</section>
+<!-- section: no aria-labelledby -->
+<section id="desktop" class="section">
+  <h1>A second h1</h1>
+  <!-- ids: duplicate and empty -->
+  <p id="dup">one</p>
+  <p id="dup">two</p>
+  <span id="">empty id</span>
+</section>
+<!-- section: aria-labelledby names a missing id -->
+<section id="relay" class="section" aria-labelledby="relay-h">
+  <h2 id="relay-heading">Private relay</h2>
+  <!-- ports: 7842/UDP alone -->
+  <p>Open 7842/UDP on the server.</p>
+  <!-- demo-link: upstream demo URL with no caveat anywhere near -->
+  <p><a href="https://peteroooooooo.github.io/remote-control/">Upstream demo</a></p>
+</section>
+</main>
+</body></html>

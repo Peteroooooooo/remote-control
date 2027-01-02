@@ -1,0 +1,63 @@
+// Verbatim copy from DESIGN.md §3.3 with §8.3 v0.5.7 amendments applied.
+// Plain data only; checked by scripts/lint-claims.mjs.
+
+export const copy = {
+  zh: {
+    label: '弱网',
+    title: '每帧多带几片校验，丢包当场补回',
+    lead: '每一帧被切成等长的分片，每片装进一个不超过 1400 字节的数据包，再加上 Reed-Solomon 校验分片。收到的分片数只要不少于数据分片数，整帧就能还原，不用等重传的往返。校验分片的比例跟着测得的丢包率走。',
+    lab: {
+      title: '分片实验室',
+      rate: '码率上限', fps: '帧率', loss: '丢包率', pattern: '丢包方式',
+      patternRandom: '随机', patternBurst: '连续 8 个（Wi-Fi 式突发）',
+      compare: '对比模型：不加校验（不是产品设置）',
+      play: '播放', pause: '暂停', step: '发送一帧', reset: '重置',
+      budget: '平均每帧 {bytes} 字节 → {k} 个数据分片（每片 1,384 字节）',
+      parity: '校验比例 {pct}% = 10% + 3 × 丢包 {loss}% + 突发补偿 {burst}，上限 100% → {p} 个校验分片（至少 {min} 个）',
+      frameOk: '第 {n} 帧 · {k} 数据 + {p} 校验 · 丢 {lost} · 已还原，无需重传',
+      frameResend: '第 {n} 帧 · {k} 数据 + {p} 校验 · 丢 {lost}，超过校验数 · 请求补发 {m} 片，多等一个往返',
+      stats: '最近 {total} 帧：{ok} 帧到达即还原，{resend} 帧需要补发',
+      slow: '慢放：每秒演示 2 帧',
+      caption: '图像是大厅截图的一块，切成 {k} 格，每格对应一个数据分片；还原用的是在你的浏览器里运行的 Reed-Solomon（GF(2⁸)）。Remote Control 本身使用 reed-solomon-simd 3.1.0，任取 k 片即可还原，这一性质相同。模型把所选丢包率直接当作测得的丢包率。',
+      rateNote: '画面菜单里还有 80 Mbps；这里演示到 40 Mbps。',
+      burstNote: '突发补偿：每有一帧在有校验的情况下仍然丢失，校验比例加 10 个百分点（最多 30），之后每秒回落 2 个百分点。最少校验数也会按最近一次连续丢失的片数提高，最多 8 片。发送端正在排队时（比如刚降过码率）两者都不提高：那时丢的是满了的缓冲区，不是网络丢包。',
+      legend: { data: '数据分片', parity: '校验分片', lost: '丢失', rebuilt: '由校验还原', resend: '补发' },
+    },
+    cards: [
+      { title: '突发丢包加校验，不降码率', body: 'Wi-Fi 经常连续丢一串包。链路还能送达发出的数据时，突发丢包不算拥塞：降码率挡不住突发，所以提高校验比例。', file: 'crates/rc-stream/src/rate.rs' },
+      { title: '拥塞控制', body: 'QUIC 用 BBR，并以所选视频码率作为窗口下限，静止画面之后的第一批画面不会被压住。Windows 和 Android 用同一份实现。', file: 'crates/rc-proto/src/cc.rs' },
+      { title: '输入时效保护', body: '卡顿后，排队超过约 2 秒的键鼠输入会被丢弃，不会补放。', file: 'apps/remote-control/src/input_guard.rs' },
+      { title: '声音冗余（RED）', body: '弱网或切换线路时，每个声音数据包还带着前几帧的副本。', file: 'apps/remote-control/src/audio/red.rs' },
+      { title: 'Wi-Fi 串流模式', body: '推流期间，Wi-Fi 网卡进入媒体串流模式，停止后台扫描和包间休眠（Moonlight 也这样做）。', file: 'apps/remote-control/src/wlan.rs' },
+    ],
+  },
+  en: {
+    label: 'Bad networks',
+    title: 'Every frame carries parity, so lost packets are rebuilt on arrival',
+    lead: 'Each frame is cut into equal shards, one per datagram of up to 1400 bytes, plus Reed-Solomon parity shards. As long as the shards received are at least as many as the data shards, the whole frame is rebuilt with no retransmit round trip. The parity share follows the measured loss.',
+    lab: {
+      title: 'Shard Lab',
+      rate: 'Bitrate cap', fps: 'Frame rate', loss: 'Packet loss', pattern: 'Loss pattern',
+      patternRandom: 'Random', patternBurst: 'Runs of 8 (Wi-Fi bursts)',
+      compare: 'Comparison model: no parity (not a product setting)',
+      play: 'Play', pause: 'Pause', step: 'Send one frame', reset: 'Reset',
+      budget: 'Average frame {bytes} B → {k} data shards (1,384 B each)',
+      parity: 'Parity {pct}% = 10% + 3 × {loss}% loss + {burst} burst allowance, capped at 100% → {p} parity shards (at least {min})',
+      frameOk: 'frame {n} · {k} data + {p} parity · lost {lost} · rebuilt, no resend',
+      frameResend: 'frame {n} · {k} data + {p} parity · lost {lost}, more than the parity · resend {m} shards, one extra round trip',
+      stats: 'Last {total} frames: {ok} rebuilt on arrival, {resend} needed a resend',
+      slow: 'Slowed down: 2 frames per second',
+      caption: 'The image is a crop of the lobby screenshot cut into {k} tiles, one per data shard, and it is rebuilt by Reed-Solomon over GF(2⁸) running in your browser. Remote Control itself uses reed-solomon-simd 3.1.0, with the same any-k-of-n property. The model takes the chosen loss rate as the measured loss.',
+      rateNote: 'The picture menu also has 80 Mbps; this lab goes up to 40 Mbps.',
+      burstNote: 'Burst allowance: each frame lost despite parity adds 10 percentage points (up to 30), which then fade by 2 points per second. The minimum parity count also rises to the longest recent run of lost shards, up to 8. Neither rises while frames queue at the sender (just after a rate cut, for example): those losses are a full buffer, not the network.',
+      legend: { data: 'data shard', parity: 'parity shard', lost: 'lost', rebuilt: 'rebuilt from parity', resend: 'resend' },
+    },
+    cards: [
+      { title: 'Bursts raise parity, not cut bitrate', body: 'Wi-Fi often loses datagrams in runs. When the link still delivers what was offered, burst loss is not congestion: a lower bitrate does not stop the bursts, so the parity share goes up instead.', file: 'crates/rc-stream/src/rate.rs' },
+      { title: 'Congestion control', body: 'QUIC runs BBR with a floor set by the chosen video bitrate, so the first frames after a still screen are not held back. Windows and Android share the same implementation.', file: 'crates/rc-proto/src/cc.rs' },
+      { title: 'Input Age Guard', body: 'After a stall, keyboard and mouse input queued for more than about 2 s is dropped instead of replayed.', file: 'apps/remote-control/src/input_guard.rs' },
+      { title: 'Audio redundancy (RED)', body: 'On lossy links and during path switches, each audio datagram also carries copies of earlier frames.', file: 'apps/remote-control/src/audio/red.rs' },
+      { title: 'Wi-Fi streaming mode', body: 'While streaming, the Wi-Fi adapter enters media-streaming mode: no background scans and no dozing between packets (Moonlight does the same).', file: 'apps/remote-control/src/wlan.rs' },
+    ],
+  },
+} as const;

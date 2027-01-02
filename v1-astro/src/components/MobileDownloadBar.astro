@@ -1,0 +1,73 @@
+---
+// Mobile download bar (DESIGN.md 2.4). Below 768 px only: slides up from the bottom once #hero
+// has left the viewport, hides again while #download is in view. While shown, html gets
+// .has-dlbar, which pads the body so the bar never covers focused content. Without JS it never
+// shows (the page's own CTAs are enough). Behaviour: mobile-bar.ts.
+import type { Lang } from '../lib/i18n.ts';
+import type { Releases } from '../lib/release.ts';
+import DownloadCta from './DownloadCta.astro';
+
+interface Props {
+  lang: Lang;
+  release: Releases;
+}
+
+const { lang, release } = Astro.props;
+---
+
+<div class="dlbar" data-dlbar inert>
+  <DownloadCta lang={lang} release={release} size="sm" />
+</div>
+
+<script>
+  import { initMobileBar } from './mobile-bar.ts';
+  initMobileBar();
+</script>
+
+<style>
+  .dlbar {
+    display: none;
+  }
+
+  @media (width < 768px) {
+    .dlbar {
+      position: fixed;
+      inset: auto 0 0 0;
+      z-index: 15;
+      display: flex;
+      align-items: center;
+      min-height: calc(56px + env(safe-area-inset-bottom));
+      padding: 10px var(--gutter) calc(10px + env(safe-area-inset-bottom));
+      background: rgb(27 28 32 / .92);
+      -webkit-backdrop-filter: blur(12px) saturate(1.2);
+      backdrop-filter: blur(12px) saturate(1.2);
+      border-top: 1px solid var(--hair-1);
+      translate: 0 100%;
+      visibility: hidden;
+      transition:
+        translate var(--dur-panel) var(--ease-ui),
+        visibility 0s linear var(--dur-panel);
+    }
+
+    .dlbar > :global(*) {
+      flex: 1;
+    }
+
+    .dlbar.is-shown {
+      translate: none;
+      visibility: visible;
+      transition: translate var(--dur-panel) var(--ease-ui), visibility 0s;
+    }
+
+    :global(html.has-dlbar) :global(body) {
+      padding-bottom: calc(56px + env(safe-area-inset-bottom));
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .dlbar,
+    .dlbar.is-shown {
+      transition: none;
+    }
+  }
+</style>

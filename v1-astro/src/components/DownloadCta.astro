@@ -1,0 +1,233 @@
+---
+// OS-aware download CTA (DESIGN.md 2.3). Used by the hero (size="lg") and the mobile download
+// bar (size="sm"). All four variants are server-rendered and stacked in one grid cell, so the box
+// is as large as the largest variant and nothing shifts; CSS shows the one matching
+// html[data-os] (Windows without JS). Inactive variants are visibility: hidden, which removes
+// them from the tab order and the accessibility tree. The hero's IntersectionObserver for the
+// nav's compact button looks for [data-cta] on this root.
+import type { Lang } from '../lib/i18n.ts';
+import { cta } from '../lib/ui-copy.ts';
+import { formatSize, type Platform, type Releases } from '../lib/release.ts';
+import Icon from './Icon.astro';
+
+interface Props {
+  lang: Lang;
+  release: Releases;
+  size?: 'lg' | 'sm';
+  class?: string;
+}
+
+const { lang, release, size = 'lg', class: className } = Astro.props;
+const c = cta[lang];
+const sm = size === 'sm';
+
+const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/** Meta template -> HTML with refreshable spans for {version} and {size}. */
+function meta(template: string, p: Platform): string {
+  const a = release[p];
+  return template
+    .split(/(\{version\}|\{size\})/)
+    .map((part) => {
+      if (part === '{version}') return `<span data-rc-version="${p}">${esc(a.version)}</span>`;
+      if (part === '{size}') return `<span data-rc-size="${p}">${esc(formatSize(a.size))}</span>`;
+      return esc(part);
+    })
+    .join('');
+}
+const win = release.windows;
+const and = release.android;
+const ios = release.ios;
+---
+
+<div class:list={['cta', `cta--${size}`, className]} data-cta>
+  {/* Windows (also the no-JS default) */}
+  <div class="cta__v cta__v--windows">
+    <a class:list={['btn', 'btn--primary', { 'btn--sm': sm }, 'cta__btn']} href={win.url} data-rc-href="windows">
+      <Icon name="download" size={sm ? 18 : 20} />
+      <span>{c.windows.label}</span>
+      {sm && <span class="cta__size" data-rc-size="windows">{formatSize(win.size)}</span>}
+    </a>
+    {
+      !sm && (
+        <p class="cta__meta">
+          <span class="mono" set:html={meta(c.windows.meta, 'windows')} />
+          {win.cnbUrl && (
+            <a class="cta__mirror" href={win.cnbUrl} data-rc-href="windows-cnb">
+              {c.windows.mirror}
+            </a>
+          )}
+        </p>
+      )
+    }
+  </div>
+
+  <div class="cta__v cta__v--android">
+    <a class:list={['btn', 'btn--primary', { 'btn--sm': sm }, 'cta__btn']} href={and.url} data-rc-href="android">
+      <Icon name="download" size={sm ? 18 : 20} />
+      <span>{c.android.label}</span>
+      {sm && <span class="cta__size" data-rc-size="android">{formatSize(and.size)}</span>}
+    </a>
+    {
+      !sm && (
+        <p class="cta__meta">
+          <span class="mono" set:html={meta(c.android.meta, 'android')} />
+          {and.cnbUrl && (
+            <a class="cta__mirror" href={and.cnbUrl} data-rc-href="android-cnb">
+              {c.android.mirror}
+            </a>
+          )}
+        </p>
+      )
+    }
+  </div>
+
+  <div class="cta__v cta__v--ios">
+    <a class:list={['btn', 'btn--primary', { 'btn--sm': sm }, 'cta__btn']} href="#download-ios">
+      <Icon name="tablet" size={sm ? 18 : 20} />
+      <span>{c.ios.label}</span>
+      {sm && <span class="cta__size" data-rc-size="ios">{formatSize(ios.size)}</span>}
+    </a>
+    {
+      !sm && (
+        <p class="cta__meta">
+          <span class="mono" set:html={meta(c.ios.meta, 'ios')} />
+          <a class="cta__mirror" href="#download-ios">{c.ios.more}</a>
+        </p>
+      )
+    }
+  </div>
+
+  <div class="cta__v cta__v--other">
+    {
+      sm ? (
+        <a class="btn btn--primary btn--sm cta__btn" href={win.url} data-rc-href="windows">
+          <Icon name="download" size={18} />
+          <span>{c.other.windows}</span>
+          <span class="cta__size" data-rc-size="windows">{formatSize(win.size)}</span>
+        </a>
+      ) : (
+        <>
+          <p class="cta__note">{c.other.note}</p>
+          <div class="cta__row">
+            <a class="btn btn--primary cta__btn" href={win.url} data-rc-href="windows">
+              <Icon name="download" size={20} />
+              <span>{c.other.windows}</span>
+            </a>
+            <a class="btn btn--secondary" href="#relay">
+              <Icon name="relay" size={20} />
+              <span>{c.other.relay}</span>
+            </a>
+          </div>
+        </>
+      )
+    }
+  </div>
+</div>
+
+<style>
+  .cta {
+    display: grid;
+    align-items: start;
+  }
+
+  .cta__v {
+    grid-area: 1 / 1;
+    display: grid;
+    justify-items: start;
+    align-content: start;
+    gap: 12px;
+    min-width: 0;
+    visibility: hidden;
+  }
+
+  :global(html:not([data-os])) .cta__v--windows,
+  :global(html[data-os="windows"]) .cta__v--windows,
+  :global(html[data-os="android"]) .cta__v--android,
+  :global(html[data-os="ios"]) .cta__v--ios,
+  :global(html[data-os="other"]) .cta__v--other {
+    visibility: visible;
+  }
+
+  /* No JS: the inline script never ran, so data-os is missing and Windows shows. */
+  :global(html.no-js) .cta__v {
+    visibility: hidden;
+  }
+
+  :global(html.no-js) .cta__v--windows {
+    visibility: visible;
+  }
+
+  .cta__meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    column-gap: 14px;
+    row-gap: 4px;
+    color: var(--dim);
+    font-size: var(--fs-small);
+    line-height: var(--lh-small);
+  }
+
+  .cta__meta .mono {
+    font-size: .8125rem;
+  }
+
+  .cta__mirror {
+    color: var(--link);
+    text-decoration-color: transparent;
+  }
+
+  .cta__mirror:hover {
+    text-decoration-color: currentColor;
+  }
+
+  .cta__note {
+    max-width: 34rem;
+    color: var(--dim);
+    font-size: var(--fs-small);
+    line-height: var(--lh-small);
+    text-wrap: pretty;
+  }
+
+  .cta__row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+
+  .cta--lg .cta__btn {
+    min-width: 15rem;
+  }
+
+  .cta--sm .cta__v {
+    justify-items: stretch;
+  }
+
+  .cta--sm .cta__btn {
+    width: 100%;
+  }
+
+  .cta__size {
+    margin-left: auto;
+    padding-left: 8px;
+    font-family: var(--font-mono);
+    font-size: .75rem;
+    font-weight: 500;
+    opacity: .78;
+  }
+
+  @media (width < 768px) {
+    .cta--lg .cta__v {
+      justify-items: stretch;
+    }
+
+    .cta--lg .cta__btn {
+      width: 100%;
+    }
+
+    .cta__row > .btn {
+      flex: 1 1 100%;
+    }
+  }
+</style>

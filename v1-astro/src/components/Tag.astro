@@ -1,0 +1,46 @@
+---
+// Small mono pill that marks recreated UI, simulated numbers and prereleases (DESIGN.md 0.2, 2.8).
+//   <Tag kind="illustration" lang={lang} />   -> 界面示意 / Illustration
+//   <Tag kind="illustrative" lang={lang} />   -> 示意 / illustrative
+//   <Tag kind="simulated" lang={lang} />      -> 模拟视图 · 包速放慢 100× / Simulated · packets slowed 100×
+//   <Tag kind="prerelease" lang={lang} />     -> 预发布 / Prerelease (amber text)
+// Extra attributes (class, id, data-*) pass through to the <span>.
+import type { HTMLAttributes } from 'astro/types';
+import type { Lang } from '../lib/i18n.ts';
+import { shared } from '../lib/ui-copy.ts';
+
+interface Props extends HTMLAttributes<'span'> {
+  kind: 'illustration' | 'illustrative' | 'simulated' | 'prerelease';
+  lang: Lang;
+}
+
+const { kind, lang, class: className, ...rest } = Astro.props;
+const text = shared[lang][kind];
+---
+
+<span class:list={['tag', `tag--${kind}`, className]} {...rest}>{text}</span>
+
+<style>
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    height: 22px;
+    padding-inline: 8px;
+    border: 1px solid var(--hair-2);
+    border-radius: var(--r-pill);
+    background: rgb(11 12 15 / .55);
+    color: var(--dim);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1;
+    letter-spacing: .02em;
+    white-space: nowrap;
+    vertical-align: middle;
+  }
+
+  .tag--prerelease {
+    color: var(--amber-text);
+    border-color: rgb(210 153 34 / .4);
+  }
+</style>

@@ -1,0 +1,747 @@
+/*
+ * Global styles (DESIGN.md 1.3, 1.6, 1.7, 1.9, 2.7). Base.astro imports this file only; it pulls
+ * in the tokens. Sections never restyle the shared classes below; they extend them with
+ * section-scoped classes.
+ *
+ * Stacking: the grain sits at z-index 0 (body::before), <main> and <footer> at z-index 1. Sticky
+ * or fixed chrome (nav, mobile download bar, skip link) must set its own z-index >= 10.
+ */
+@import "./tokens.css";
+
+/* Reset ------------------------------------------------------------------------------------ */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+* {
+  margin: 0;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  background: var(--desk);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-optical-sizing: auto;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  min-height: 100svh;
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  font-variant-numeric: tabular-nums;
+  font-kerning: normal;
+}
+
+img,
+picture,
+video,
+canvas,
+svg {
+  display: block;
+  max-width: 100%;
+}
+
+img,
+video {
+  height: auto;
+}
+
+input,
+button,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+  letter-spacing: inherit;
+}
+
+button {
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+
+ul[role="list"],
+ol[role="list"] {
+  list-style: none;
+  padding: 0;
+}
+
+p,
+li,
+h1,
+h2,
+h3,
+h4,
+h5,
+h6 {
+  overflow-wrap: break-word;
+}
+
+table {
+  border-collapse: collapse;
+}
+
+[hidden]:not([hidden="until-found"]) {
+  display: none !important;
+}
+
+::selection {
+  background: rgb(125 184 255 / .35);
+  color: #fff;
+}
+
+/* Base typography (1.3 rules) --------------------------------------------------------------- */
+:root:lang(zh) {
+  line-break: strict;
+  text-autospace: normal; /* progressive: CJK-Latin spacing where supported */
+}
+
+h1,
+h2,
+h3,
+h4,
+h5,
+h6 {
+  font-size: inherit;
+  font-weight: var(--fw-h3);
+  line-height: var(--lh-h3);
+  text-wrap: balance;
+}
+
+p,
+li,
+dd,
+figcaption {
+  text-wrap: pretty;
+}
+
+strong,
+b {
+  font-weight: 650;
+}
+
+a {
+  color: var(--link);
+  text-decoration-line: underline;
+  text-decoration-thickness: 1px;
+  text-decoration-color: rgb(141 182 240 / .45);
+  text-underline-offset: 3px;
+  transition: color var(--dur-hover) var(--ease-ui), text-decoration-color var(--dur-hover) var(--ease-ui);
+}
+
+a:hover {
+  text-decoration-color: currentColor;
+}
+
+code,
+kbd,
+samp,
+pre,
+.mono {
+  font-family: var(--font-mono);
+  font-variant-ligatures: none;
+  font-feature-settings: "calt" 0;
+}
+
+pre {
+  white-space: pre;
+}
+
+/* Inline code from rich(): `code` in copy strings. */
+:where(p, li, dd, td, th, figcaption, .lead, .prose, .small, .h2, .h3, .card, summary) code {
+  font-size: .9em;
+  padding: .08em .36em;
+  border-radius: var(--r-1);
+  background: var(--hair-1);
+  border: 1px solid var(--hair-2);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+/* Interaction (2.7) ------------------------------------------------------------------------- */
+a[href],
+button:not(:disabled),
+summary,
+label[for],
+select,
+[role="button"],
+[role="tab"],
+[role="switch"],
+[role="option"] {
+  cursor: pointer;
+}
+
+:disabled,
+[aria-disabled="true"] {
+  cursor: not-allowed;
+}
+
+:focus-visible {
+  outline: 2px solid var(--sky);
+  outline-offset: 2px;
+}
+
+/* Programmatic focus targets (anchor scroll, skip link) do not draw a ring around a section. */
+[data-anchor-target]:focus {
+  outline: none;
+}
+
+/* Grain and grounds (1.6) ------------------------------------------------------------------- */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: .035;
+  mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>");
+}
+
+:where(main, footer) {
+  position: relative;
+  z-index: 1;
+}
+
+/* Layout ------------------------------------------------------------------------------------ */
+.container,
+.container--wide {
+  width: 100%;
+  max-width: var(--container);
+  margin-inline: auto;
+  padding-inline: var(--gutter);
+}
+
+.container--wide {
+  max-width: var(--container-wide);
+}
+
+.section {
+  position: relative;
+  padding-block: var(--section-pad);
+  scroll-margin-top: calc(var(--nav-h) + 16px);
+}
+
+.section--band {
+  background: var(--band);
+  border-block: 1px solid var(--hair-1);
+}
+
+/* Anchor targets that are not sections still clear the sticky nav. */
+:where([id]) {
+  scroll-margin-top: calc(var(--nav-h) + 16px);
+}
+
+/* Type classes ------------------------------------------------------------------------------ */
+.label {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-family: var(--ff-label);
+  font-size: var(--fs-label);
+  line-height: var(--lh-label);
+  font-weight: var(--fw-label);
+  letter-spacing: var(--tr-label);
+  text-transform: var(--tt-label);
+  color: var(--dim);
+}
+
+.label::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  /* Centre the dot on the first line, so a label that wraps keeps the dot at its start. */
+  margin-top: calc((var(--lh-label) * 1em - 6px) / 2);
+  border-radius: 50%;
+  background: var(--sky);
+}
+
+.h2 {
+  font-size: var(--fs-h2);
+  line-height: var(--lh-h2);
+  font-weight: var(--fw-h2);
+  letter-spacing: var(--tr-h2);
+  color: var(--text);
+  text-wrap: balance;
+}
+
+.h3 {
+  font-size: var(--fs-h3);
+  line-height: var(--lh-h3);
+  font-weight: var(--fw-h3);
+  color: var(--text);
+  text-wrap: balance;
+}
+
+.lead {
+  max-width: var(--measure);
+  font-size: var(--fs-lead);
+  line-height: var(--lh-lead);
+  font-weight: 400;
+  color: var(--text);
+  text-wrap: pretty;
+}
+
+.prose {
+  max-width: var(--measure);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  color: var(--text);
+}
+
+.prose > * + * {
+  margin-top: 1em;
+}
+
+.prose :where(ul, ol) {
+  padding-left: 1.25em;
+}
+
+.small {
+  font-size: var(--fs-small);
+  line-height: var(--lh-small);
+  color: var(--dim);
+}
+
+/* Buttons ----------------------------------------------------------------------------------- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 48px;
+  padding-inline: 20px;
+  border: 1px solid transparent;
+  border-radius: var(--r-2);
+  font-family: var(--font-sans);
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0;
+  text-decoration: none;
+  white-space: nowrap;
+  user-select: none;
+  transition:
+    background-color var(--dur-hover) var(--ease-ui),
+    border-color var(--dur-hover) var(--ease-ui),
+    color var(--dur-hover) var(--ease-ui),
+    text-decoration-color var(--dur-hover) var(--ease-ui);
+}
+
+.btn:focus-visible {
+  outline: 2px solid var(--sky);
+  outline-offset: 2px;
+}
+
+.btn--sm {
+  height: 36px;
+  padding-inline: 14px;
+  gap: 6px;
+  font-size: .875rem;
+}
+
+.btn--primary {
+  background: var(--sky);
+  color: var(--ink);
+}
+
+.btn--primary:hover {
+  background: var(--sky-hover);
+}
+
+.btn--primary:active {
+  background: var(--sky-pressed);
+}
+
+/* Inside sky buttons the ring is --ink 2px inset plus the outer sky ring. */
+.btn--primary:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--ink);
+}
+
+.btn--secondary {
+  background: transparent;
+  border-color: var(--hair-3);
+  color: var(--text);
+}
+
+.btn--secondary:hover {
+  background: var(--raised);
+}
+
+.btn--secondary:active {
+  background: var(--card);
+}
+
+.btn--ghost {
+  background: transparent;
+  color: var(--link);
+  text-decoration-line: underline;
+  text-decoration-color: transparent;
+  text-underline-offset: 3px;
+}
+
+.btn--ghost:hover {
+  text-decoration-color: currentColor;
+}
+
+.btn:disabled,
+.btn[aria-disabled="true"] {
+  opacity: .5;
+}
+
+/* App replica button (lobby rows, consent popup): sized in em so it scales inside replicas. */
+.app-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: calc(6em / 13);
+  height: calc(32em / 13);
+  padding: 0 calc(12em / 13);
+  border: 0;
+  border-radius: calc(6em / 13);
+  background: var(--accent-bg);
+  color: #d6e6ff;
+  font-family: var(--font-sans);
+  font-size: .8125em;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  text-decoration: none;
+  transition: background-color var(--dur-hover) var(--ease-ui);
+}
+
+.app-btn:hover {
+  background: rgb(59 127 224 / .24);
+}
+
+.app-btn:active {
+  background: rgb(59 127 224 / .3);
+}
+
+/* Chips (the demo's .step-btn) -------------------------------------------------------------- */
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding-inline: 12px;
+  border: 1px solid var(--hair-2);
+  border-radius: var(--r-pill);
+  background: var(--hair-1);
+  color: var(--dim);
+  font-size: .8125rem;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  text-decoration: none;
+  transition:
+    background-color var(--dur-state) var(--ease-ui),
+    border-color var(--dur-state) var(--ease-ui),
+    color var(--dur-state) var(--ease-ui);
+}
+
+.chip:hover {
+  background: var(--hair-2);
+  color: var(--text);
+}
+
+.chip[aria-pressed="true"],
+.chip[aria-selected="true"] {
+  background: rgb(59 127 224 / .18);
+  border-color: rgb(59 127 224 / .45);
+  color: #d6e6ff;
+}
+
+/* Surfaces ---------------------------------------------------------------------------------- */
+.card {
+  background: var(--card);
+  border: 1px solid var(--hair-1);
+  border-radius: var(--r-4);
+  box-shadow: var(--shadow-top);
+  padding: clamp(20px, 1rem + .4vw, 24px);
+  transition: border-color var(--dur-hover) var(--ease-ui);
+}
+
+.card:hover {
+  border-color: var(--hair-3);
+}
+
+.panel {
+  background: var(--layer);
+  border-radius: var(--r-5);
+  box-shadow: var(--shadow-panel);
+}
+
+/*
+ * Floor spill under a "screen" (1.5): add .spill (cobalt, local) or .spill.spill--remote (sky)
+ * to a panel, device frame or hero screen. The glow sits behind the element.
+ */
+.spill {
+  position: relative;
+}
+
+.spill::after {
+  content: "";
+  position: absolute;
+  inset: auto 8% -18% 8%;
+  height: 40%;
+  z-index: -1;
+  background: var(--spill-local);
+  filter: blur(24px);
+  pointer-events: none;
+}
+
+.spill--remote::after {
+  background: var(--spill-remote);
+}
+
+/*
+ * Window chrome. Expected markup (the — □ × glyphs are drawn by CSS, so they are not in the DOM
+ * and screen readers do not read them):
+ *
+ *   <div class="win">
+ *     <div class="win__bar">
+ *       <span class="win__title">Agent 终端 · 主力机</span>
+ *       <!-- optional bar items here (e.g. a copy button), they sit left of the glyphs -->
+ *     </div>
+ *     <div class="term" data-lenis-prevent>
+ *       <span class="t-in">remote-control devices</span>
+ *       <span class="t-out">laptop          online       …</span>
+ *       <span class="t-err">remote-control: …</span>
+ *       <span class="t-note">Site-authored note</span>
+ *     </div>
+ *   </div>
+ *
+ * The body is either .term (terminal) or .win__body (any other content). .t-in draws its own
+ * "> " prompt in --dim, so the markup holds only the command. Each line class is one row;
+ * whitespace between rows in the markup is not rendered (.term is a flex column).
+ * Give the .win a height to make its body scroll (e.g. the agent pane: height 440px).
+ */
+.win {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--chrome);
+  border: 1px solid var(--hair-2);
+  border-radius: var(--r-5);
+  box-shadow: var(--shadow-panel);
+}
+
+.win__bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding-left: 14px;
+  background: var(--chrome);
+  border-bottom: 1px solid var(--hair-1);
+  font-size: var(--fs-small);
+  line-height: 1;
+  color: var(--dim);
+  user-select: none;
+}
+
+.win__title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* Windows-style minimise, maximise and close glyphs (3 × 40 px cells). */
+.win__bar::after {
+  content: "";
+  flex: none;
+  width: 120px;
+  height: 36px;
+  margin-left: auto;
+  background: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='120' height='36' fill='none' stroke='%238f939b' stroke-width='1'><path d='M15 18.5h10M55.5 13.5h9v9h-9zM95.5 13.5l9 9M104.5 13.5l-9 9'/></svg>") no-repeat;
+}
+
+.win__body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+/* Terminal body (Windows Terminal look). */
+.term {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  padding: 16px;
+  overflow: auto;
+  overscroll-behavior-x: contain;
+  background: var(--term-bg);
+  color: var(--term-fg);
+  font-family: var(--font-mono);
+  font-size: var(--fs-code);
+  line-height: var(--lh-code);
+  font-variant-ligatures: none;
+  font-feature-settings: "calt" 0;
+  letter-spacing: 0;
+  text-transform: none;
+  white-space: pre;
+  tab-size: 4;
+}
+
+.term code {
+  font: inherit;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+}
+
+.t-in,
+.t-out,
+.t-err {
+  display: block;
+  white-space: pre;
+}
+
+.t-in {
+  color: #ffffff;
+  font-weight: 500;
+}
+
+.t-in::before {
+  content: "> ";
+  content: "> " / "";
+  color: var(--dim);
+}
+
+.t-out {
+  color: var(--out-stdout);
+}
+
+.t-err {
+  color: var(--out-stderr);
+}
+
+/* Site-authored line: sans, wraps, marked with a rule so it never reads as program output. */
+.t-note {
+  display: block;
+  margin-block: 4px;
+  padding: 2px 0 2px 10px;
+  border-left: 2px solid var(--hair-3);
+  color: var(--dim);
+  font-family: var(--font-sans);
+  font-size: var(--fs-small);
+  line-height: var(--lh-small);
+  white-space: pre-wrap;
+}
+
+/* Keycap. */
+.kbd {
+  display: inline-block;
+  padding: 2px 6px;
+  border: 1px solid var(--hair-3);
+  border-radius: var(--r-1);
+  background: var(--card);
+  box-shadow: inset 0 -1px 0 rgb(0 0 0 / .6);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.mono {
+  font-family: var(--font-mono);
+}
+
+.visually-hidden {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip-path: inset(50%) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+
+/* Reveal (1.7 rule 4) ----------------------------------------------------------------------- */
+/*
+ * Only hidden when JS runs and motion is allowed. motion.ts initReveals() adds .is-revealed and
+ * sets --reveal-i (index within a [data-reveal-group]) for the stagger. If the base bundle has
+ * not started within 4 s, the inline head script adds html.no-reveal and nothing stays hidden.
+ */
+@media (prefers-reduced-motion: no-preference) {
+  html.js:not(.no-reveal, [data-motion="reduce"]) [data-reveal]:not(.is-revealed) {
+    opacity: 0;
+    translate: 0 16px;
+  }
+
+  html.js [data-reveal].is-revealed {
+    animation: rc-reveal var(--dur-reveal) var(--ease-ui) calc(var(--reveal-i, 0) * var(--stagger)) backwards;
+  }
+}
+
+@keyframes rc-reveal {
+  from {
+    opacity: 0;
+    translate: 0 16px;
+  }
+}
+
+/* Lenis (from lenis/dist/lenis.css) --------------------------------------------------------- */
+html.lenis,
+html.lenis body {
+  height: auto;
+}
+
+.lenis:not(.lenis-autoToggle).lenis-stopped {
+  overflow: clip;
+}
+
+.lenis [data-lenis-prevent],
+.lenis [data-lenis-prevent-wheel],
+.lenis [data-lenis-prevent-touch],
+.lenis [data-lenis-prevent-vertical],
+.lenis [data-lenis-prevent-horizontal] {
+  overscroll-behavior: contain;
+}
+
+.lenis.lenis-smooth iframe {
+  pointer-events: none;
+}
+
+/* Reduced motion (1.7 rule 5) --------------------------------------------------------------- */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: .01ms !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media print {
+  body::before {
+    display: none;
+  }
+
+  [data-reveal] {
+    opacity: 1 !important;
+    translate: none !important;
+  }
+}

@@ -1,0 +1,108 @@
+---
+// 404 (DESIGN.md 2.5): bilingual, same Base, Nav without section links. A terminal card runs
+// the "page" as a remote command and fails with the app's no-response error and exit 255.
+import Base from '../layouts/Base.astro';
+import Nav from '../components/Nav.astro';
+import Icon from '../components/Icon.astro';
+import { FALLBACK } from '../lib/release.ts';
+import { homePath } from '../lib/i18n.ts';
+import { notFound } from '../lib/ui-copy.ts';
+
+// The 404 page does not need live release data; the snapshot keeps the build offline-safe.
+const release = FALLBACK;
+const command = "remote-control exec this-page 'Get-Content'";
+---
+
+<Base
+  lang="zh"
+  release={release}
+  title="404 · Remote Control"
+  description={`${notFound.zh.body} ${notFound.en.body}`}
+  path="404.html"
+  noindex
+  alternates={false}
+>
+  <Nav lang="zh" release={release} minimal />
+  <main id="main" tabindex="-1" data-anchor-target class="nf">
+    <div class="container nf__inner">
+      <h1 class="visually-hidden">404</h1>
+      <div class="win nf__win">
+        <div class="win__bar"><span class="win__title">Windows PowerShell</span></div>
+        <div class="term" data-lenis-prevent>
+          <span class="t-in" lang="en">{command}</span>
+          <span class="t-err nf__err">{notFound.zh.line}</span>
+          <span class="t-err nf__err" lang="en">{notFound.en.line}</span>
+          <span class="nf__exit"><span class="nf__chip mono" lang="en">{notFound.code}</span></span>
+        </div>
+      </div>
+      <div class="nf__body">
+        <p class="lead">{notFound.zh.body}</p>
+        <p class="lead" lang="en">{notFound.en.body}</p>
+      </div>
+      <div class="nf__actions">
+        <a class="btn btn--primary" href={homePath('zh')}>
+          <Icon name="arrow-right" size={18} />
+          <span>{notFound.zh.home}</span>
+        </a>
+        <a class="btn btn--secondary" href={homePath('en')} lang="en" hreflang="en">
+          <Icon name="arrow-right" size={18} />
+          <span>{notFound.en.home}</span>
+        </a>
+      </div>
+    </div>
+  </main>
+</Base>
+
+<style>
+  .nf {
+    display: grid;
+    align-items: center;
+    min-height: 100svh;
+    padding-block: calc(var(--nav-h) + 48px) 96px;
+  }
+
+  .nf__inner {
+    display: grid;
+    justify-items: start;
+    gap: 32px;
+    max-width: 820px;
+  }
+
+  .nf__win {
+    width: 100%;
+  }
+
+  .nf__win .t-in,
+  .nf__err {
+    white-space: pre-wrap;
+  }
+
+  .nf__exit {
+    display: block;
+    margin-top: 12px;
+  }
+
+  .nf__chip {
+    display: inline-flex;
+    align-items: center;
+    height: 24px;
+    padding-inline: 10px;
+    border: 1px solid rgb(255 138 131 / .45);
+    border-radius: var(--r-pill);
+    background: rgb(229 83 75 / .12);
+    color: var(--exit-err);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .nf__body {
+    display: grid;
+    gap: 4px;
+  }
+
+  .nf__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+</style>

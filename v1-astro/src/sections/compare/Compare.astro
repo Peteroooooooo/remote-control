@@ -1,0 +1,35 @@
+---
+// STUB: replaced by the section builder
+import type { Lang } from '../../lib/i18n.ts';
+import type { Releases } from '../../lib/release.ts';
+import SectionHead from '../../components/SectionHead.astro';
+import { copy } from './copy.ts';
+
+interface Props {
+  lang: Lang;
+  release: Releases;
+}
+
+const { lang } = Astro.props;
+const c = copy[lang];
+---
+
+<section id="compare" class="section" aria-labelledby="compare-h">
+  <div class="container">
+    <SectionHead id="compare" label={c.label} title={c.title} />
+    <div class="stub">compare — under construction</div>
+  </div>
+</section>
+
+<style>
+  .stub {
+    display: grid;
+    place-items: center;
+    min-height: 240px;
+    border: 1px dashed var(--hair-3);
+    border-radius: var(--r-5);
+    color: var(--dim);
+    font-family: var(--font-mono);
+    font-size: var(--fs-small);
+  }
+</style>

@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="600" viewBox="0 0 960 600">
+  <title>rc-relay · Demo hosts</title>
+  <defs>
+    <linearGradient id="surface" x2="0" y2="1">
+      <stop stop-color="#142030"/>
+      <stop offset="1" stop-color="#0b111b"/>
+    </linearGradient>
+    <g id="peer" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round">
+      <rect x="-12" y="-10" width="24" height="16" rx="2"/>
+      <path d="M0 6v5m-7 0h14"/>
+    </g>
+  </defs>
+  <rect width="960" height="600" fill="url(#surface)"/>
+  <path d="M0 0h960v62H0z" fill="#263242"/>
+  <g font-family="Consolas,Menlo,monospace" font-size="22" fill="#edf4ff">
+    <path d="m30 22 9 9-9 9m16 0h12" fill="none" stroke="#77dacc" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="78" y="39" font-weight="bold">rc-relay</text>
+    <text x="208" y="39" fill="#adbacd">/ demo</text>
+    <circle cx="729" cy="31" r="5" fill="#4fddbd"/>
+    <text x="748" y="39" fill="#78e0c6">Listening</text>
+    <text x="42" y="126" fill="#76d9cd">Groups</text>
+    <text x="332" y="126" fill="#76d9cd">Trusted devices</text>
+    <path d="M42 145h227m63 0h586M42 507h876" stroke="#405065" stroke-width="2"/>
+    <rect x="42" y="172" width="227" height="52" rx="9" fill="#204053"/>
+    <rect x="42" y="172" width="4" height="52" rx="2" fill="#66e2c2"/>
+    <text x="61" y="206" fill="#a1f2e2">Workshop</text>
+    <text x="61" y="270" fill="#97a9be">Mobile</text>
+    <text x="61" y="334" fill="#97a9be">Office</text>
+    <g fill="#9cadc4" font-size="20">
+      <text x="332" y="202">DEVICE</text>
+      <text x="595" y="202">STATE</text>
+      <text x="779" y="202">UPTIME</text>
+    </g>
+    <g color="#81b4ff">
+      <use href="#peer" x="346" y="256"/>
+      <use href="#peer" x="346" y="318"/>
+      <use href="#peer" x="346" y="380"/>
+      <use href="#peer" x="346" y="442" color="#75869f"/>
+    </g>
+    <text x="381" y="264">Studio</text>
+    <text x="381" y="326">Build</text>
+    <text x="381" y="388">Lab</text>
+    <text x="381" y="450" fill="#92a4be">Archive</text>
+    <g fill="#65dfc0">
+      <text x="595" y="264">Online</text>
+      <text x="595" y="326">Online</text>
+      <text x="595" y="388">Online</text>
+    </g>
+    <text x="595" y="450" fill="#92a4be">Offline</text>
+    <text x="779" y="264">18h 12m</text>
+    <text x="779" y="326">03h 46m</text>
+    <text x="779" y="388">01h 27m</text>
+    <text x="779" y="450" fill="#92a4be">—</text>
+    <g font-size="20">
+      <text x="42" y="559" fill="#9eb0c6">IPv4 + IPv6</text>
+      <text x="332" y="559" fill="#8094ae">DEMO DATA</text>
+      <text x="918" y="559" text-anchor="end" fill="#70dec6">3 of 4 online</text>
+    </g>
+  </g>
+</svg>

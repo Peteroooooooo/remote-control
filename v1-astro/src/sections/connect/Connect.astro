@@ -1,0 +1,956 @@
+---
+// Section 6: Connecting and trust (DESIGN.md 3.6, 8.6).
+// 3 real lobby screenshot crops, device tiers table, interactive ConsentPopup,
+// live rc1/rcr1 Base58 + BLAKE3 encoder with byte strip & typo test, keys card.
+import { Image } from 'astro:assets';
+import SectionHead from '../../components/SectionHead.astro';
+import Tag from '../../components/Tag.astro';
+import SourceChip from '../../components/SourceChip.astro';
+import ConsentPopup from '../../components/ConsentPopup.astro';
+import Icon from '../../components/Icon.astro';
+import { rich, type Lang } from '../../lib/i18n.ts';
+import type { Releases } from '../../lib/release.ts';
+import lobbyZh from '../../assets/images/lobby-devices.png';
+import lobbyEn from '../../assets/images/lobby-devices-en.png';
+import { copy } from './copy.ts';
+import {
+  DEMO_ADDRS,
+  DEMO_RELAYS,
+  STATIC_DEMO_CLAIM,
+  STATIC_DEMO_KEY,
+  STATIC_DEMO_TOKEN,
+  encodeConnCode,
+  encodeRelayCode,
+  hexByte,
+} from './codes.ts';
+
+interface Props {
+  lang: Lang;
+  release: Releases;
+}
+
+const { lang } = Astro.props;
+const c = copy[lang];
+const lobbyImg = lang === 'zh' ? lobbyZh : lobbyEn;
+
+// Crop rectangles in screenshot pixels (920x610, DESIGN.md 3.6):
+// step 1: Temporary Devices (266, 440, 624, 100)
+// step 2: Copy Connection Code + paste field (266, 52, 624, 94)
+// step 3: My Devices (266, 160, 624, 94)
+const CROPS = [
+  { x: 266, y: 440, w: 624, h: 100 },
+  { x: 266, y: 52, w: 624, h: 94 },
+  { x: 266, y: 160, w: 624, h: 94 },
+] as const;
+
+function cropStyle(rect: { x: number; y: number; w: number; h: number }): string {
+  const widthPct = (920 / rect.w) * 100;
+  const leftPct = (-rect.x / rect.w) * 100;
+  const topPct = (-rect.y / rect.h) * 100;
+  return `width:${widthPct.toFixed(4)}%;left:${leftPct.toFixed(4)}%;top:${topPct.toFixed(4)}%;`;
+}
+
+function bytesParts(bytes: Uint8Array, isKey: boolean): { head: string; rest: string } {
+  if (isKey && bytes.length === 32) {
+    return {
+      head: Array.from(bytes.subarray(0, 4)).map(hexByte).join(' '),
+      rest: Array.from(bytes.subarray(4)).map(hexByte).join(' '),
+    };
+  }
+  return {
+    head: Array.from(bytes).map(hexByte).join(' '),
+    rest: '',
+  };
+}
+
+// Build-time static sample codes (reduced-motion / no-JS baseline; replaced by crypto.getRandomValues client-side).
+const staticRc1 = encodeConnCode({
+  key: STATIC_DEMO_KEY,
+  token: STATIC_DEMO_TOKEN,
+  find: { kind: 'relay', urls: [DEMO_RELAYS[0].url, DEMO_RELAYS[1].url] },
+  addrs: [DEMO_ADDRS[0], DEMO_ADDRS[1]],
+});
+const staticRcr1 = encodeRelayCode([DEMO_RELAYS[0].url, DEMO_RELAYS[1].url], STATIC_DEMO_CLAIM);
+
+const tierClasses = ['', 'tier-col--temp', 'tier-col--trusted', 'tier-col--mine'] as const;
+
+const configJson = JSON.stringify({
+  lang,
+  seconds: 30,
+  consentReadout: c.consentReadout,
+  code: {
+    fields: c.code.fields,
+    fieldNotes: c.code.fieldNotes,
+    ok: c.code.ok,
+    checksum: c.code.checksum,
+    notBase58: c.code.notBase58,
+    prefix: c.code.prefix,
+    relayFields: c.code.relayFields,
+  },
+}).replace(/</g, '\\u003c');
+---
+
+<section id="connect" class="section section--band connect" aria-labelledby="connect-h">
+  <div class="container">
+    <SectionHead id="connect" label={c.label} title={c.title} lead={c.lead} />
+
+    <!-- Row A: three step cards with real lobby screenshot crops -->
+    <ol class="connect__steps" role="list" data-reveal-group>
+      {
+        c.steps.map((step, i) => {
+          const rect = CROPS[i];
+          return (
+            <li class="card connect__step" data-reveal>
+              <div class="connect__crop" style={`aspect-ratio:${rect.w}/${rect.h};`}>
+                <Image
+                  src={lobbyImg}
+                  alt={step.alt}
+                  widths={[920]}
+                  sizes="920px"
+                  style={cropStyle(rect)}
+                />
+              </div>
+              <div class="connect__step-body">
+                <span class="connect__step-num mono" aria-hidden="true">0{i + 1}</span>
+                <h3 class="h3">{step.title}</h3>
+                <p class="small">{step.body}</p>
+              </div>
+            </li>
+          );
+        })
+      }
+    </ol>
+
+    <!-- Row B: Tiers table (cols 1-7) | Consent card (cols 8-12) -->
+    <div class="connect__row-b" data-reveal-group>
+      <div class="card connect__tiers" data-reveal>
+        <div class="connect__card-head">
+          <h3 class="h3">{c.tiersTitle}</h3>
+        </div>
+        <div class="tiers-table-wrap" data-lenis-prevent>
+          <table class="tiers-table">
+            <thead>
+              <tr>
+                {
+                  c.tiers.head.map((h, i) => (
+                    <th scope="col" class={tierClasses[i]}>
+                      {i > 0 && <span class="tier-dot" aria-hidden="true" />}
+                      {h}
+                    </th>
+                  ))
+                }
+              </tr>
+            </thead>
+            <tbody>
+              {
+                c.tiers.rows.map((row) => (
+                  <tr>
+                    <th scope="row">{row[0]}</th>
+                    <td>{row[1]}</td>
+                    <td>{row[2]}</td>
+                    <td>{row[3]}</td>
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Mobile stacked tier cards -->
+        <div class="tiers-cards">
+          {
+            [1, 2, 3].map((colIdx) => (
+              <div class={`tiers-card ${tierClasses[colIdx]}`}>
+                <p class="tiers-card__title">
+                  <span class="tier-dot" aria-hidden="true" />
+                  {c.tiers.head[colIdx]}
+                </p>
+                <dl class="tiers-card__dl">
+                  {c.tiers.rows.map((row) => (
+                    <div class="tiers-card__item">
+                      <dt>{row[0]}</dt>
+                      <dd>{row[colIdx]}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </div>
+            ))
+          }
+        </div>
+      </div>
+
+      <div class="card connect__consent" data-reveal>
+        <div class="connect__card-head">
+          <h3 class="h3">{c.consentTitle}</h3>
+          <div class="connect__head-meta">
+            <Tag kind="illustration" lang={lang} />
+            <SourceChip file="apps/remote-control/src/consent.rs" lang={lang} />
+          </div>
+        </div>
+        <p class="small">{c.consentBody}</p>
+        <div class="consent-controls">
+          <button type="button" class="btn btn--secondary btn--sm" data-consent-open aria-expanded="true">
+            {c.consentTry}
+          </button>
+          <p class="consent-readout small" data-consent-readout aria-live="polite"></p>
+        </div>
+        <div class="consent-stage" data-consent-stage>
+          <ConsentPopup lang={lang} name={c.consentName} kind="temp-lan" seconds={30} interactive />
+        </div>
+      </div>
+    </div>
+
+    <!-- Row C: Live rc1 connection code + rcr1 twin -->
+    <div class="panel connect__code-panel" data-code-lab data-reveal>
+      <div class="connect__code-head">
+        <div>
+          <div class="connect__code-title-row">
+            <h3 class="h3">{c.code.title}</h3>
+            <Tag kind="illustrative" lang={lang} />
+            <span class="connect__lifetime mono">{c.code.lifetime}</span>
+          </div>
+          <p class="small connect__code-lead" set:html={rich(c.code.body)} />
+        </div>
+        <div class="connect__head-meta">
+          <SourceChip file="crates/rc-ident/src/conn_code.rs" lang={lang} />
+          <SourceChip file="crates/rc-ident/src/text.rs" lang={lang} />
+        </div>
+      </div>
+
+      <div class="connect__code-controls">
+        <div class="control-group">
+          <span class="control-group__label">{c.code.togglesTitle} · {c.code.relays}</span>
+          <div class="control-group__chips">
+            {
+              DEMO_RELAYS.map((r) => (
+                <button
+                  type="button"
+                  class="chip"
+                  data-relay-chip={r.url}
+                  aria-pressed="true"
+                >
+                  <Icon name="relay" size={14} />
+                  <span>{r.label}</span>
+                  <span class="mono chip-sub">{r.url.replace('https://', '').replace(/\/$/, '')}</span>
+                </button>
+              ))
+            }
+            <button type="button" class="chip" data-no-relay aria-pressed="false">
+              <Icon name="public-node" size={14} />
+              <span>{c.code.noRelay}</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <span class="control-group__label">{c.code.addrsTitle}</span>
+          <div class="control-group__chips">
+            {
+              DEMO_ADDRS.map((addr, idx) => (
+                <button
+                  type="button"
+                  class="chip mono"
+                  data-addr-chip={addr}
+                  aria-pressed={idx < 2 ? 'true' : 'false'}
+                >
+                  {addr}
+                </button>
+              ))
+            }
+          </div>
+        </div>
+      </div>
+
+      <div class="code-readout">
+        <div class="code-readout__box">
+          <code class="code-readout__value mono" data-rc1-code>{staticRc1.code}</code>
+        </div>
+        <div class="code-readout__meta">
+          <span class="small">{c.code.dblclick}</span>
+          <span class="small">{c.code.mix}</span>
+        </div>
+      </div>
+
+      <div class="byte-strip-wrap">
+        <div class="byte-strip" data-rc1-strip>
+          {
+            staticRc1.segments.map((seg) => {
+              const parts = bytesParts(seg.bytes, seg.kind === 'key');
+              return (
+                <button
+                  type="button"
+                  class={`seg seg--${seg.kind}`}
+                  data-seg-kind={seg.kind}
+                  aria-pressed={seg.kind === 'find' ? 'true' : 'false'}
+                >
+                  <span class="seg__label">{c.code.fields[seg.kind]}</span>
+                  <span class="seg__bytes" aria-hidden="true">
+                    {parts.head}
+                    {parts.rest && (
+                      <>
+                        <span class="seg__rest"> {parts.rest}</span>
+                        <span class="seg__ellipsis"> …28 B</span>
+                      </>
+                    )}
+                  </span>
+                </button>
+              );
+            })
+          }
+        </div>
+        <p class="field-note small" data-rc1-note>
+          <span class="field-note__k" data-rc1-note-title>{c.code.fields.find}</span>
+          <span data-rc1-note-body>{` — ${c.code.fieldNotes.find}`}</span>
+        </p>
+      </div>
+
+      <!-- Scoped templates for JS cloning so dynamic byte strips keep Astro's scoped CSS attributes -->
+      <template data-seg-template>
+        <button type="button" class="seg" data-seg-kind="" aria-pressed="false">
+          <span class="seg__label"></span>
+          <span class="seg__bytes" aria-hidden="true"></span>
+        </button>
+      </template>
+      <template data-key-rest-template><span class="seg__rest"></span></template>
+      <template data-key-ellipsis-template><span class="seg__ellipsis"> …28 B</span></template>
+      <template data-twin-seg-template>
+        <div class="seg">
+          <span class="seg__label"></span>
+          <span class="seg__bytes" aria-hidden="true"></span>
+        </div>
+      </template>
+
+      <!-- Typo test + rcr1 twin -->
+      <div class="connect__code-lower">
+        <div class="typo-box">
+          <div class="typo-box__head">
+            <label for="connect-typo-input" class="h3 typo-box__title">{c.code.typoTitle}</label>
+            <button type="button" class="btn btn--ghost btn--sm" data-typo-restore>{c.code.restore}</button>
+          </div>
+          <p class="small">{c.code.demo}</p>
+          <div class="typo-box__field">
+            <label for="connect-typo-input" class="visually-hidden">{c.code.typoLabel}</label>
+            <input
+              id="connect-typo-input"
+              type="text"
+              class="typo-input mono"
+              data-typo-input
+              value={staticRc1.code}
+              spellcheck="false"
+              autocomplete="off"
+              autocapitalize="off"
+            />
+          </div>
+          <p class="typo-status small" data-typo-status data-state="ok">
+            <span data-typo-text>{c.code.ok}</span>
+            <span class="visually-hidden" data-typo-live aria-live="polite"></span>
+          </p>
+        </div>
+
+        <div class="rcr1-twin">
+          <div class="rcr1-twin__head">
+            <h3 class="h3">{c.code.relayTitle}</h3>
+            <SourceChip file="crates/rc-ident/src/relay_code.rs" lang={lang} />
+          </div>
+          <p class="small">{c.code.relayBody}</p>
+          <div class="code-readout__box code-readout__box--compact">
+            <code class="code-readout__value mono" data-rcr1-code>{staticRcr1.code}</code>
+          </div>
+          <div class="byte-strip byte-strip--twin" data-rcr1-strip>
+            {
+              staticRcr1.segments.map((seg) => (
+                <div class={`seg seg--relay-${seg.kind}`}>
+                  <span class="seg__label">{c.code.relayFields[seg.kind]}</span>
+                  <span class="seg__bytes" aria-hidden="true">{bytesParts(seg.bytes, false).head}</span>
+                </div>
+              ))
+            }
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Row D: Keys card (cols 1-6) -->
+    <div class="connect__row-d" data-reveal>
+      <div class="card connect__keys">
+        <div class="connect__card-head">
+          <h3 class="h3">
+            <Icon name="key" size={18} class="keys-ic" />
+            <span>{c.keysTitle}</span>
+          </h3>
+          <div class="connect__head-meta">
+            <SourceChip file="apps/remote-control/src/ident.rs" lang={lang} />
+            <SourceChip file="crates/rc-ident/src/proof.rs" lang={lang} />
+          </div>
+        </div>
+        <p class="prose" set:html={rich(c.keysBody)} />
+      </div>
+    </div>
+  </div>
+
+  <script type="application/json" data-connect-config set:html={configJson} />
+</section>
+
+<script>
+  import './connect.ts';
+</script>
+
+<style>
+  /* Row A: 3 step cards -------------------------------------------------------------------- */
+  .connect__steps {
+    display: grid;
+    gap: var(--grid-gap);
+    margin-bottom: var(--space-7);
+  }
+
+  @media (width >= 1024px) {
+    .connect__steps {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+
+  .connect__step {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+    padding: var(--space-4);
+  }
+
+  .connect__crop {
+    position: relative;
+    width: 100%;
+    overflow: hidden;
+    border-radius: var(--r-3);
+    border: 1px solid var(--hair-2);
+    background: var(--chrome);
+  }
+
+  .connect__crop img {
+    position: absolute;
+    max-width: none;
+    height: auto;
+    display: block;
+  }
+
+  .connect__step-body {
+    display: grid;
+    gap: var(--space-2);
+  }
+
+  .connect__step-num {
+    font-size: 12px;
+    color: var(--sky);
+    letter-spacing: .04em;
+  }
+
+  /* Row B: Tiers table (cols 1-7) | Consent card (cols 8-12) ------------------------------- */
+  .connect__row-b {
+    display: grid;
+    gap: var(--grid-gap);
+    margin-bottom: var(--space-7);
+    align-items: start;
+  }
+
+  @media (width >= 1024px) {
+    .connect__row-b {
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+    }
+
+    .connect__tiers {
+      grid-column: span 7;
+    }
+
+    .connect__consent {
+      grid-column: span 5;
+    }
+  }
+
+  .connect__card-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    margin-bottom: var(--space-3);
+  }
+
+  .connect__card-head .h3 {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .connect__head-meta {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .tiers-table-wrap {
+    display: none;
+  }
+
+  .tiers-cards {
+    display: grid;
+    gap: var(--space-3);
+  }
+
+  @media (width >= 768px) {
+    .tiers-table-wrap {
+      display: block;
+      overflow-x: auto;
+    }
+
+    .tiers-cards {
+      display: none;
+    }
+  }
+
+  .tiers-table {
+    width: 100%;
+    font-size: var(--fs-small);
+    line-height: var(--lh-small);
+  }
+
+  .tiers-table th,
+  .tiers-table td {
+    padding: 12px 8px;
+    text-align: left;
+    vertical-align: top;
+    border-bottom: 1px solid var(--hair-1);
+  }
+
+  .tiers-table thead th {
+    font-weight: 650;
+    color: var(--text);
+    border-bottom-color: var(--hair-2);
+  }
+
+  .tiers-table tbody th {
+    font-weight: 600;
+    color: var(--dim);
+  }
+
+  .tiers-table tbody td {
+    color: var(--text);
+  }
+
+  .tiers-table tbody tr:last-child th,
+  .tiers-table tbody tr:last-child td {
+    border-bottom: 0;
+  }
+
+  .tier-dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    margin-right: 6px;
+    border-radius: 50%;
+    vertical-align: middle;
+  }
+
+  .tier-col--temp .tier-dot {
+    background: var(--tier-temp);
+  }
+
+  .tier-col--trusted .tier-dot {
+    background: var(--tier-trusted);
+  }
+
+  .tier-col--mine .tier-dot {
+    background: var(--tier-mine);
+  }
+
+  .tiers-card {
+    padding: var(--space-4);
+    border: 1px solid var(--hair-2);
+    border-radius: var(--r-3);
+    background: var(--layer);
+  }
+
+  .tiers-card__title {
+    font-weight: 700;
+    font-size: var(--fs-body);
+    margin-bottom: var(--space-2);
+  }
+
+  .tiers-card__dl {
+    display: grid;
+    gap: var(--space-2);
+  }
+
+  .tiers-card__item {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--space-3);
+    font-size: var(--fs-small);
+    padding-top: var(--space-2);
+    border-top: 1px solid var(--hair-1);
+  }
+
+  .tiers-card__item dt {
+    color: var(--dim);
+  }
+
+  .tiers-card__item dd {
+    text-align: right;
+    color: var(--text);
+  }
+
+  /* Consent card --------------------------------------------------------------------------- */
+  .connect__consent {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+  }
+
+  .consent-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-3);
+  }
+
+  .consent-readout {
+    color: var(--sky);
+    min-height: 1.4em;
+  }
+
+  .consent-stage {
+    padding-top: var(--space-2);
+    display: flex;
+    justify-content: center;
+  }
+
+  /* Row C: Live rc1 / rcr1 code panel ------------------------------------------------------ */
+  .connect__code-panel {
+    padding: clamp(20px, 1.5rem + .8vw, 32px);
+    border: 1px solid var(--hair-2);
+    margin-bottom: var(--space-7);
+    display: grid;
+    gap: var(--space-5);
+    min-width: 0;
+  }
+
+  .connect__code-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--space-4);
+  }
+
+  .connect__code-head > :first-child {
+    flex: 1 1 30rem;
+    min-width: 0;
+  }
+
+  .connect__code-title-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-3);
+    margin-bottom: var(--space-2);
+  }
+
+  .connect__lifetime {
+    font-size: 12px;
+    color: var(--dim);
+    padding: 2px 8px;
+    border-radius: var(--r-pill);
+    border: 1px solid var(--hair-2);
+  }
+
+  .connect__code-lead {
+    max-width: var(--measure);
+  }
+
+  .connect__code-controls {
+    display: grid;
+    gap: var(--space-4);
+  }
+
+  @media (width >= 1024px) {
+    .connect__code-controls {
+      grid-template-columns: 1.3fr 1fr;
+    }
+  }
+
+  .control-group {
+    display: grid;
+    gap: var(--space-2);
+    align-content: start;
+    min-width: 0;
+  }
+
+  .control-group__label {
+    font-size: 12px;
+    color: var(--dim);
+  }
+
+  .control-group__chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+
+  .chip-sub {
+    color: var(--dim);
+    font-size: 11px;
+  }
+
+  .chip[aria-pressed="true"] .chip-sub {
+    color: #b7d2ff;
+  }
+
+  .code-readout {
+    display: grid;
+    gap: var(--space-2);
+    min-width: 0;
+  }
+
+  .code-readout__box {
+    padding: 14px 16px;
+    border-radius: var(--r-3);
+    border: 1px solid var(--hair-2);
+    background: var(--term-bg);
+    min-width: 0;
+  }
+
+  .code-readout__box--compact {
+    padding: 10px 12px;
+  }
+
+  .code-readout__value {
+    display: block;
+    font-size: var(--fs-code);
+    line-height: 1.55;
+    color: var(--sky);
+    overflow-wrap: anywhere;
+    word-break: break-all;
+    transition: opacity var(--dur-state) var(--ease-ui);
+  }
+
+  .code-readout__value.is-updating {
+    opacity: .35;
+  }
+
+  .code-readout__meta {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: var(--space-2) var(--space-5);
+  }
+
+  /* Byte strip ----------------------------------------------------------------------------- */
+  .byte-strip-wrap {
+    display: grid;
+    gap: var(--space-3);
+    min-width: 0;
+  }
+
+  .byte-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: stretch;
+    min-width: 0;
+  }
+
+  .seg {
+    display: grid;
+    gap: 6px;
+    align-content: start;
+    max-width: 100%;
+    min-width: 0;
+    padding: 8px 10px;
+    border-radius: var(--r-3);
+    border: 1px solid var(--hair-2);
+    background: var(--chrome);
+    text-align: left;
+    transition: border-color var(--dur-hover) var(--ease-ui), background-color var(--dur-hover) var(--ease-ui);
+  }
+
+  button.seg:hover,
+  button.seg[aria-pressed="true"] {
+    background: var(--raised);
+  }
+
+  .seg--version { border-color: rgb(107 111 119 / .65); }
+  .seg--key { border-color: rgb(59 127 224 / .55); }
+  .seg--token { border-color: rgb(227 179 74 / .55); }
+  .seg--find { border-color: rgb(125 184 255 / .55); }
+  .seg--addrs { border-color: rgb(63 185 80 / .55); }
+  .seg--check { border-color: rgb(141 182 240 / .55); }
+
+  button.seg[aria-pressed="true"].seg--version { border-color: var(--faint); box-shadow: inset 0 0 0 1px var(--faint); }
+  button.seg[aria-pressed="true"].seg--key { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  button.seg[aria-pressed="true"].seg--token { border-color: var(--amber-text); box-shadow: inset 0 0 0 1px var(--amber-text); }
+  button.seg[aria-pressed="true"].seg--find { border-color: var(--sky); box-shadow: inset 0 0 0 1px var(--sky); }
+  button.seg[aria-pressed="true"].seg--addrs { border-color: var(--green); box-shadow: inset 0 0 0 1px var(--green); }
+  button.seg[aria-pressed="true"].seg--check { border-color: var(--link); box-shadow: inset 0 0 0 1px var(--link); }
+
+  .seg--relay-version { border-color: rgb(107 111 119 / .65); }
+  .seg--relay-count { border-color: rgb(125 184 255 / .45); }
+  .seg--relay-urls { border-color: rgb(125 184 255 / .55); }
+  .seg--relay-key { border-color: rgb(227 179 74 / .65); }
+  .seg--relay-check { border-color: rgb(141 182 240 / .55); }
+
+  .seg__label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--dim);
+    white-space: nowrap;
+  }
+
+  .seg--key .seg__label { color: var(--link); }
+  .seg--token .seg__label,
+  .seg--relay-key .seg__label { color: var(--amber-text); }
+  .seg--find .seg__label,
+  .seg--relay-urls .seg__label { color: var(--sky); }
+  .seg--addrs .seg__label { color: var(--green); }
+  .seg--check .seg__label,
+  .seg--relay-check .seg__label { color: var(--link); }
+
+  /* Fixed 2-char hex bytes wrapped cleanly every 8 bytes on mobile and freely on desktop */
+  .seg__bytes {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.65;
+    letter-spacing: .04em;
+    color: var(--text);
+    max-width: 24ch;
+    overflow-wrap: break-word;
+  }
+
+  .seg--key .seg__bytes,
+  .seg--relay-key .seg__bytes {
+    max-width: 25ch;
+  }
+
+  .seg__rest {
+    display: none;
+  }
+
+  .seg__ellipsis {
+    color: var(--dim);
+  }
+
+  @media (width >= 768px) {
+    .seg__bytes {
+      max-width: 48ch;
+    }
+
+    .seg--key .seg__bytes,
+    .seg--relay-key .seg__bytes {
+      max-width: 48ch;
+    }
+
+    .seg__rest {
+      display: inline;
+    }
+
+    .seg__ellipsis {
+      display: none;
+    }
+  }
+
+  .field-note {
+    padding: 10px 14px;
+    border-radius: var(--r-3);
+    background: var(--chrome);
+    border: 1px solid var(--hair-1);
+    color: var(--text);
+  }
+
+  .field-note__k {
+    font-weight: 650;
+    color: var(--sky);
+  }
+
+  /* Typo test + rcr1 twin ------------------------------------------------------------------ */
+  .connect__code-lower {
+    display: grid;
+    gap: var(--space-5);
+    padding-top: var(--space-4);
+    border-top: 1px solid var(--hair-1);
+    min-width: 0;
+  }
+
+  @media (width >= 1024px) {
+    .connect__code-lower {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      align-items: start;
+    }
+  }
+
+  .typo-box,
+  .rcr1-twin {
+    display: grid;
+    gap: var(--space-3);
+    min-width: 0;
+  }
+
+  .typo-box__head,
+  .rcr1-twin__head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+  }
+
+  .typo-box__title {
+    cursor: pointer;
+  }
+
+  .typo-input {
+    width: 100%;
+    padding: 10px 12px;
+    border-radius: var(--r-3);
+    border: 1px solid var(--hair-3);
+    background: var(--term-bg);
+    color: var(--text);
+    font-size: var(--fs-code);
+    line-height: 1.4;
+  }
+
+  .typo-input:focus-visible {
+    outline: 2px solid var(--sky);
+    outline-offset: 2px;
+  }
+
+  .typo-status {
+    min-height: 1.5em;
+    font-weight: 500;
+  }
+
+  .typo-status[data-state="ok"] {
+    color: var(--green);
+  }
+
+  .typo-status[data-state="err"] {
+    color: var(--danger);
+  }
+
+  /* Row D: Keys card (cols 1-6) ------------------------------------------------------------ */
+  .connect__row-d {
+    display: grid;
+    gap: var(--grid-gap);
+  }
+
+  @media (width >= 1024px) {
+    .connect__row-d {
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+    }
+
+    .connect__keys {
+      grid-column: span 6;
+    }
+  }
+
+  .keys-ic {
+    color: var(--sky);
+  }
+</style>

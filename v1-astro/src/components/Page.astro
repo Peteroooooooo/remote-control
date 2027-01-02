@@ -1,0 +1,40 @@
+---
+// The home page for one language (DESIGN.md 2.1): Nav, <main id="main"> with the 12 sections in
+// order, MobileDownloadBar, Footer. Release data is fetched once here and passed to everything.
+import Base from '../layouts/Base.astro';
+import Nav from './Nav.astro';
+import Footer from './Footer.astro';
+import MobileDownloadBar from './MobileDownloadBar.astro';
+import { getReleases } from '../lib/release.ts';
+import type { Lang } from '../lib/i18n.ts';
+
+import Hero from '../sections/hero/Hero.astro';
+import Desktop from '../sections/desktop/Desktop.astro';
+import Resilience from '../sections/resilience/Resilience.astro';
+import Agent from '../sections/agent/Agent.astro';
+import Mobile from '../sections/mobile/Mobile.astro';
+import Connect from '../sections/connect/Connect.astro';
+import Network from '../sections/network/Network.astro';
+import Relay from '../sections/relay/Relay.astro';
+import Fleet from '../sections/fleet/Fleet.astro';
+import Compare from '../sections/compare/Compare.astro';
+import Download from '../sections/download/Download.astro';
+import Faq from '../sections/faq/Faq.astro';
+
+interface Props {
+  lang: Lang;
+}
+
+const { lang } = Astro.props;
+const release = await getReleases();
+const SECTIONS = [Hero, Desktop, Resilience, Agent, Mobile, Connect, Network, Relay, Fleet, Compare, Download, Faq];
+---
+
+<Base lang={lang} release={release}>
+  <Nav lang={lang} release={release} />
+  <main id="main" tabindex="-1" data-anchor-target>
+    {SECTIONS.map((Section) => <Section lang={lang} release={release} />)}
+  </main>
+  <MobileDownloadBar lang={lang} release={release} />
+  <Footer lang={lang} release={release} />
+</Base>

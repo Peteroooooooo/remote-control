@@ -1,0 +1,171 @@
+---
+// OG image composition (DESIGN.md 2.6), noindex. Render 1200×630 with:
+//   node scripts/shot.mjs /og/ public/og.png --width 1200 --height 630
+// The icon's two screens, the wordmark and the one-line positioning (facts §1), both languages.
+// May be refined once the hero exists (its composite at rest).
+import Base from '../layouts/Base.astro';
+import { FALLBACK } from '../lib/release.ts';
+import { withBase } from '../lib/i18n.ts';
+import { footer } from '../lib/ui-copy.ts';
+---
+
+<Base lang="zh" release={FALLBACK} title="OG · Remote Control" path="og/" noindex alternates={false}>
+  <main class="og">
+    <div class="og__copy">
+      <h1 class="og__brand" lang="en">
+        <img src={withBase('icon.svg')} alt="" width="56" height="56" />
+        <span>Remote Control</span>
+      </h1>
+      <p class="og__line">{footer.zh.oneLiner}</p>
+      <p class="og__line og__line--en" lang="en">{footer.en.oneLiner}</p>
+      <p class="og__meta mono" lang="en">github.com/Peteroooooooo/remote-control · AGPL-3.0</p>
+    </div>
+    <div class="og__art" aria-hidden="true">
+      <div class="og__back"><div class="og__back-inner"></div></div>
+      <div class="og__front">
+        <span class="og__tab"></span>
+        <div class="og__front-inner"></div>
+      </div>
+      <svg class="og__cursor" viewBox="-8 -8 90 122" width="64" height="87">
+        <path
+          d="M0 0 L0 92 L24 70 L40 106 L58 98 L42 63 L74 63 Z"
+          fill="#ffffff"
+          stroke="#0b1a36"
+          stroke-width="12"
+          stroke-linejoin="round"></path>
+      </svg>
+    </div>
+  </main>
+</Base>
+
+<style>
+  :global(html),
+  :global(body) {
+    width: 1200px;
+    height: 630px;
+    overflow: hidden;
+  }
+
+  :global(body::before) {
+    display: none;
+  }
+
+  .og {
+    position: relative;
+    display: grid;
+    grid-template-columns: 560px 1fr;
+    align-items: center;
+    width: 1200px;
+    height: 630px;
+    padding: 0 0 0 72px;
+    overflow: hidden;
+    background:
+      radial-gradient(60% 60% at 78% 70%, rgb(37 99 201 / .22), transparent 70%),
+      radial-gradient(40% 40% at 88% 22%, rgb(125 184 255 / .16), transparent 70%),
+      var(--desk);
+  }
+
+  .og__copy {
+    display: grid;
+    gap: 18px;
+  }
+
+  .og__brand {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    margin-bottom: 10px;
+    color: var(--text);
+    font-size: 56px;
+    font-weight: 680;
+    letter-spacing: -.03em;
+    line-height: 1;
+  }
+
+  .og__brand img {
+    width: 64px;
+    height: 64px;
+  }
+
+  .og__line {
+    color: var(--text);
+    font-size: 30px;
+    font-weight: 700;
+    line-height: 1.35;
+  }
+
+  .og__line--en {
+    color: var(--dim);
+    font-size: 21px;
+    font-weight: 500;
+    line-height: 1.4;
+  }
+
+  .og__meta {
+    margin-top: 14px;
+    color: var(--dim);
+    font-size: 15px;
+  }
+
+  .og__art {
+    position: relative;
+    height: 630px;
+  }
+
+  .og__back {
+    position: absolute;
+    left: 190px;
+    top: 70px;
+    width: 470px;
+    height: 330px;
+    border-radius: 34px;
+    background: var(--sky);
+    box-shadow: var(--glow-remote);
+  }
+
+  .og__back-inner {
+    position: absolute;
+    inset: 90px 36px 34px 36px;
+    border-radius: 14px;
+    background: rgb(255 255 255 / .45);
+  }
+
+  .og__front {
+    position: absolute;
+    left: 40px;
+    top: 230px;
+    width: 520px;
+    height: 360px;
+    padding: 22px;
+    border-radius: 34px;
+    background: linear-gradient(135deg, #2563c9, #153b80);
+    box-shadow: var(--glow-local);
+  }
+
+  .og__tab {
+    position: absolute;
+    left: 40px;
+    top: 26px;
+    width: 46px;
+    height: 26px;
+    border-radius: 8px;
+    background: var(--sky);
+  }
+
+  .og__front-inner {
+    position: absolute;
+    inset: 72px 22px 22px 22px;
+    border-radius: 16px;
+    background: var(--ink);
+  }
+
+
+  .og__cursor {
+    position: absolute;
+    left: 430px;
+    top: 168px;
+    width: 64px;
+    height: auto;
+    filter: drop-shadow(0 6px 14px rgb(0 0 0 / .5));
+  }
+</style>

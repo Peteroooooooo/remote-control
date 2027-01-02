@@ -1,0 +1,26 @@
+.device-frame {
+  position: relative;
+  width: 100%;
+  isolation: isolate;
+}
+.device-frame-body, .device-frame-screen {
+  display: block;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.device-frame-screen {
+  overflow: hidden;
+  background: #080d18;
+  container-type: inline-size;
+  /* Bleed under the bezel to avoid subpixel seams when the image scales. */
+  box-shadow: 0 0 0 .6px #080d18;
+}
+.device-frame-screen > img, .device-frame-screen > video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.device-frame-body { pointer-events: none; z-index: 1; }

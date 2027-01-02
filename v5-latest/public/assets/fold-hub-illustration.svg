@@ -1,0 +1,190 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1054" height="1092" viewBox="0 0 1054 1092" role="img" aria-labelledby="title desc">
+  <title id="title">Remote Control · Foldable window hub</title>
+  <desc id="desc">An illustrated remote desktop with a lake panorama, code, terminal, notes and files.</desc>
+  <defs>
+    <linearGradient id="bg" x2=".8" y2="1">
+      <stop stop-color="#192333"/><stop offset=".46" stop-color="#1c3346"/><stop offset="1" stop-color="#0c1624"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#6e9bff" stop-opacity=".68"/><stop offset="1" stop-color="#4766d1" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="glass" x2=".28" y2="1">
+      <stop stop-color="#feffff" stop-opacity=".27"/><stop offset="1" stop-color="#e4f4ff" stop-opacity=".07"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="1" y2=".16">
+      <stop stop-color="#addbff"/><stop offset=".38" stop-color="#8badff"/><stop offset=".8" stop-color="#f4cbff"/><stop offset="1" stop-color="#f9d796"/>
+    </linearGradient>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#3979cb"/><stop offset=".54" stop-color="#8ec9f2"/><stop offset=".87" stop-color="#ffebcf"/><stop offset="1" stop-color="#fac598"/>
+    </linearGradient>
+    <radialGradient id="sun"><stop stop-color="#ffeda5" stop-opacity=".93"/><stop offset="1" stop-color="#ffcc99" stop-opacity="0"/></radialGradient>
+    <linearGradient id="water" x2=".09" y2="1">
+      <stop stop-color="#c4e7f5"/><stop offset=".47" stop-color="#649ec8"/><stop offset="1" stop-color="#225584"/>
+    </linearGradient>
+    <linearGradient id="rock" x2=".18" y2="1">
+      <stop stop-color="#6f95ca"/><stop offset=".64" stop-color="#4c79ae"/><stop offset="1" stop-color="#a7cce1"/>
+    </linearGradient>
+    <linearGradient id="haze" x2="1" y2=".4">
+      <stop stop-color="#204878"/><stop offset="1" stop-color="#85accb"/>
+    </linearGradient>
+    <linearGradient id="shine" x2="0" y2="1">
+      <stop stop-color="#fffde2"/><stop offset="1" stop-color="#f6e4bd" stop-opacity=".12"/>
+    </linearGradient>
+    <linearGradient id="code" x2="1" y2="1">
+      <stop stop-color="#56d7ff"/><stop offset="1" stop-color="#2461db"/>
+    </linearGradient>
+    <linearGradient id="folder" x2="0" y2="1">
+      <stop stop-color="#ffdc69"/><stop offset="1" stop-color="#ec9d24"/>
+    </linearGradient>
+    <clipPath id="main"><rect x="24" y="161" width="1006" height="557" rx="31"/></clipPath>
+    <clipPath id="photo"><rect width="914" height="474" rx="5"/></clipPath>
+    <g id="pine" fill="#103451"><path d="M0 0-8 24-4 23-13 40-8 39-17 57-10 56-21 76H21L10 56 17 57 8 39 13 40 4 23 8 24Z"/><path d="M-2 76h4v12h-4z"/></g>
+    <g id="grove">
+      <use href="#pine" transform="translate(0 20) scale(.75)"/><use href="#pine" x="18"/>
+      <use href="#pine" transform="translate(37 29) scale(.67)"/><use href="#pine" transform="translate(50 16) scale(.77)"/>
+      <use href="#pine" transform="translate(68 39) scale(.55)"/><use href="#pine" transform="translate(83 33) scale(.65)"/>
+    </g>
+    <g id="landscape">
+      <path fill="url(#sky)" d="M0 0h914v322H0z"/>
+      <circle fill="url(#sun)" cx="634" cy="191" r="191"/>
+      <circle fill="#fff9de" cx="634" cy="183" r="37"/>
+      <path fill="#f9f3e0" opacity=".46" d="m395 87 241-13-114 14 98 3-314 14 149-13ZM692 124l171-16-71 11 122-2Z"/>
+      <path fill="#dbeeff" opacity=".38" d="M0 68 173 55 72 82l184-8L0 102Zm118 59 125-13 53 5-105 3Z"/>
+      <path fill="#8192b8" d="m0 176 104-17 37 24 83-38 30 12 88-34 23 26 45 32 45 5 47 46 26-6 31 18 63-25 45-5 51-47 21 11 60-41 25 7 90-59v232H0Z"/>
+      <path fill="#f4e5ce" d="m572 240 50-21 45-5 51-47 21 11 60-41 25 7 30-20-35 34-22-11-16 22-32 19-9 25-18-24-29 18-14 21-41-2Z"/>
+      <path fill="url(#rock)" d="M0 226 115 131l41 13 54-65 26 17 33-41 49 45 19-4 63 65 37 10 32 42 31 6 54 27 70 39 72 22H0Z"/>
+      <path fill="#c8def4" d="m269 55 49 45 19-4 63 65 37 10 32 42 31 6 54 27-63-7-44-31-23 12-54-46-18 1-59-67-7 36-37 46-23 2 12-84Z"/>
+      <path fill="#f9f5ed" d="m156 144 54-65 26 17 33-41 49 45 19-4 63 65 37 10 15 24-46-18-34-29-14 12-21-51-2 34-40-50-26-20 14 44-19-12-15 64-9-38-33 42 17-62-11-17-8 27Z"/>
+      <path fill="#366394" opacity=".75" d="m0 223 115-92 41 13-15 11-26-9-42 58 66-40 34 10 32-53-13 60-26 31-5 29 43-18 51-39-54 74-119 17Z"/>
+      <path fill="#3b6998" opacity=".57" d="m201 277 100-91 27 16-31-49 53 41 22-2 82 51-73-26-33 14-30-17-17 19 92 50Z"/>
+      <path fill="#6283ad" d="m518 279 130-42 43 5 41-38 52-9 47-43 42-7 41-20v193H510Z"/>
+      <path fill="url(#haze)" d="M0 134q64 17 94 46l37 14 14 18 23 1 53 29 29-3 15 6 38 8 36 23 73 12 54 22H0Z"/>
+      <path fill="#36608b" d="M914 163 828 207l-24-2-34 19-52 8-67 32-29-3-55 20-81 18-53 17h481Z"/>
+      <path fill="#29557b" d="m0 213 109 26 38 28 64-2 19 14 41 7 22 13 54 11 87 9H0Zm914 12-39 5-43 22-62 13-21 12-48 2-32 14-55 8-50 14h350Z"/>
+      <path fill="url(#water)" d="M0 311h914v163H0z"/>
+      <path fill="#275c8b" opacity=".46" d="M0 311h474l-156 18 72 4-92 8 43 8-143 11 71 9-118 9 37 6L0 419Zm914 0H589l96 15-31 5 50 6-42 7 143 13-39 3 148 21Z"/>
+      <path fill="url(#shine)" d="m605 312 58 1-19 4 29 2-34 3 15 3-31 2 41 4-30 3 32 4-72 3 52 2-16 3 39 5-72 3 41 2-25 4 69 6-100 2 23-4 29-2-35-4 13-4-32-2 50-3-42-3 24-2-26-3 17-5-18-2 37-3-14-3 11-3-25-4 25-2Z"/>
+      <path stroke="#d4f1ff" stroke-width="1.5" fill="none" opacity=".66" d="M240 337h84m239 9h43m-255-24h178m-99 36h69m-239 14h90m288 11h88m-56 19h32m-185-11h89m-164 22h103m-3 11h33m-267-21h104m-62-31h95m-162 4h66m361 7h153m-55-56h52"/>
+      <path fill="#153d5e" d="M0 291q61 0 102 18l92 3 43 6-92 7 43 5-128 9L0 346Z"/>
+      <use href="#grove" transform="translate(-5 222) scale(1.01)"/>
+      <use href="#grove" transform="translate(87 264) scale(.58)"/>
+      <use href="#grove" transform="translate(139 286) scale(.34)"/>
+      <path fill="#0d3554" d="M914 282h-23l-19 12-58 11-53 8-48 10 51 3-23 7 88 6 85 8Z"/>
+      <use href="#grove" transform="translate(894 192) scale(-1.25 1.25)"/>
+      <use href="#grove" transform="translate(805 258) scale(-.65 .65)"/>
+      <path fill="#0f3251" d="M0 353q55-3 121 16l7 7 57 5 50 12-48 6 19 9-118 16-88 22Z"/>
+      <use href="#grove" transform="translate(0 236) scale(1.58)"/>
+      <use href="#grove" transform="translate(123 318) scale(.83)"/>
+      <path fill="#102744" d="M914 370q-38 9-73 29l-43 4-36 17-63 9-16 8-22 3-33 20-80 14h366Z"/>
+      <use href="#grove" transform="translate(889 246) scale(-1.98 1.98)"/>
+      <use href="#grove" transform="translate(794 351) scale(-.94 .94)"/>
+      <path fill="#ffede0" d="m551 371 3-48 20 48Z"/>
+      <path fill="#f8b773" d="m547 339-14 32h15Z"/>
+      <path d="M550 324v51" stroke="#37496b" stroke-width="2"/>
+      <path fill="#2a384f" d="m529 373 49 1-9 7h-30Z"/>
+      <path fill="#33516c" d="m533 384 43-3 10 3-32 2 14 5-45-2Z" opacity=".65"/>
+      <path d="M455 111q6-3 10 3 3-7 10-7m-42 25q4-2 8 2 2-4 7-5m43-34q3-2 6 2 2-4 5-4" stroke="#35547e" stroke-width="2" fill="none" stroke-linecap="round"/>
+    </g>
+    <g id="codeIcon"><rect width="52" height="52" rx="13" fill="url(#code)"/><path d="m19 16-11 10 11 10m14-20 11 10-11 10m-4-24-6 28" stroke="white" stroke-linecap="round" stroke-linejoin="round" stroke-width="4" fill="none"/></g>
+    <g id="terminal"><rect width="52" height="52" rx="13" fill="#0a1524" stroke="#71849b"/><path d="m11 16 10 10-10 10m16-1h13" fill="none" stroke="#e3f3ff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/></g>
+    <g id="notes"><rect width="52" height="52" rx="13" fill="#eff4fd"/><path d="M0 13Q0 0 13 0h26q13 0 13 13v4H0Z" fill="#ffd15e"/><path d="M10 26h32m-32 7h32m-32 7h19" stroke="#8192a5" stroke-width="2.4" stroke-linecap="round"/></g>
+    <g id="files"><path d="M0 10q0-6 6-6h15l6 7h19q6 0 6 6v24q0 6-6 6H6q-6 0-6-6Z" fill="#eda129"/><rect x="4" y="14" width="44" height="21" rx="3" fill="white"/><rect y="18" width="52" height="30" rx="5" fill="url(#folder)"/></g>
+    <g id="photos"><rect width="52" height="52" rx="13" fill="#e9f6ff"/><path d="M5 40 23 13l9 14 6-8 10 21Z" fill="#2688e4"/><path d="M5 40 18 27l7 7 9-7 14 13Z" fill="#1f61ad"/><circle cx="37" cy="12" r="5" fill="#ffbd55"/></g>
+    <g id="grid"><rect width="22" height="22" rx="6" fill="#54b9fc"/><rect x="28" width="22" height="22" rx="6" fill="#48d6b3"/><rect y="28" width="22" height="22" rx="6" fill="#feb458"/><rect x="28" y="28" width="22" height="22" rx="6" fill="#fc6e8d"/></g>
+    <g id="dots" fill="#c2d5e7"><circle r="3"/><circle cx="11" r="3"/><circle cx="22" r="3"/></g>
+    <g id="frame"><rect width="239" height="191" rx="23" fill="#121e2e" stroke="#a0b4cc" stroke-opacity=".38" stroke-width="2"/><path d="M1 137h237" stroke="#8195b0" stroke-opacity=".4"/></g>
+  </defs>
+  <g font-family="Inter, Segoe UI, Arial, sans-serif" fill="#f5f9ff">
+    <rect width="1054" height="1092" fill="url(#bg)"/>
+    <ellipse fill="url(#glow)" cx="274" cy="518" rx="802" ry="593"/>
+    <g font-size="18" font-weight="600">
+      <text x="40" y="33">09:41</text>
+      <g transform="translate(910 16)" fill="none" stroke="white" stroke-width="3" stroke-linecap="round">
+        <path d="M0 13v-2m6 2V8m6 5V5m6 8V2m12 2q11-9 22 0M34 9q7-6 14 0m-10 4q3-2 6 0"/>
+        <rect x="65" width="34" height="15" rx="5" stroke-width="2"/><rect x="68" y="3" width="25" height="9" rx="2" fill="white" stroke="none"/><path d="M103 5v5"/>
+      </g>
+    </g>
+    <g fill="url(#glass)" stroke="#d6e6ff" stroke-opacity=".27" stroke-width="1.5">
+      <circle cx="59" cy="97" r="32"/><rect x="351" y="64" width="352" height="66" rx="33"/>
+      <rect x="359" y="72" width="229" height="50" rx="25"/>
+      <circle cx="916" cy="97" r="32"/><circle cx="995" cy="97" r="32"/>
+    </g>
+    <g fill="none" stroke="#ecf3ff" stroke-width="4.5" stroke-linecap="round">
+      <path d="m64 84-13 13 13 13M651 84v26m-13-13h26"/>
+      <rect x="902" y="81" width="28" height="32" rx="6" stroke-width="3"/><path d="m908 93 8 8 8-8M916 103V87" stroke-width="3"/>
+    </g>
+    <use href="#dots" x="984" y="97"/>
+    <circle cx="123" cy="86" r="7" fill="#62e8a2"/>
+    <text x="142" y="96" font-size="30" font-weight="600">Studio</text>
+    <text x="142" y="122" font-size="19" fill="#c0d8ee">Direct</text>
+    <text x="392" y="106" font-size="25" font-weight="600">Main</text>
+    <text x="469" y="105" font-size="22" fill="#d2e1f7">1440p</text>
+    <g clip-path="url(#main)">
+      <rect x="24" y="161" width="1006" height="557" fill="#111c2d"/>
+      <path fill="#203048" d="M24 161h1006v49H24Z"/>
+      <use href="#photos" transform="translate(47 171) scale(.55)"/>
+      <text x="88" y="192" font-size="18" font-weight="600">Photos</text>
+      <text x="527" y="192" font-size="17" text-anchor="middle" fill="#d9e7f6">Lake at dawn.jpg</text>
+      <g fill="none" stroke="#d7e2f4" stroke-width="2.2"><path d="M894 185h16m51-7 15 15m-15 0 15-15"/><rect x="927" y="178" width="14" height="14" rx="1"/></g>
+      <g transform="translate(70 221)" clip-path="url(#photo)"><use href="#landscape"/></g>
+      <g fill="none" stroke="#edf5ff" stroke-width="4" stroke-linecap="round"><path d="m54 449-9 10 9 10m946-20 9 10-9 10"/></g>
+      <g transform="translate(844 633)">
+        <rect width="155" height="57" rx="28.5" fill="#061626" fill-opacity=".78" stroke="#ffffff6e" stroke-width="2"/>
+        <path d="M19 27v11h11m3-19h10v10M20 37l10-10m5-1 7-6" fill="none" stroke="white" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+        <text x="54" y="36" font-weight="600" font-size="18">Full screen</text>
+      </g>
+      <path d="M409 526v42l11-11 9 18 9-5-10-17 15-1Z" stroke="#fcffff" stroke-width="3.5" stroke-linejoin="round" fill="#0b192a"/>
+    </g>
+    <rect x="24" y="161" width="1006" height="557" rx="31" fill="none" stroke="url(#rim)" stroke-width="4"/>
+    <g font-size="23" font-weight="600">
+      <g transform="translate(25 745)">
+        <use href="#frame"/><use href="#codeIcon" transform="translate(15 148) scale(.63)"/><text x="59" y="173">Code</text>
+        <g font-family="Consolas, monospace" font-size="14" font-weight="400" fill="#b7cde6">
+          <text x="16" y="24">main.rs</text><path d="M14 31h65" stroke="#58adff" stroke-width="2"/>
+          <text x="15" y="53" fill="#808fae">1 <tspan fill="#c793ef">fn </tspan><tspan fill="#a8ceff">main() {</tspan></text>
+          <text x="15" y="73" fill="#808fae">2</text><text x="46" y="73"><tspan fill="#cb9ef8">let </tspan>app = <tspan fill="#99e0c4">"Studio"</tspan>;</text>
+          <text x="15" y="93" fill="#808fae">3</text><text x="46" y="93">open(<tspan fill="#9fcfff">app</tspan>);</text>
+          <text x="15" y="113" fill="#808fae">4 <tspan fill="#c793ef">}</tspan></text>
+        </g>
+      </g>
+      <g transform="translate(280 745)">
+        <use href="#frame"/><use href="#terminal" transform="translate(15 148) scale(.63)"/><text x="59" y="173">Terminal</text>
+        <g font-family="Consolas, monospace" font-size="15" font-weight="400">
+          <text x="16" y="30"><tspan fill="#a6c4ff">~ $ </tspan>cargo test</text>
+          <text x="16" y="57" fill="#77e7b5">Compiling <tspan fill="#b8c8df">demo</tspan></text>
+          <text x="16" y="80" fill="#b8c8df">Running tests...</text>
+          <text x="16" y="105" fill="#77e7b5">✓ All checks passed</text>
+          <path d="M16 120h11" stroke="#c9f7dc" stroke-width="3"/>
+        </g>
+      </g>
+      <g transform="translate(535 745)">
+        <use href="#frame"/><use href="#notes" transform="translate(15 148) scale(.63)"/><text x="59" y="173">Notes</text>
+        <path d="M0 137V23Q0 0 23 0H216Q239 0 239 23V137Z" fill="#fcf9f0"/>
+        <text x="18" y="34" font-size="19" fill="#243248">Project plan</text>
+        <g fill="#495970" font-size="14" font-weight="400">
+          <text x="41" y="65">Review the draft</text><text x="41" y="89">Test on desktop</text><text x="41" y="113">Share the report</text>
+          <g stroke="#d09523" stroke-width="2" fill="none"><circle cx="24" cy="60" r="6" fill="#e8a61d"/><circle cx="24" cy="84" r="6" fill="#e8a61d"/><circle cx="24" cy="108" r="6"/></g>
+          <path d="m20 60 3 3 5-6m-8 27 3 3 5-6" stroke="#fff" stroke-width="1.7" fill="none"/>
+        </g>
+      </g>
+      <g transform="translate(790 745)">
+        <use href="#frame"/><use href="#files" transform="translate(15 148) scale(.63)"/><text x="59" y="173">Files</text>
+        <g font-size="14" font-weight="400" fill="#dfedfa">
+          <use href="#files" transform="translate(17 18) scale(.46)"/><text x="52" y="36">Projects</text>
+          <use href="#files" transform="translate(17 55) scale(.46)"/><text x="52" y="73">Photos</text>
+          <use href="#files" transform="translate(17 92) scale(.46)"/><text x="52" y="110">Downloads</text>
+          <path d="M18 49h202M18 86h202" stroke="#d4e7fa" stroke-opacity=".15"/>
+        </g>
+      </g>
+    </g>
+    <rect x="205" y="958" width="644" height="97" rx="34" fill="url(#glass)" stroke="#e3f6ff" stroke-width="2.5" stroke-opacity=".35"/>
+    <g transform="translate(240 976) scale(1.15)">
+      <use href="#grid" y="1"/>
+      <path d="M72 0v52" stroke="#ecf7ff" stroke-opacity=".33" stroke-width="2"/>
+      <use href="#photos" x="96"/><use href="#codeIcon" x="183"/><use href="#terminal" x="270"/>
+      <use href="#notes" x="357"/><use href="#files" x="444"/>
+      <circle cx="122" cy="60" r="3.6" fill="#ecf7ff"/>
+    </g>
+    <rect x="378" y="1071" width="298" height="7" rx="3.5" fill="#fbfdff" fill-opacity=".88"/>
+  </g>
+</svg>

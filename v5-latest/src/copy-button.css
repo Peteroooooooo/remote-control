@@ -1,0 +1,29 @@
+.copy-action { display: inline-flex; align-items: center; justify-content: center; gap: 5px; white-space: nowrap; }
+.copy-action svg { flex: none; }
+.copy-action svg > * { transform-origin: center; transition: transform .18s var(--ease), opacity .16s; }
+.copy-action svg > path, .copy-action.is-copied svg > g { opacity: 0; transform: scale(.55); }
+.copy-action.is-copied svg > path { opacity: 1; transform: scale(1); }
+.copy-result { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+html:has(.manual-copy[open]) { overflow: hidden; }
+.manual-copy {
+  width: min(480px, 92vw); max-width: none; max-height: 90dvh; padding: 0; border: 1px solid var(--line);
+  color: var(--text); background: var(--bg-elev); border-radius: var(--r-2); box-shadow: var(--shadow);
+}
+.manual-copy::backdrop { background: #07132678; backdrop-filter: blur(7px); }
+.manual-copy > div { padding: clamp(18px, 4vw, 28px); display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
+.manual-copy p { font-size: 16px; font-weight: 600; }
+.manual-copy textarea {
+  background: var(--bg-sunken); color: var(--text); border: 1px solid var(--line-strong); resize: vertical;
+  width: 100%; min-width: 0; border-radius: var(--r-1); padding: 12px; font: 14px/1.6 var(--font-mono);
+}
+.manual-copy button {
+  justify-self: end; border: 0; padding: 9px 24px; min-height: 44px; font-size: 14px; font-weight: 600;
+  border-radius: var(--r-1); background: var(--text); color: var(--bg-elev);
+}
+@media (max-width: 620px) {
+  .manual-copy textarea { font-size: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .copy-action svg > * { transition: none; }
+}

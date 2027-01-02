@@ -1,0 +1,609 @@
+---
+import { fill, fmtNumber, rich, type Lang } from '../../lib/i18n.ts';
+import type { Releases } from '../../lib/release.ts';
+import SectionHead from '../../components/SectionHead.astro';
+import Tag from '../../components/Tag.astro';
+import SourceChip from '../../components/SourceChip.astro';
+import Icon from '../../components/Icon.astro';
+import lobbyZh from '../../assets/images/lobby-devices.png';
+import lobbyEn from '../../assets/images/lobby-devices-en.png';
+import { copy } from './copy.ts';
+import { frameBudget, computeFecPct, computeParityCount, MIN_PARITY } from './rs.ts';
+
+interface Props {
+  lang: Lang;
+  release: Releases;
+}
+
+const { lang } = Astro.props;
+const c = copy[lang];
+const lab = c.lab;
+const cropImg = lang === 'zh' ? lobbyZh : lobbyEn;
+
+const RATES = [5, 10, 20, 40] as const;
+const FPS_OPTS = [30, 60, 120, 144] as const;
+const LOSS_OPTS = [0, 1, 2, 5, 10, 20] as const;
+
+const defRate = 20;
+const defFps = 60;
+const defLoss = 2;
+const defBudget = frameBudget(defRate, defFps);
+const defPct = computeFecPct(defLoss, 0);
+const defParity = computeParityCount(defBudget.k, defPct, MIN_PARITY);
+
+const ssrBudget = fill(lab.budget, {
+  bytes: fmtNumber(defBudget.bytes, lang),
+  k: fmtNumber(defBudget.k, lang),
+});
+const ssrParity = fill(lab.parity, {
+  pct: defPct,
+  loss: defLoss,
+  burst: 0,
+  p: fmtNumber(defParity, lang),
+  min: fmtNumber(MIN_PARITY, lang),
+});
+const ssrFrame = fill(lab.frameOk, {
+  n: 1,
+  k: fmtNumber(defBudget.k, lang),
+  p: fmtNumber(defParity, lang),
+  lost: 2,
+});
+const ssrStats = fill(lab.stats, { total: 1, ok: 1, resend: 0 });
+const ssrCaption = fill(lab.caption, { k: fmtNumber(defBudget.k, lang) });
+
+// Static fallback SVG data: 31 data + 5 parity shards, 2 lost (index 6 and 19), rebuilt.
+const STATIC_SHARDS = Array.from({ length: defBudget.k + defParity }, (_, i) => ({
+  idx: i,
+  isParity: i >= defBudget.k,
+  lost: i === 6 || i === 19,
+}));
+---
+
+<section id="resilience" class="section section--band" aria-labelledby="resilience-h">
+  <div class="container">
+    <SectionHead id="resilience" label={c.label} title={c.title} lead={c.lead} />
+  </div>
+
+  <div class="container--wide">
+    <div class="panel spill spill--remote res-lab" data-reveal>
+      <div class="res-lab__head">
+        <div class="res-lab__title-row">
+          <Icon name="shard" size={20} class="res-lab__icon" />
+          <h3 class="h3">{lab.title}</h3>
+          <Tag kind="illustrative" lang={lang} />
+          <span class="res-lab__slow mono">{lab.slow}</span>
+        </div>
+        <div class="res-lab__actions">
+          <button type="button" class="btn btn--sm btn--secondary res-pause-btn" data-rc-pause aria-pressed="false" data-state="playing">
+            <span class="res-ic-pause" aria-hidden="true"><Icon name="pause" size={16} /></span>
+            <span class="res-ic-play" aria-hidden="true"><Icon name="play" size={16} /></span>
+            <span data-label>{lab.pause}</span>
+          </button>
+          <button type="button" class="btn btn--sm btn--secondary" data-rc-step>
+            <Icon name="step" size={16} />
+            <span>{lab.step}</span>
+          </button>
+          <button type="button" class="btn btn--sm btn--ghost" data-rc-reset>
+            <Icon name="replay" size={16} />
+            <span>{lab.reset}</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="res-lab__body">
+        <div class="res-lab__controls">
+          <div class="res-ctrl">
+            <span class="res-ctrl__label" id="res-rate-lbl">{lab.rate}</span>
+            <div class="res-chips" role="radiogroup" aria-labelledby="res-rate-lbl" data-rc-group="rate">
+              {RATES.map((r) => (
+                <button
+                  type="button"
+                  class="chip"
+                  role="radio"
+                  data-val={r}
+                  aria-checked={r === defRate ? 'true' : 'false'}
+                  tabindex={r === defRate ? 0 : -1}
+                >{r} Mbps</button>
+              ))}
+            </div>
+            <p class="small res-ctrl__note">{lab.rateNote}</p>
+          </div>
+
+          <div class="res-ctrl">
+            <span class="res-ctrl__label" id="res-fps-lbl">{lab.fps}</span>
+            <div class="res-chips" role="radiogroup" aria-labelledby="res-fps-lbl" data-rc-group="fps">
+              {FPS_OPTS.map((f) => (
+                <button
+                  type="button"
+                  class="chip"
+                  role="radio"
+                  data-val={f}
+                  aria-checked={f === defFps ? 'true' : 'false'}
+                  tabindex={f === defFps ? 0 : -1}
+                >{f}</button>
+              ))}
+            </div>
+          </div>
+
+          <div class="res-ctrl">
+            <span class="res-ctrl__label" id="res-loss-lbl">{lab.loss}</span>
+            <div class="res-chips" role="radiogroup" aria-labelledby="res-loss-lbl" data-rc-group="loss">
+              {LOSS_OPTS.map((l) => (
+                <button
+                  type="button"
+                  class="chip"
+                  role="radio"
+                  data-val={l}
+                  aria-checked={l === defLoss ? 'true' : 'false'}
+                  tabindex={l === defLoss ? 0 : -1}
+                >{l}%</button>
+              ))}
+            </div>
+          </div>
+
+          <div class="res-ctrl">
+            <span class="res-ctrl__label" id="res-pat-lbl">{lab.pattern}</span>
+            <div class="res-chips" role="radiogroup" aria-labelledby="res-pat-lbl" data-rc-group="pattern">
+              <button
+                type="button"
+                class="chip"
+                role="radio"
+                data-val="random"
+                aria-checked="true"
+                tabindex={0}
+              >{lab.patternRandom}</button>
+              <button
+                type="button"
+                class="chip"
+                role="radio"
+                data-val="burst"
+                aria-checked="false"
+                tabindex={-1}
+              >{lab.patternBurst}</button>
+            </div>
+          </div>
+
+          <div class="res-ctrl">
+            <button
+              type="button"
+              class="chip res-compare"
+              data-rc-compare
+              aria-pressed="false"
+            >{lab.compare}</button>
+          </div>
+
+          <div class="res-readouts">
+            <p class="res-readout mono" data-rc-budget>{ssrBudget}</p>
+            <p class="res-readout mono" data-rc-parity>{ssrParity}</p>
+          </div>
+        </div>
+
+        <div class="res-lab__stage">
+          <div class="res-canvas-wrap">
+            <canvas
+              class="res-canvas"
+              data-shard-canvas
+              data-crop-src={cropImg.src}
+              aria-hidden="true"
+              hidden
+            ></canvas>
+
+            {/* Static no-JS fallback (31 + 5 shards, 2 lost, rebuilt) */}
+            <div class="res-static" data-rc-static>
+              <div class="res-static__shards" aria-hidden="true">
+                {STATIC_SHARDS.map((s) => (
+                  <span
+                    class:list={[
+                      'res-static__cell',
+                      s.isParity && 'is-parity',
+                      s.lost && 'is-lost',
+                    ]}
+                  />
+                ))}
+              </div>
+              <div class="res-static__crop">
+                <img
+                  src={cropImg.src}
+                  width={cropImg.width}
+                  height={cropImg.height}
+                  alt=""
+                  loading="lazy"
+                  decoding="async"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div class="res-legend" aria-hidden="true">
+            <span class="res-legend__item"><i class="res-swatch is-data" />{lab.legend.data}</span>
+            <span class="res-legend__item"><i class="res-swatch is-parity" />{lab.legend.parity}</span>
+            <span class="res-legend__item"><i class="res-swatch is-lost" />{lab.legend.lost}</span>
+            <span class="res-legend__item"><i class="res-swatch is-rebuilt" />{lab.legend.rebuilt}</span>
+            <span class="res-legend__item"><i class="res-swatch is-resend" />{lab.legend.resend}</span>
+          </div>
+
+          <p class="res-frame mono" data-rc-frame data-state="ok">{ssrFrame}</p>
+          <p class="res-stats small" data-rc-stats>{ssrStats}</p>
+          <p class="visually-hidden" data-rc-live aria-live="polite"></p>
+        </div>
+      </div>
+
+      <div class="res-lab__foot">
+        <p class="small" data-rc-caption>{ssrCaption}</p>
+        <p class="small">{lab.burstNote}</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="container">
+    <div class="res-cards" data-reveal-group>
+      {c.cards.map((card) => (
+        <article class="card res-card" data-reveal>
+          <div class="res-card__head">
+            <h3 class="h3">{card.title}</h3>
+            <SourceChip file={card.file} lang={lang} />
+          </div>
+          <p class="prose" set:html={rich(card.body)} />
+        </article>
+      ))}
+    </div>
+  </div>
+</section>
+
+<script>
+  import { nearViewport } from '../../lib/motion.ts';
+  const root = document.getElementById('resilience');
+  if (root) {
+    nearViewport(root, () => import('./resilience.ts').then((m) => m.initResilience(root)));
+  }
+</script>
+
+<style>
+  .res-lab {
+    border: 1px solid var(--hair-2);
+    background-color: var(--layer);
+    background-image: var(--dot-grid);
+    padding: clamp(18px, 2vw, 28px);
+    display: grid;
+    gap: var(--space-5);
+  }
+
+  .res-lab__head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    padding-bottom: var(--space-4);
+    border-bottom: 1px solid var(--hair-1);
+  }
+
+  .res-lab__title-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-3);
+  }
+
+  .res-lab__icon {
+    color: var(--sky);
+    flex: none;
+  }
+
+  .res-lab__slow {
+    font-size: var(--fs-small);
+    color: var(--dim);
+  }
+
+  .res-lab__actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .res-ic-pause,
+  .res-ic-play {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .res-pause-btn[data-state="paused"] .res-ic-pause,
+  .res-pause-btn:not([data-state="paused"]) .res-ic-play {
+    display: none;
+  }
+
+  .res-lab__body {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: var(--space-5);
+    align-items: start;
+  }
+
+  @media (width >= 1024px) {
+    .res-lab__body {
+      grid-template-columns: minmax(0, 4fr) minmax(0, 8fr);
+      gap: var(--space-6);
+    }
+  }
+
+  .res-lab__controls {
+    display: grid;
+    gap: var(--space-4);
+  }
+
+  .res-ctrl {
+    display: grid;
+    gap: var(--space-2);
+  }
+
+  .res-ctrl__label {
+    font-size: var(--fs-small);
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .res-ctrl__note {
+    font-size: 0.78rem;
+  }
+
+  .res-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .res-chips .chip[aria-checked="true"] {
+    background: rgb(59 127 224 / .18);
+    border-color: rgb(59 127 224 / .45);
+    color: #d6e6ff;
+  }
+
+  .res-compare {
+    justify-self: start;
+    white-space: normal;
+    height: auto;
+    min-height: 32px;
+    padding-block: 6px;
+    text-align: left;
+  }
+
+  .res-readouts {
+    display: grid;
+    gap: var(--space-2);
+    padding: var(--space-3) var(--space-4);
+    border-radius: var(--r-3);
+    background: rgb(11 12 15 / .55);
+    border: 1px solid var(--hair-1);
+  }
+
+  .res-readout {
+    font-size: 0.8125rem;
+    line-height: 1.5;
+    color: var(--text);
+  }
+
+  .res-lab__stage {
+    display: grid;
+    gap: var(--space-3);
+    min-width: 0;
+  }
+
+  .res-canvas-wrap {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 4 / 3;
+    min-height: 250px;
+    border-radius: var(--r-4);
+    border: 1px solid var(--hair-2);
+    background-color: rgb(11 12 15 / .68);
+    background-image: var(--dot-grid);
+    overflow: hidden;
+  }
+
+  @media (width >= 768px) {
+    .res-canvas-wrap {
+      aspect-ratio: 16 / 9;
+      min-height: 0;
+      max-height: 520px;
+    }
+  }
+
+  .res-canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+    image-rendering: pixelated;
+  }
+
+  .res-static {
+    width: 100%;
+    height: 100%;
+    padding: 16px;
+    display: grid;
+    grid-template-rows: auto 1fr;
+    gap: 16px;
+    align-items: center;
+    justify-items: center;
+  }
+
+  .res-static__shards {
+    width: 100%;
+    max-width: 303px;
+    display: grid;
+    grid-template-columns: repeat(18, minmax(0, 1fr));
+    gap: 3px;
+    justify-content: center;
+  }
+
+  .res-static__cell {
+    width: 100%;
+    aspect-ratio: 14 / 10;
+    background: var(--sky);
+    border-radius: 2px;
+  }
+
+  .res-static__cell.is-parity {
+    background: repeating-linear-gradient(
+      -45deg,
+      rgb(125 184 255 / .45) 0 2px,
+      transparent 2px 5px
+    );
+    border: 1px solid var(--sky);
+  }
+
+  .res-static__cell.is-lost {
+    background: var(--red);
+  }
+
+  .res-static__crop {
+    width: min(360px, 82%);
+    aspect-ratio: 16 / 9;
+    overflow: hidden;
+    border-radius: var(--r-2);
+    border: 1px solid var(--hair-2);
+    position: relative;
+  }
+
+  .res-static__crop img {
+    position: absolute;
+    width: calc(920 / 628 * 100%);
+    max-width: none;
+    left: calc(-264 / 628 * 100%);
+    top: calc(-140 / 353 * 100%);
+  }
+
+  .res-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 18px;
+    font-size: 0.78rem;
+    color: var(--dim);
+  }
+
+  .res-legend__item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .res-swatch {
+    display: inline-block;
+    width: 12px;
+    height: 9px;
+    border-radius: 2px;
+  }
+
+  .res-swatch.is-data {
+    background: var(--sky);
+  }
+
+  .res-swatch.is-parity {
+    border: 1px solid var(--sky);
+    background: repeating-linear-gradient(-45deg, rgb(125 184 255 / .55) 0 2px, transparent 2px 4px);
+  }
+
+  .res-swatch.is-lost {
+    background: var(--red);
+  }
+
+  .res-swatch.is-rebuilt {
+    border: 1px solid var(--sky);
+    background: rgb(125 184 255 / .28);
+  }
+
+  .res-swatch.is-resend {
+    border-top: 2px dashed var(--dim);
+    height: 2px;
+    border-radius: 0;
+  }
+
+  .res-frame {
+    font-size: var(--fs-small);
+    line-height: 1.5;
+    padding: 8px 12px;
+    border-radius: var(--r-2);
+    background: rgb(11 12 15 / .5);
+    border: 1px solid var(--hair-1);
+    color: var(--text);
+  }
+
+  .res-frame[data-state="ok"] {
+    border-left: 3px solid var(--green);
+  }
+
+  .res-frame[data-state="resend"] {
+    border-left: 3px solid var(--amber);
+    color: var(--amber-text);
+  }
+
+  .res-stats {
+    color: var(--dim);
+  }
+
+  .res-lab__foot {
+    display: grid;
+    gap: var(--space-2);
+    padding-top: var(--space-4);
+    border-top: 1px solid var(--hair-1);
+  }
+
+  .res-lab__foot .small {
+    max-width: 78ch;
+  }
+
+  .res-cards {
+    margin-top: var(--space-7);
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: var(--grid-gap);
+  }
+
+  @media (width >= 768px) {
+    .res-cards {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (width >= 1024px) {
+    .res-cards {
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+    }
+
+    .res-card:nth-child(-n + 3) {
+      grid-column: span 2;
+    }
+
+    .res-card:nth-child(n + 4) {
+      grid-column: span 3;
+    }
+  }
+
+  .res-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+  }
+
+  .res-card__head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--space-3);
+  }
+
+  .res-card__head .h3 {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .res-card__head :global(.src-chip) {
+    flex: none;
+    margin-top: 3px;
+  }
+
+  .res-card .prose {
+    font-size: 0.9375rem;
+    color: var(--dim);
+  }
+</style>

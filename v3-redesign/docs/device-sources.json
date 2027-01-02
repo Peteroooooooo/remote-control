@@ -1,0 +1,61 @@
+{
+  "iphone-17": {
+    "page": "https://www.apple.com/iphone-17/",
+    "original": "https://www.apple.com/v/iphone-17/k/images/overview/cameras/new-camera-features/hw_mask__djrn0upt1c02_large_2x.png",
+    "note": "Camera-use indicator removed, Dynamic Island and camera retained."
+  },
+  "ipad-pro": {
+    "page": "https://www.apple.com/ipad-pro/",
+    "original": "https://www.apple.com/v/ipad-pro/aw/images/overview/display/modal/xdr_hw__fjoqay5a006e_large_2x.png"
+  },
+  "ipad-pencil": {
+    "page": "https://www.apple.com/ipad-pro/",
+    "original": "https://www.apple.com/v/ipad-pro/aw/images/overview/ipados/hero_center_hw__f7g8sd7olfm2_large_2x.png"
+  },
+  "imac": {
+    "page": "https://www.apple.com/imac/",
+    "original": "https://www.apple.com/v/imac/y/images/overview/macos/macos_hero__bqpv5qehnn8i_large_2x.jpg"
+  },
+  "macbook-air": {
+    "page": "https://www.apple.com/macbook-air/",
+    "original": "https://www.apple.com/v/macbook-air/z/images/overview/macos/macos_hero__et3dsrq64iwm_large_2x.jpg"
+  },
+  "studio-display": {
+    "page": "https://www.apple.com/studio-display/",
+    "original": "https://www.apple.com/v/studio-display/f/images/overview/hero/hardware__c3gyf06xrno2_large_2x.jpg"
+  },
+  "galaxy-s26-ultra": {
+    "page": "https://www.samsung.com/us/smartphones/galaxy-s26-ultra/buy/",
+    "original": "https://images.samsung.com/is/image/samsung/p6pim/us/s2602/gallery/us-galaxy-s26-ultra-s948-sm-s948ulbaatt-550992806?wid=3000&hei=3000&fmt=png-alpha"
+  },
+  "windows-desktop": {
+    "page": "https://www.microsoft.com/en-GB/p/pdp/8vlfqc3597k4",
+    "original": "https://cdn-dynmedia-1.microsoft.com/is/image/microsoftcorp/BuyBox-A3C-b00?fmt=png-alpha&wid=3200"
+  },
+  "windows-laptop": {
+    "page": "https://www.microsoft.com/en-us/surface/devices/surface-laptop",
+    "original": "https://images.ctfassets.net/jy9s7k22hbg4/3jEoz4MaXUoMwLIyzQZldK/2df3039786cf935739e1230d63ff9d57/Surface_Laptop_1400_15inch_platinum_CMB.jpg"
+  },
+  "mate-x8": {
+    "page": "https://www.vmall.com/product/comdetail/index.html?prdId=10086922395353",
+    "original": "https://res.vmallres.com/FssCdnProxy/vmall_product_uom/pmsCdn/50B47D423FF73E2DB31F6C3409DA1D2E.jpg",
+    "note": "The extracted front view is 550 x 568 pixels at native resolution."
+  },
+  "mate-x8-folded": {
+    "page": "https://www.vmall.com/product/comdetail/index.html?prdId=10086922395353",
+    "original": "https://res.vmallres.com/pimages/FssCdnProxy/vmall_product_uom/pmsSalesFile/84899AC007FB1A21DD670FEB9FD15E11.png",
+    "note": "Cover panel cropped at the hinge from the open rear view."
+  },
+  "rog-zephyrus-g16": {
+    "page": "https://rog.asus.com/laptops/rog-zephyrus/rog-zephyrus-g16-2026-gu605/",
+    "original": "https://dlcdnwebimgs.asus.com/gain/28DF74D8-0E5F-4563-A209-42AD90293A6E"
+  },
+  "thinkpad-x1": {
+    "page": "https://www.lenovo.com/us/en/p/laptops/thinkpad/thinkpadx1/thinkpad-x1-carbon-gen-12-14-inch-intel/len101t0083",
+    "original": "https://p3-ofp.static.pub//fes/cms/2024/07/05/05dhzg0lrtq4i0d3wxqyjjakwmbmzr331426.png"
+  },
+  "alienware-16": {
+    "page": "https://www.dell.com/en-us/shop/dell-laptops/alienware-16-area-51-gaming-laptop/spd/alienware-area-51-aa16250-gaming-laptop",
+    "original": "https://i.dell.com/is/image/DellContent/content/dam/ss2/product-images/dell-client-products/notebooks/alienware-notebooks/aa16250/media-gallery/mb2/laptop-alienware-aa16250nt-mb2-gallery-1.psd?fmt=png-alpha&pscan=auto&scl=1&hei=1200&wid=1450&qlt=100,0&resMode=sharp2"
+  }
+}

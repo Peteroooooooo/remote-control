@@ -1,0 +1,596 @@
+/* ==========================================================================
+   Bespoke Screen Animation — Archive (Surface Laptop 15", Windows, #83ddea)
+   ========================================================================== */
+/* ==========================================================================
+   Host: Archive — Release artifact bundling & SHA-256 checksum archive
+   Surface Laptop 15" (Windows), accent #83ddea
+   ========================================================================== */
+.anim-archive {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  padding: 3cqw 6cqw 10cqw;
+  box-sizing: border-box;
+  pointer-events: none;
+  --arch-accent: var(--station, #83ddea);
+  --arch-deep: #0e7490;
+  --arch-mid: #06b6d4;
+  --arch-ok: #10b981;
+}
+
+.anim-archive-vault {
+  position: relative;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 2cqw 3.2cqw 2.4cqw;
+  box-sizing: border-box;
+  border-radius: 4.8cqw;
+  background: linear-gradient(155deg, rgba(248, 252, 255, .91), rgba(226, 246, 252, .85));
+  border: 1.1cqw solid rgba(131, 221, 234, .78);
+  box-shadow:
+    0 3cqw 8cqw rgba(8, 22, 38, .34),
+    inset 0 .8cqw 0 rgba(255, 255, 255, .85);
+  backdrop-filter: blur(1cqw);
+  -webkit-backdrop-filter: blur(1cqw);
+  overflow: hidden;
+  transition: border-color .35s ease, box-shadow .35s ease;
+}
+
+[data-step="2"] .anim-archive-vault {
+  border-color: rgba(16, 185, 129, .62);
+  box-shadow:
+    0 3cqw 8.5cqw rgba(6, 78, 59, .28),
+    0 0 0 .8cqw rgba(131, 221, 234, .32),
+    inset 0 .8cqw 0 rgba(255, 255, 255, .92);
+}
+
+/* Windows-style slim title bar */
+.anim-archive-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2.4cqw;
+  flex: none;
+}
+
+.anim-archive-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.2cqw;
+}
+
+.anim-archive-dot {
+  width: 3.4cqw;
+  height: 3.4cqw;
+  border-radius: 50%;
+  background: var(--arch-mid);
+  box-shadow: 0 0 0 1cqw rgba(131, 221, 234, .4);
+  transition: background .3s ease, box-shadow .3s ease;
+}
+
+[data-step="2"] .anim-archive-dot {
+  background: var(--arch-ok);
+  box-shadow: 0 0 0 1cqw rgba(16, 185, 129, .28);
+}
+
+.anim-archive-manifest {
+  color: #115266;
+  font: 650 3.6cqw/1.2 ui-monospace, Consolas, monospace;
+}
+
+.anim-archive-win-ctrls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.2cqw;
+}
+
+.anim-archive-win-ctrls i {
+  display: block;
+  width: 3.2cqw;
+  height: 1.1cqw;
+  border-radius: 99cqw;
+  background: rgba(15, 23, 42, .3);
+}
+
+.anim-archive-win-ctrls i:nth-child(2) {
+  width: 2.8cqw;
+  height: 2.4cqw;
+  border-radius: .6cqw;
+  background: transparent;
+  border: .85cqw solid rgba(15, 23, 42, .28);
+  box-sizing: border-box;
+}
+
+.anim-archive-win-ctrls i:nth-child(3) {
+  width: 2.6cqw;
+  height: 2.6cqw;
+  border-radius: 50%;
+  background: rgba(14, 116, 144, .34);
+}
+
+/* Central package tray stage */
+.anim-archive-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  padding: 2.4cqw 0 2cqw;
+}
+
+.anim-archive-tray {
+  position: relative;
+  width: 82%;
+  height: 100%;
+  max-height: 36cqw;
+  display: grid;
+  place-items: center;
+  border-radius: 4.2cqw;
+  background: rgba(131, 221, 234, .16);
+  border: 1.25cqw dashed rgba(14, 116, 144, .44);
+  box-sizing: border-box;
+  overflow: visible;
+  transition: background .35s ease, border-color .35s ease, box-shadow .35s ease;
+}
+
+[data-step="1"] .anim-archive-tray {
+  background: rgba(131, 221, 234, .24);
+  border-color: rgba(8, 145, 178, .66);
+}
+
+[data-step="2"] .anim-archive-tray {
+  width: 70%;
+  justify-self: start;
+  margin-left: 2cqw;
+  background: linear-gradient(160deg, rgba(255, 255, 255, .94), rgba(224, 249, 252, .92));
+  border: 1.35cqw solid rgba(14, 116, 144, .68);
+  box-shadow:
+    0 2.4cqw 5.5cqw rgba(14, 116, 144, .22),
+    inset 0 0 0 1cqw rgba(131, 221, 234, .45);
+}
+
+/* Subtle corner target brackets visible while waiting (Step 0) */
+.anim-archive-corners {
+  position: absolute;
+  inset: -1.8cqw;
+  border-radius: 5cqw;
+  pointer-events: none;
+  opacity: 0;
+  background:
+    linear-gradient(var(--arch-deep), var(--arch-deep)) top left / 5.5cqw 1.2cqw no-repeat,
+    linear-gradient(var(--arch-deep), var(--arch-deep)) top left / 1.2cqw 5.5cqw no-repeat,
+    linear-gradient(var(--arch-deep), var(--arch-deep)) top right / 5.5cqw 1.2cqw no-repeat,
+    linear-gradient(var(--arch-deep), var(--arch-deep)) top right / 1.2cqw 5.5cqw no-repeat,
+    linear-gradient(var(--arch-deep), var(--arch-deep)) bottom left / 5.5cqw 1.2cqw no-repeat,
+    linear-gradient(var(--arch-deep), var(--arch-deep)) bottom left / 1.2cqw 5.5cqw no-repeat,
+    linear-gradient(var(--arch-deep), var(--arch-deep)) bottom right / 5.5cqw 1.2cqw no-repeat,
+    linear-gradient(var(--arch-deep), var(--arch-deep)) bottom right / 1.2cqw 5.5cqw no-repeat;
+  transition: opacity .3s ease;
+}
+
+[data-step="0"] .anim-archive-corners {
+  opacity: .55;
+}
+
+/* Open-tray idle icon (Step 0 only) */
+.anim-archive-idle-ico {
+  position: absolute;
+  width: 15cqw;
+  height: 70%;
+  color: var(--arch-deep);
+  opacity: 0;
+  transition: opacity .25s ease;
+}
+
+[data-step="0"] .anim-archive-idle-ico {
+  opacity: .72;
+}
+
+/* Three miniature artifact cards */
+.anim-archive-cards {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+}
+
+.anim-archive-card {
+  position: absolute;
+  width: 21cqw;
+  height: min(21cqw, 92%);
+  padding: 2.2cqw 2.4cqw;
+  box-sizing: border-box;
+  border-radius: 2.6cqw;
+  background: #ffffff;
+  border: 1.05cqw solid rgba(14, 116, 144, .58);
+  box-shadow: 0 1.8cqw 3.8cqw rgba(14, 116, 144, .2);
+  display: flex;
+  flex-direction: column;
+  gap: 2.1cqw;
+  opacity: 0;
+}
+
+.anim-archive-card-head {
+  display: block;
+  width: 100%;
+  height: 4.2cqw;
+  border-radius: 1.2cqw;
+  background: #38bdf8;
+}
+
+.anim-archive-card-2 .anim-archive-card-head { background: #06b6d4; }
+.anim-archive-card-3 .anim-archive-card-head { background: #0284c7; }
+
+.anim-archive-card b {
+  display: block;
+  height: 2cqw;
+  width: 88%;
+  border-radius: 99cqw;
+  background: rgba(14, 116, 144, .24);
+}
+
+.anim-archive-card b:last-child {
+  width: 62%;
+  background: rgba(14, 116, 144, .16);
+}
+
+/* Static converged positions for Step 1 (Dispatch) */
+[data-step="1"] .anim-archive-card { opacity: 1; }
+[data-step="1"] .anim-archive-card-1 { transform: translate(-11.5cqw, .6cqw) rotate(-6deg); z-index: 1; }
+[data-step="1"] .anim-archive-card-2 { transform: translate(0, -.8cqw) rotate(0deg); z-index: 2; }
+[data-step="1"] .anim-archive-card-3 { transform: translate(11.5cqw, .6cqw) rotate(6deg); z-index: 3; }
+
+/* Static neatly sealed positions for Step 2 (Gather) */
+[data-step="2"] .anim-archive-card {
+  opacity: 1;
+  border-color: rgba(14, 116, 144, .45);
+  box-shadow: 0 1.2cqw 2.4cqw rgba(14, 116, 144, .14);
+}
+[data-step="2"] .anim-archive-card-1 { transform: translate(-8.5cqw, 0) rotate(-3deg) scale(.94); z-index: 1; }
+[data-step="2"] .anim-archive-card-2 { transform: translate(0, -.6cqw) rotate(0deg) scale(.96); z-index: 2; }
+[data-step="2"] .anim-archive-card-3 { transform: translate(8.5cqw, 0) rotate(3deg) scale(.94); z-index: 3; }
+
+/* Cyan sealing / compression band */
+.anim-archive-band {
+  position: absolute;
+  left: -1.4cqw;
+  right: -1.4cqw;
+  top: 50%;
+  height: 9.2cqw;
+  translate: 0 -50%;
+  z-index: 4;
+  border-radius: 2.2cqw;
+  background: linear-gradient(90deg, #0891b2 0%, #83ddea 48%, #22d3ee 100%);
+  border: 1cqw solid #0e7490;
+  box-shadow: 0 1.6cqw 4cqw rgba(8, 145, 178, .36);
+  transform-origin: left center;
+  overflow: hidden;
+  opacity: 0;
+  transform: scaleX(0);
+}
+
+.anim-archive-band-stripe {
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(
+    -55deg,
+    rgba(255, 255, 255, .28) 0 2.6cqw,
+    transparent 2.6cqw 5.6cqw
+  );
+}
+
+.anim-archive-zip-head {
+  position: absolute;
+  top: -1cqw;
+  bottom: -1cqw;
+  right: 0;
+  width: 5cqw;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .96));
+  opacity: 0;
+}
+
+[data-step="1"] .anim-archive-band {
+  opacity: 1;
+  transform: scaleX(1);
+}
+
+[data-step="2"] .anim-archive-band {
+  opacity: 1;
+  transform: scaleX(1);
+  background: linear-gradient(90deg, #0891b2 0%, #34d399 52%, #83ddea 100%);
+  border-color: #0f766e;
+  box-shadow: 0 1.4cqw 3.8cqw rgba(16, 185, 129, .3);
+}
+
+/* Expanding integrity pulse rings */
+.anim-archive-pulse {
+  position: absolute;
+  width: 19cqw;
+  height: 19cqw;
+  border-radius: 50%;
+  border: 1.4cqw solid var(--arch-mid);
+  z-index: 5;
+  opacity: 0;
+  transform: scale(.7);
+}
+
+/* Center checksum shield / lock badge */
+.anim-archive-shield {
+  position: absolute;
+  z-index: 6;
+  height: min(16cqw, 80%);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: linear-gradient(145deg, #0e7490, #0891b2);
+  color: #ecfeff;
+  border: 1.4cqw solid #ffffff;
+  box-shadow:
+    0 0 0 1cqw rgba(131, 221, 234, .7),
+    0 2cqw 5cqw rgba(8, 51, 68, .34);
+  opacity: 0;
+  transform: scale(.4);
+  transition: background .3s ease, box-shadow .3s ease;
+}
+
+.anim-archive-shield svg {
+  position: absolute;
+  width: 68%;
+  height: 68%;
+}
+
+.anim-archive-shield-lock { opacity: 0; }
+.anim-archive-shield-ok { opacity: 0; }
+
+[data-step="1"] .anim-archive-shield {
+  opacity: 1;
+  transform: scale(1);
+}
+[data-step="1"] .anim-archive-shield-lock { opacity: 1; }
+
+[data-step="2"] .anim-archive-shield {
+  opacity: 1;
+  transform: scale(1);
+  background: linear-gradient(145deg, #10b981, #06b6d4);
+  box-shadow:
+    0 0 0 1.1cqw rgba(16, 185, 129, .36),
+    0 2.2cqw 5.5cqw rgba(6, 78, 59, .3);
+}
+[data-step="2"] .anim-archive-shield-ok { opacity: 1; }
+
+/* Bottom SHA-256 digest bar */
+.anim-archive-hash {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2.4cqw;
+  padding: 1.6cqw 2.4cqw;
+  border-radius: 2.4cqw;
+  background: rgba(14, 116, 144, .1);
+  border: .75cqw solid rgba(14, 116, 144, .18);
+}
+
+.anim-archive-hash-glyph {
+  flex: none;
+  color: var(--arch-deep);
+  font: 750 3.6cqw/1 ui-monospace, 'SFMono-Regular', Consolas, monospace;
+}
+
+/* Reserve the lower-right corner for the host's completion badge. */
+[data-step="2"] .anim-archive-hash { margin-right: 23cqw; }
+
+[data-step="2"] .anim-archive-hash-glyph {
+  color: #047857;
+}
+
+.anim-archive-hash-track {
+  position: relative;
+  flex: 1;
+  height: 3.2cqw;
+  border-radius: 1.6cqw;
+  background: rgba(14, 116, 144, .14);
+  overflow: hidden;
+}
+
+.anim-archive-hash-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  transform-origin: left center;
+  transform: scaleX(0);
+  background:
+    repeating-linear-gradient(
+      90deg,
+      rgba(255, 255, 255, .36) 0 1.2cqw,
+      transparent 1.2cqw 7.4cqw
+    ),
+    linear-gradient(90deg, #0891b2, #22d3ee 60%, #83ddea);
+  border-radius: 1.6cqw;
+}
+
+[data-step="1"] .anim-archive-hash-fill {
+  transform: scaleX(.76);
+}
+
+[data-step="2"] .anim-archive-hash-fill {
+  transform: scaleX(1);
+  background:
+    repeating-linear-gradient(
+      90deg,
+      rgba(255, 255, 255, .32) 0 1.2cqw,
+      transparent 1.2cqw 7.4cqw
+    ),
+    linear-gradient(90deg, #059669 0%, #10b981 52%, #83ddea 100%);
+}
+
+.anim-archive-hash-sheen {
+  position: absolute;
+  inset: 0;
+  width: 34%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .75), transparent);
+  transform: translateX(-140%);
+  opacity: 0;
+}
+
+/* ==========================================================================
+   Motion choreography — strictly gated on no-preference + [data-running="true"]
+   Step durations: Step 0 = 2700ms, Step 1 = 3800ms, Step 2 = 3100ms
+   ========================================================================== */
+@media (prefers-reduced-motion: no-preference) {
+  /* Step 0: Calm waiting pulse */
+  [data-running="true"][data-step="0"] .anim-archive-tray {
+    animation: archive-tray-breathe 2.4s ease-in-out infinite;
+  }
+  [data-running="true"][data-step="0"] .anim-archive-idle-ico {
+    animation: archive-idle-bob 2.4s ease-in-out infinite;
+  }
+
+  /* Step 1: Converge -> Zip Seal -> Checksum Shield Pulse -> Hash Fill */
+  [data-running="true"][data-step="1"] .anim-archive-dot {
+    animation: archive-dot-blink .9s ease-in-out var(--lag, 0ms) 3;
+  }
+  [data-running="true"][data-step="1"] .anim-archive-card-1 {
+    animation: archive-card-1 .6s cubic-bezier(.2, .9, .28, 1.04) calc(.15s + var(--lag, 0ms)) both;
+  }
+  [data-running="true"][data-step="1"] .anim-archive-card-2 {
+    animation: archive-card-2 .6s cubic-bezier(.2, .9, .28, 1.04) calc(.42s + var(--lag, 0ms)) both;
+  }
+  [data-running="true"][data-step="1"] .anim-archive-card-3 {
+    animation: archive-card-3 .6s cubic-bezier(.2, .9, .28, 1.04) calc(.69s + var(--lag, 0ms)) both;
+  }
+  [data-running="true"][data-step="1"] .anim-archive-tray {
+    animation: archive-tray-compress .48s cubic-bezier(.25, .8, .25, 1) calc(1.48s + var(--lag, 0ms)) both;
+  }
+  [data-running="true"][data-step="1"] .anim-archive-band {
+    animation: archive-band-zip .7s cubic-bezier(.22, 1, .36, 1) calc(1.22s + var(--lag, 0ms)) both;
+  }
+  [data-running="true"][data-step="1"] .anim-archive-zip-head {
+    animation: archive-zip-glint .7s ease-out calc(1.22s + var(--lag, 0ms)) both;
+  }
+  [data-running="true"][data-step="1"] .anim-archive-shield {
+    animation: archive-shield-pop .5s cubic-bezier(.22, 1.55, .36, 1) calc(1.85s + var(--lag, 0ms)) both;
+  }
+  [data-running="true"][data-step="1"] .anim-archive-pulse-1 {
+    animation: archive-ring-pulse .95s cubic-bezier(.16, .84, .32, 1) calc(2.05s + var(--lag, 0ms)) both;
+  }
+  [data-running="true"][data-step="1"] .anim-archive-pulse-2 {
+    animation: archive-ring-pulse .95s cubic-bezier(.16, .84, .32, 1) calc(2.35s + var(--lag, 0ms)) both;
+  }
+  [data-running="true"][data-step="1"] .anim-archive-hash-fill {
+    animation: archive-hash-fill 1.15s cubic-bezier(.22, .8, .24, 1) calc(1.75s + var(--lag, 0ms)) both;
+  }
+
+  /* Step 2: Verified seal settle + checkmark draw + hash sheen */
+  [data-running="true"][data-step="2"] .anim-archive-tray {
+    animation: archive-parcel-settle .55s cubic-bezier(.2, 1.25, .35, 1) calc(var(--lag, 0ms) * .4) both;
+  }
+  [data-running="true"][data-step="2"] .anim-archive-shield {
+    animation: archive-badge-pop .58s cubic-bezier(.22, 1.6, .38, 1) calc(.12s + var(--lag, 0ms) * .4) both;
+  }
+  [data-running="true"][data-step="2"] .anim-archive-check-path {
+    stroke-dasharray: 1;
+    animation: archive-check-draw .45s ease-out calc(.36s + var(--lag, 0ms) * .4) both;
+  }
+  [data-running="true"][data-step="2"] .anim-archive-hash-sheen {
+    animation: archive-hash-sheen 1.1s ease-in-out calc(.45s + var(--lag, 0ms) * .4) both;
+  }
+
+  @keyframes archive-tray-breathe {
+    0%, 100% { border-color: rgba(14, 116, 144, .38); background: rgba(131, 221, 234, .14); }
+    50% { border-color: rgba(6, 182, 212, .72); background: rgba(131, 221, 234, .24); }
+  }
+
+  @keyframes archive-idle-bob {
+    0%, 100% { transform: translateY(0); opacity: .66; }
+    50% { transform: translateY(-1.4cqw); opacity: .92; }
+  }
+
+  @keyframes archive-dot-blink {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: .55; transform: scale(1.22); }
+  }
+
+  @keyframes archive-card-1 {
+    0% { opacity: 0; transform: translate(-36cqw, -15cqw) rotate(-18deg) scale(.84); }
+    68% { opacity: 1; transform: translate(-10.5cqw, 1.2cqw) rotate(-4deg) scale(1.02); }
+    100% { opacity: 1; transform: translate(-11.5cqw, .6cqw) rotate(-6deg) scale(1); }
+  }
+
+  @keyframes archive-card-2 {
+    0% { opacity: 0; transform: translate(0, -30cqw) rotate(5deg) scale(.88); }
+    68% { opacity: 1; transform: translate(0, 1cqw) rotate(-1deg) scale(1.03); }
+    100% { opacity: 1; transform: translate(0, -.8cqw) rotate(0deg) scale(1); }
+  }
+
+  @keyframes archive-card-3 {
+    0% { opacity: 0; transform: translate(36cqw, -15cqw) rotate(18deg) scale(.84); }
+    68% { opacity: 1; transform: translate(10.5cqw, 1.2cqw) rotate(4deg) scale(1.02); }
+    100% { opacity: 1; transform: translate(11.5cqw, .6cqw) rotate(6deg) scale(1); }
+  }
+
+  @keyframes archive-tray-compress {
+    0% { transform: scale(1); }
+    45% { transform: scale(.965, .93); }
+    100% { transform: scale(1); }
+  }
+
+  @keyframes archive-band-zip {
+    0% { opacity: 0; transform: scaleX(0); }
+    12% { opacity: 1; }
+    100% { opacity: 1; transform: scaleX(1); }
+  }
+
+  @keyframes archive-zip-glint {
+    0% { opacity: 0; }
+    15% { opacity: 1; }
+    85% { opacity: 1; }
+    100% { opacity: 0; }
+  }
+
+  @keyframes archive-shield-pop {
+    0% { opacity: 0; transform: scale(.32); }
+    65% { opacity: 1; transform: scale(1.12); }
+    100% { opacity: 1; transform: scale(1); }
+  }
+
+  @keyframes archive-ring-pulse {
+    0% { opacity: .88; transform: scale(.82); }
+    100% { opacity: 0; transform: scale(2.15); }
+  }
+
+  @keyframes archive-hash-fill {
+    0% { transform: scaleX(.04); }
+    40% { transform: scaleX(.54); }
+    100% { transform: scaleX(.76); }
+  }
+
+  @keyframes archive-parcel-settle {
+    0% { transform: scale(.94); }
+    60% { transform: scale(1.03); }
+    100% { transform: scale(1); }
+  }
+
+  @keyframes archive-badge-pop {
+    0% { transform: scale(.74); }
+    65% { transform: scale(1.12); }
+    100% { transform: scale(1); }
+  }
+
+  @keyframes archive-check-draw {
+    from { stroke-dashoffset: 1; }
+    to { stroke-dashoffset: 0; }
+  }
+
+  @keyframes archive-hash-sheen {
+    0% { opacity: 0; transform: translateX(-140%); }
+    20% { opacity: 1; }
+    80% { opacity: 1; }
+    100% { opacity: 0; transform: translateX(340%); }
+  }
+}

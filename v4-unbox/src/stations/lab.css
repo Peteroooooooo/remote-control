@@ -1,0 +1,586 @@
+/* ==========================================================================
+   Bespoke Screen Animation — Lab (Alienware 16 Area-51, Windows, #b6a3ff)
+   ========================================================================== */
+/* ===== Lab: Alienware 16 Area-51 GPU Telemetry & 120fps Frame-Pacing HUD ===== */
+.anim-lab {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  font-family: ui-monospace, 'SFMono-Regular', 'Cascadia Mono', Consolas, monospace;
+}
+
+.anim-lab-hud {
+  position: absolute;
+  /* Keep the station confirmation circle and Windows dock clear in every state. */
+  inset: 3cqw calc(14% + 20cqw) 10cqw 3cqw;
+  display: flex;
+  flex-direction: column;
+  gap: 2cqw;
+  padding: 2.7cqw 3cqw;
+  box-sizing: border-box;
+  border-radius: 4.6cqw;
+  background:
+    radial-gradient(110% 85% at 15% 0%, rgba(182, 163, 255, .20), transparent 62%),
+    linear-gradient(165deg, rgba(16, 12, 36, .90), rgba(9, 10, 26, .88));
+  border: .95cqw solid color-mix(in srgb, var(--station, #b6a3ff) 42%, rgba(255, 255, 255, .14));
+  box-shadow:
+    0 1.4cqw 2cqw rgba(4, 6, 18, .52),
+    inset 0 .7cqw 0 rgba(255, 255, 255, .14);
+  backdrop-filter: blur(1.4cqw);
+  -webkit-backdrop-filter: blur(1.4cqw);
+  overflow: hidden;
+  transition: border-color .38s ease var(--lag, 0ms), box-shadow .38s ease var(--lag, 0ms);
+}
+
+.anim-lab-fx-rail {
+  position: absolute;
+  top: 0;
+  left: 10%;
+  right: 10%;
+  height: 1.4cqw;
+  border-radius: 0 0 1.4cqw 1.4cqw;
+  background: linear-gradient(90deg, transparent, var(--station, #b6a3ff) 30%, #7dd3fc 70%, transparent);
+  opacity: .55;
+  transition: opacity .35s ease, background .35s ease;
+}
+
+.anim-lab-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3cqw;
+  min-height: 0;
+}
+
+.anim-lab-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 1.5cqw;
+  min-width: 0;
+  color: #e9e4ff;
+}
+
+.anim-lab-emblem {
+  width: 5.8cqw;
+  height: 5.8cqw;
+  flex: none;
+  color: var(--station, #b6a3ff);
+  filter: drop-shadow(0 0 1.8cqw rgba(182, 163, 255, .55));
+}
+
+.anim-lab-codec {
+  font-size: 5.3cqw;
+  font-weight: 750;
+  letter-spacing: .06em;
+  line-height: 1;
+  color: #ddd6fe;
+}
+
+.anim-lab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  min-width: 25cqw;
+  gap: 1.2cqw;
+  padding: 1.2cqw 1.6cqw;
+  border-radius: 99cqw;
+  background: rgba(182, 163, 255, .14);
+  border: .85cqw solid rgba(182, 163, 255, .36);
+  color: #ddd6fe;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  transition: background .3s ease, border-color .3s ease, color .3s ease, box-shadow .3s ease;
+}
+
+.anim-lab-badge b {
+  font-size: 5.7cqw;
+  font-weight: 800;
+  letter-spacing: .02em;
+}
+
+.anim-lab-badge em {
+  font-style: normal;
+  font-size: 4cqw;
+  font-weight: 700;
+  letter-spacing: .04em;
+  opacity: .88;
+}
+
+.anim-lab-dot {
+  width: 3cqw;
+  height: 3cqw;
+  border-radius: 50%;
+  flex: none;
+  background: var(--station, #b6a3ff);
+  box-shadow: 0 0 2.2cqw rgba(182, 163, 255, .75);
+}
+
+.anim-lab-lock-ico {
+  width: 6.2cqw;
+  height: 6.2cqw;
+  flex: none;
+}
+
+/* Telemetry viewport */
+.anim-lab-plot {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  border-radius: 2.8cqw;
+  background: linear-gradient(180deg, rgba(6, 7, 20, .86), rgba(14, 11, 34, .78));
+  border: .75cqw solid rgba(182, 163, 255, .20);
+  overflow: hidden;
+  box-shadow: inset 0 1.4cqw 3.4cqw rgba(0, 0, 0, .42);
+}
+
+.anim-lab-grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.anim-lab-target-rule,
+.anim-lab-mid-rule {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: block;
+  height: 0;
+}
+
+.anim-lab-target-rule {
+  top: 31.25%;
+  border-top: .75cqw dashed rgba(110, 231, 183, .28);
+}
+
+.anim-lab-mid-rule {
+  top: 64%;
+  border-top: .65cqw solid rgba(182, 163, 255, .13);
+}
+
+/* Equalizer bars */
+.anim-lab-bars {
+  position: absolute;
+  inset: 48% 4.5% 0 4.5%;
+  display: flex;
+  align-items: flex-end;
+  gap: 1.3cqw;
+}
+
+.anim-lab-bar {
+  flex: 1;
+  height: 100%;
+  border-radius: 1.4cqw 1.4cqw 0 0;
+  transform-origin: bottom center;
+  transform: scaleY(.1);
+  opacity: .24;
+  background: linear-gradient(180deg, #5ef2bd 0%, #38bdf8 34%, var(--station, #b6a3ff) 100%);
+  transition: transform .42s cubic-bezier(.22, 1, .36, 1) var(--lag, 0ms), opacity .35s ease, background .35s ease;
+}
+
+/* Curves stack */
+.anim-lab-curves {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+
+.anim-lab-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  transition: opacity .35s ease var(--lag, 0ms);
+}
+
+.anim-lab-svg-idle { opacity: 1; }
+.anim-lab-area-idle { fill: rgba(182, 163, 255, .12); }
+.anim-lab-stroke-idle {
+  stroke: #b6a3ff;
+  stroke-width: 1cqw;
+  opacity: .72;
+  vector-effect: non-scaling-stroke;
+}
+
+.anim-lab-live-track {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 200%;
+  opacity: 0;
+  transition: opacity .32s ease var(--lag, 0ms);
+}
+
+.anim-lab-svg-live {
+  position: static;
+  width: 100%;
+  height: 100%;
+}
+
+.anim-lab-area-live { fill: rgba(182, 163, 255, .16); }
+.anim-lab-glow-live {
+  stroke: #b6a3ff;
+  stroke-width: 2.4cqw;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: .42;
+  vector-effect: non-scaling-stroke;
+}
+.anim-lab-stroke-live {
+  stroke: #e9d5ff;
+  stroke-width: 1.15cqw;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.anim-lab-svg-lock { opacity: 0; }
+.anim-lab-area-lock { fill: rgba(52, 211, 153, .16); }
+.anim-lab-glow-lock {
+  stroke: #34d399;
+  stroke-width: 2.4cqw;
+  opacity: .48;
+  vector-effect: non-scaling-stroke;
+}
+.anim-lab-stroke-lock {
+  stroke: #6ee7b7;
+  stroke-width: 1.15cqw;
+  vector-effect: non-scaling-stroke;
+}
+
+/* Overlays inside plot */
+.anim-lab-scan,
+.anim-lab-lock-sweep {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 26%;
+  pointer-events: none;
+  opacity: 0;
+}
+
+.anim-lab-scan {
+  left: -30%;
+  background: linear-gradient(90deg, transparent, rgba(182, 163, 255, .30) 60%, rgba(94, 242, 189, .38) 92%, transparent);
+}
+
+.anim-lab-lock-sweep {
+  left: -30%;
+  background: linear-gradient(90deg, transparent, rgba(110, 231, 183, .55) 55%, transparent);
+}
+
+.anim-lab-lock-tag {
+  position: absolute;
+  bottom: 1.4cqw;
+  right: 1.4cqw;
+  padding: 1.1cqw 2.4cqw;
+  border-radius: 1.6cqw;
+  background: rgba(6, 78, 59, .92);
+  border: .75cqw solid rgba(110, 231, 183, .72);
+  color: #a7f3d0;
+  font-size: 4.4cqw;
+  font-weight: 800;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  opacity: 0;
+  transform: translateY(-2cqw) scale(.88);
+  transition: opacity .32s ease, transform .36s cubic-bezier(.22, 1.4, .36, 1);
+}
+
+/* Bottom GPU utilization meter */
+.anim-lab-gpu {
+  display: flex;
+  align-items: center;
+  gap: 3.4cqw;
+}
+
+.anim-lab-gpu-label {
+  flex: none;
+  font-size: 5.4cqw;
+  font-weight: 750;
+  letter-spacing: .06em;
+  line-height: 1;
+  color: rgba(221, 214, 254, .82);
+}
+
+.anim-lab-gpu-track {
+  position: relative;
+  flex: 1;
+  height: 4.6cqw;
+  border-radius: 2.3cqw;
+  background:
+    repeating-linear-gradient(
+      90deg,
+      rgba(255, 255, 255, .10) 0,
+      rgba(255, 255, 255, .10) .75cqw,
+      transparent .75cqw,
+      transparent 10%
+    ),
+    rgba(6, 8, 22, .85);
+  border: .7cqw solid rgba(182, 163, 255, .24);
+  overflow: hidden;
+}
+
+.anim-lab-gpu-fill {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  transform-origin: left center;
+  transform: scaleX(.16);
+  background: linear-gradient(90deg, #7c5cff, var(--station, #b6a3ff));
+  transition: transform .55s cubic-bezier(.22, 1, .36, 1) var(--lag, 0ms), background .35s ease;
+}
+
+.anim-lab-gpu-fill::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, .48) 50%, transparent 100%);
+  transform: translateX(-100%);
+  opacity: 0;
+}
+
+/* ===== Static step states (also serve reduced-motion & paused views) ===== */
+
+/* Step 1: Dispatch (active HEVC encode & 120fps benchmark) */
+.agent-scenario-board[data-step="1"] .anim-lab-hud {
+  border-color: rgba(182, 163, 255, .68);
+  box-shadow:
+    0 1.4cqw 2cqw rgba(4, 6, 18, .55),
+    0 0 1.8cqw rgba(182, 163, 255, .22),
+    inset 0 .7cqw 0 rgba(255, 255, 255, .18);
+}
+
+.agent-scenario-board[data-step="1"] .anim-lab-fx-rail {
+  opacity: 1;
+  background: linear-gradient(90deg, var(--station, #b6a3ff), #38bdf8 50%, #34d399);
+}
+
+.agent-scenario-board[data-step="1"] .anim-lab-badge {
+  background: rgba(16, 185, 129, .22);
+  border-color: rgba(94, 242, 189, .78);
+  color: #86efac;
+  box-shadow: 0 0 4cqw rgba(52, 211, 153, .36);
+}
+
+.agent-scenario-board[data-step="1"] .anim-lab-dot {
+  background: #34d399;
+  box-shadow: 0 0 2.8cqw #34d399;
+}
+
+.agent-scenario-board[data-step="1"] .anim-lab-bar {
+  transform: scaleY(var(--lab-h));
+  opacity: .66;
+}
+
+.agent-scenario-board[data-step="1"] .anim-lab-svg-idle { opacity: 0; }
+.agent-scenario-board[data-step="1"] .anim-lab-live-track { opacity: 1; }
+
+.agent-scenario-board[data-step="1"] .anim-lab-gpu-fill {
+  transform: scaleX(.88);
+  background: linear-gradient(90deg, var(--station, #b6a3ff) 0%, #38bdf8 54%, #34d399 100%);
+}
+
+/* Step 2: Gather (ultra-stable locked emerald 120fps flatline + steady OK badge) */
+.agent-scenario-board[data-step="2"] .anim-lab-hud {
+  border-color: rgba(94, 242, 189, .66);
+  box-shadow:
+    0 1.4cqw 2cqw rgba(4, 6, 18, .55),
+    0 0 1.8cqw rgba(52, 211, 153, .22),
+    inset 0 .7cqw 0 rgba(167, 243, 208, .22);
+}
+
+.agent-scenario-board[data-step="2"] .anim-lab-fx-rail {
+  opacity: .95;
+  background: linear-gradient(90deg, transparent, #34d399 25%, #6ee7b7 50%, #34d399 75%, transparent);
+}
+
+.agent-scenario-board[data-step="2"] .anim-lab-badge {
+  background: #34d399;
+  border-color: #a7f3d0;
+  color: #052e22;
+  box-shadow: 0 0 4.5cqw rgba(52, 211, 153, .45);
+}
+
+.agent-scenario-board[data-step="2"] .anim-lab-bar {
+  transform: scaleY(.32);
+  opacity: .34;
+  background: linear-gradient(180deg, #6ee7b7 0%, rgba(16, 185, 129, .55) 100%);
+}
+
+.agent-scenario-board[data-step="2"] .anim-lab-svg-idle,
+.agent-scenario-board[data-step="2"] .anim-lab-live-track { opacity: 0; }
+.agent-scenario-board[data-step="2"] .anim-lab-svg-lock { opacity: 1; }
+
+.agent-scenario-board[data-step="2"] .anim-lab-target-rule {
+  border-top-color: rgba(110, 231, 183, .55);
+}
+
+.agent-scenario-board[data-step="2"] .anim-lab-lock-tag {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+.agent-scenario-board[data-step="2"] .anim-lab-gpu-fill {
+  transform: scaleX(.92);
+  background: linear-gradient(90deg, #10b981, #6ee7b7);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .anim-lab-hud,
+  .anim-lab-fx-rail,
+  .anim-lab-badge,
+  .anim-lab-bar,
+  .anim-lab-svg,
+  .anim-lab-live-track,
+  .anim-lab-lock-tag,
+  .anim-lab-gpu-fill {
+    transition: none;
+  }
+}
+
+/* ===== Keyframe motion (strictly gated for prefers-reduced-motion: no-preference) ===== */
+@media (prefers-reduced-motion: no-preference) {
+  /* Step 0: Calm standby breathing */
+  .agent-scenario-board[data-running="true"][data-step="0"] .anim-lab-dot {
+    animation: lab-idle-breathe 2.2s ease-in-out infinite;
+  }
+  .agent-scenario-board[data-running="true"][data-step="0"] .anim-lab-stroke-idle {
+    animation: lab-idle-line 2.4s ease-in-out infinite;
+  }
+  .agent-scenario-board[data-running="true"][data-step="0"] .anim-lab-gpu-fill {
+    animation: lab-idle-gpu 2.4s ease-in-out infinite;
+  }
+
+  /* Step 1: Real-time equalizer, glowing polyline stream, GPU load ramp, pulsing 120 FPS badge */
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-lab-hud {
+    animation: lab-hud-wake .42s cubic-bezier(.22, 1, .36, 1) var(--lag, 0ms) backwards;
+  }
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-lab-bar {
+    animation: lab-eq-bar var(--lab-dur) ease-in-out calc(var(--lab-del) + var(--lag, 0ms)) infinite alternate;
+  }
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-lab-live-track {
+    animation: lab-wave-scroll 1.45s linear infinite;
+  }
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-lab-glow-live {
+    animation: lab-wave-glow 1.1s ease-in-out infinite alternate;
+  }
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-lab-scan {
+    opacity: 1;
+    animation: lab-scan-sweep 1.75s ease-in-out var(--lag, 0ms) infinite;
+  }
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-lab-badge {
+    animation: lab-fps-pulse .95s ease-in-out infinite;
+  }
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-lab-gpu-fill {
+    animation:
+      lab-gpu-ramp .72s cubic-bezier(.22, 1, .36, 1) var(--lag, 0ms) backwards,
+      lab-gpu-load 1.35s ease-in-out calc(.72s + var(--lag, 0ms)) infinite;
+  }
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-lab-gpu-fill::after {
+    opacity: 1;
+    animation: lab-gpu-sheen 1.25s linear var(--lag, 0ms) infinite;
+  }
+
+  /* Step 2: Flatline lock-in & steady OK badge confirmation */
+  .agent-scenario-board[data-running="true"][data-step="2"] .anim-lab-svg-lock {
+    animation: lab-flatline-lock .52s cubic-bezier(.22, 1, .36, 1) var(--lag, 0ms) both;
+  }
+  .agent-scenario-board[data-running="true"][data-step="2"] .anim-lab-lock-sweep {
+    animation: lab-lock-flash .85s ease-out calc(.12s + var(--lag, 0ms)) both;
+  }
+  .agent-scenario-board[data-running="true"][data-step="2"] .anim-lab-badge {
+    animation: lab-ok-pop .48s cubic-bezier(.22, 1.55, .36, 1) var(--lag, 0ms) both;
+  }
+
+  @keyframes lab-idle-breathe {
+    0%, 100% { opacity: .45; transform: scale(.88); }
+    50% { opacity: 1; transform: scale(1.12); }
+  }
+
+  @keyframes lab-idle-line {
+    0%, 100% { opacity: .52; }
+    50% { opacity: .92; }
+  }
+
+  @keyframes lab-idle-gpu {
+    0%, 100% { transform: scaleX(.14); }
+    50% { transform: scaleX(.19); }
+  }
+
+  @keyframes lab-hud-wake {
+    from { transform: scale(.97); }
+    to { transform: scale(1); }
+  }
+
+  @keyframes lab-eq-bar {
+    0% { transform: scaleY(var(--lab-lo)); }
+    45% { transform: scaleY(var(--lab-hi)); }
+    72% { transform: scaleY(var(--lab-h)); }
+    100% { transform: scaleY(calc(var(--lab-hi) * .92)); }
+  }
+
+  @keyframes lab-wave-scroll {
+    from { transform: translateX(0); }
+    to { transform: translateX(-50%); }
+  }
+
+  @keyframes lab-wave-glow {
+    from { opacity: .28; }
+    to { opacity: .66; }
+  }
+
+  @keyframes lab-scan-sweep {
+    0% { transform: translateX(0); opacity: 0; }
+    15% { opacity: .9; }
+    85% { opacity: .85; }
+    100% { transform: translateX(520%); opacity: 0; }
+  }
+
+  @keyframes lab-fps-pulse {
+    0%, 100% {
+      box-shadow: 0 0 2.6cqw rgba(52, 211, 153, .30);
+    }
+    50% {
+      box-shadow: 0 0 5.5cqw rgba(94, 242, 189, .68);
+    }
+  }
+
+  @keyframes lab-gpu-ramp {
+    from { transform: scaleX(.16); }
+    to { transform: scaleX(.90); }
+  }
+
+  @keyframes lab-gpu-load {
+    0%, 100% { transform: scaleX(.85); }
+    38% { transform: scaleX(.95); }
+    70% { transform: scaleX(.88); }
+  }
+
+  @keyframes lab-gpu-sheen {
+    from { transform: translateX(-100%); }
+    to { transform: translateX(130%); }
+  }
+
+  @keyframes lab-flatline-lock {
+    0% { opacity: 0; transform: scaleY(1.22); }
+    100% { opacity: 1; transform: scaleY(1); }
+  }
+
+  @keyframes lab-lock-flash {
+    0% { transform: translateX(0); opacity: 0; }
+    20% { opacity: .95; }
+    100% { transform: translateX(520%); opacity: 0; }
+  }
+
+  @keyframes lab-ok-pop {
+    0% { opacity: .4; transform: scale(.82); }
+    100% { opacity: 1; transform: scale(1); }
+  }
+}

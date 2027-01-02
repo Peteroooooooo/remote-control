@@ -1,0 +1,257 @@
+---
+// One device row of the lobby, 1:1 with the rows in public/images/lobby-devices(-en).png
+// (DESIGN.md 2.8). Every size is in em at a 16 px design size, so the row scales with the
+// font-size of its replica container (e.g. font-size: calc(var(--inner-w) / 57.5)).
+//
+//   <LobbyRow name="笔记本" status="在线 · 9 ms · 直连" tier="mine" device="laptop" action="控制" />
+//   <LobbyRow name="公司电脑" status="无法连接" tier="trusted" device="desktop" online={false} action="查看原因" />
+//   <LobbyRow name="书房笔记本" status="在线 · 1 ms · 直连 · 局域网" tier="temp" device="laptop" extra="+ 记住" action="控制" />
+//
+// Rows that are direct siblings merge into one card with a divider (like 信任设备 in the
+// screenshot). Wrap each group's rows in their own element.
+// - Online rows render `action` as the app's blue button; offline rows render it as dim text,
+//   and the status line in amber.
+// - `extra` ("+ 记住") renders as a dim text button before the action; a leading "+ " becomes
+//   the plus glyph.
+// - `interactive` (default false) renders real <button>s; otherwise the replica's controls are
+//   inert spans.
+// - Pass `class="is-pressed"` (or toggle it at run time) for the pressed (--raised) state.
+// - Any other attributes (data-*, id, aria-*) go to the root <div>.
+import type { HTMLAttributes } from 'astro/types';
+import Icon from './Icon.astro';
+
+interface Props extends HTMLAttributes<'div'> {
+  name: string;
+  status: string;
+  tier: 'mine' | 'trusted' | 'temp';
+  device: 'laptop' | 'desktop';
+  online?: boolean;
+  action?: string;
+  extra?: string;
+  interactive?: boolean;
+}
+
+const { name, status, tier, device, online = true, action, extra, interactive = false, class: className, ...rest } =
+  Astro.props;
+const Ctl = interactive ? 'button' : 'span';
+const ctlAttrs = interactive ? { type: 'button' as const } : {};
+const extraText = extra?.replace(/^\+\s*/, '');
+const extraHasPlus = extra !== undefined && extra !== extraText;
+---
+
+<div
+  class:list={['lobby-row', `lobby-row--${tier}`, { 'lobby-row--offline': !online }, className]}
+  data-lobby-row
+  data-tier={tier}
+  data-online={online ? 'true' : 'false'}
+  {...rest}
+>
+  <span class="lobby-row__avatar">
+    <Icon name={device} size={18} />
+    <span class="lobby-row__dot" />
+  </span>
+  <span class="lobby-row__text">
+    <span class="lobby-row__name">{name}</span>
+    <span class="lobby-row__status">{status}</span>
+  </span>
+  <span class="lobby-row__actions">
+    {
+      extraText && (
+        <Ctl class="lobby-row__extra" {...ctlAttrs}>
+          {extraHasPlus && <Icon name="plus" size={14} />}
+          {extraText}
+        </Ctl>
+      )
+    }
+    {
+      action &&
+        (online ? (
+          <Ctl class="app-btn lobby-row__action" {...ctlAttrs}>{action}</Ctl>
+        ) : (
+          <Ctl class="lobby-row__link" {...ctlAttrs}>{action}</Ctl>
+        ))
+    }
+    <span class="lobby-row__more" aria-hidden="true"><Icon name="more" size={16} /></span>
+  </span>
+</div>
+
+<style>
+  .lobby-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: .75em;
+    height: 4em;
+    padding: 0 .8125em 0 .875em;
+    border: 1px solid var(--border);
+    border-radius: var(--r-4);
+    background: var(--card);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 1em;
+    line-height: 1;
+    text-align: left;
+    transition: background-color var(--dur-press) var(--ease-ui);
+  }
+
+  .lobby-row.is-pressed {
+    background: var(--raised);
+  }
+
+  /* Sibling rows merge into one card with a divider from the text column to the right edge. */
+  .lobby-row:has(+ .lobby-row) {
+    border-bottom: 0;
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+  }
+
+  .lobby-row + .lobby-row {
+    border-top: 0;
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+  }
+
+  .lobby-row + .lobby-row::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 3.875em;
+    right: 0;
+    height: 1px;
+    background: var(--border);
+  }
+
+  .lobby-row__avatar {
+    position: relative;
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 2.25em;
+    height: 2.25em;
+    border-radius: .5em;
+    background: rgb(255 255 255 / .055);
+    color: var(--dim);
+  }
+
+  .lobby-row--mine .lobby-row__avatar {
+    background: var(--accent-bg);
+    color: var(--link);
+  }
+
+  .lobby-row--trusted .lobby-row__avatar {
+    background: var(--violet-bg);
+    color: var(--violet);
+  }
+
+  .lobby-row__avatar :global(svg) {
+    width: 1.125em;
+    height: 1.125em;
+  }
+
+  .lobby-row__dot {
+    position: absolute;
+    right: -.0625em;
+    bottom: -.0625em;
+    width: .375em;
+    height: .375em;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 0 .125em var(--card);
+  }
+
+  .lobby-row.is-pressed .lobby-row__dot {
+    box-shadow: 0 0 0 .125em var(--raised);
+  }
+
+  .lobby-row--offline .lobby-row__dot {
+    background: var(--amber);
+  }
+
+  .lobby-row__text {
+    display: grid;
+    gap: .1875em;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .lobby-row__name {
+    overflow: hidden;
+    font-size: .875em;
+    font-weight: 700;
+    line-height: 1.2;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    letter-spacing: 0;
+  }
+
+  .lobby-row__status {
+    overflow: hidden;
+    color: var(--dim);
+    font-size: .75em;
+    line-height: 1.2;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .lobby-row--offline .lobby-row__status {
+    color: var(--amber-text);
+  }
+
+  .lobby-row__actions {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: .5em;
+  }
+
+  .lobby-row__action {
+    height: calc(32em / 13);
+    padding: 0 calc(14em / 13);
+    font-size: .8125em;
+    font-weight: 500;
+    color: var(--link);
+  }
+
+  .lobby-row__extra,
+  .lobby-row__link {
+    display: inline-flex;
+    align-items: center;
+    gap: .25em;
+    height: calc(32em / 13);
+    padding: 0 calc(10em / 13);
+    border-radius: calc(6em / 13);
+    color: var(--dim);
+    font-size: .8125em;
+    line-height: 1;
+    white-space: nowrap;
+  }
+
+  .lobby-row__extra {
+    margin-right: .375em;
+    color: #8a8d94;
+  }
+
+  .lobby-row__extra :global(svg) {
+    width: 1.1em;
+    height: 1.1em;
+  }
+
+  .lobby-row__more {
+    display: grid;
+    place-items: center;
+    width: 1.75em;
+    height: 1.75em;
+    color: #7d8189;
+  }
+
+  .lobby-row__more :global(svg) {
+    width: 1em;
+    height: 1em;
+  }
+
+  button.lobby-row__extra:hover,
+  button.lobby-row__link:hover {
+    background: var(--raised);
+    color: var(--text);
+  }
+</style>

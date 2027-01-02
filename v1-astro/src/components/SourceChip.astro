@@ -1,0 +1,59 @@
+---
+// Link to the upstream source file a number or string comes from (DESIGN.md 2.8).
+//   <SourceChip file="crates/rc-proto/src/select.rs" lang={lang} />            -> "select.rs ↗"
+//   <SourceChip file="vendor/iroh/PATCHES.md" label="PATCHES.md" lang={lang} />
+//   <SourceChip file="apps/rc-ios/README.md" tag="ios-v0.4.2" lang={lang} />
+// `lang` sets the aria-label language (源码：{file} / Source: {file}); default zh.
+import type { Lang } from '../lib/i18n.ts';
+import { SOURCE_TAG, srcUrl } from '../lib/sources.ts';
+
+interface Props {
+  file: string;
+  tag?: string;
+  label?: string;
+  lang?: Lang;
+  class?: string;
+}
+
+const { file, tag = SOURCE_TAG, label, lang = 'zh', class: className } = Astro.props;
+const text = label ?? file.split('/').pop() ?? file;
+const aria = lang === 'zh' ? `源码：${file}` : `Source: ${file}`;
+---
+
+<a
+  class:list={['src-chip', className]}
+  href={srcUrl(file, tag)}
+  target="_blank"
+  rel="noopener"
+  aria-label={aria}
+  title={`${file} @ ${tag}`}
+>{text}<span class="src-chip__arrow" aria-hidden="true">↗</span></a>
+
+<style>
+  .src-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding-inline: 9px;
+    border: 1px solid var(--hair-2);
+    border-radius: var(--r-pill);
+    color: var(--dim);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1;
+    white-space: nowrap;
+    text-decoration: none;
+    vertical-align: middle;
+    transition: color var(--dur-hover) var(--ease-ui), border-color var(--dur-hover) var(--ease-ui);
+  }
+
+  .src-chip:hover {
+    color: var(--sky);
+    border-color: rgb(125 184 255 / .45);
+  }
+
+  .src-chip__arrow {
+    font-family: var(--font-sans);
+  }
+</style>

@@ -1,0 +1,220 @@
+---
+// Static markup of the host consent popup (facts D18a; geometry from v0.5.6
+// apps/remote-control/src/consent.rs: client 440×164, heading 17 px bold at (24, 20), kind line
+// 14 px at y 50, 3 px countdown bar at y 86, 拒绝 92×36 and 允许 100×36 at y 108, countdown text
+// 12 px at the left). The window caption (远程控制 / Remote Control) sits above the client area.
+// Sized in em at a 16 px design size; the font-size follows the container width, so the popup
+// scales with whatever box it is placed in (max 440 px wide unless the parent sets otherwise).
+//
+//   <ConsentPopup lang={lang} name="笔记本" kind="trusted" />
+//   <ConsentPopup lang={lang} name="书房笔记本" kind="temp-lan" seconds={30} interactive />
+//
+// Behaviour belongs to the section that uses it. Hooks:
+//   [data-consent]                      root; data-kind, data-seconds
+//   [data-consent-count]                the seconds number in the countdown line
+//   [data-consent-bar]                  amber fill; set style --left (0..1)
+//   [data-consent-answer="allow|deny"]  the two buttons (<button> when `interactive`)
+// The app ignores clicks on Allow during the first 300 ms (COOLDOWN), Enter does nothing, and
+// Esc, close or the countdown reaching 0 refuse.
+import type { HTMLAttributes } from 'astro/types';
+import type { Lang } from '../lib/i18n.ts';
+import { withBase } from '../lib/i18n.ts';
+
+interface Props extends HTMLAttributes<'div'> {
+  lang: Lang;
+  name: string;
+  kind: 'trusted' | 'temp-code' | 'temp-lan';
+  seconds?: number;
+  interactive?: boolean;
+}
+
+const { lang, name, kind, seconds = 30, interactive = false, class: className, ...rest } = Astro.props;
+
+// Strings from consent.rs (tr("…", "…") pairs), facts D18a.
+const T = {
+  zh: {
+    caption: '远程控制',
+    heading: `「${name}」请求控制本机`,
+    kind: { trusted: '信任设备', 'temp-code': '临时设备 · 经连接码', 'temp-lan': '临时设备 · 来自局域网' },
+    allow: '允许',
+    deny: '拒绝',
+    countBefore: '',
+    countAfter: ' 秒后自动拒绝',
+  },
+  en: {
+    caption: 'Remote Control',
+    heading: `${name} wants to control this PC`,
+    kind: { trusted: 'Trusted device', 'temp-code': 'Temporary device · via code', 'temp-lan': 'Temporary device · on LAN' },
+    allow: 'Allow',
+    deny: 'Deny',
+    countBefore: 'Auto-deny in ',
+    countAfter: 's',
+  },
+} as const;
+const t = T[lang];
+const Btn = interactive ? 'button' : 'span';
+const btnAttrs = interactive ? { type: 'button' as const } : {};
+---
+
+<div class:list={['consent-wrap', className]} {...rest}>
+  <div class="consent" data-consent data-kind={kind} data-seconds={seconds} lang={lang === 'zh' ? 'zh-CN' : 'en'}>
+    <div class="consent__caption">
+      <img src={withBase('icon.svg')} alt="" width="16" height="16" />
+      <span>{t.caption}</span>
+      <span class="consent__close" aria-hidden="true"></span>
+    </div>
+    <div class="consent__client">
+      <p class="consent__heading">{t.heading}</p>
+      <p class="consent__kind">{t.kind[kind]}</p>
+      <span class="consent__track" aria-hidden="true"><span class="consent__bar" data-consent-bar style="--left: 1"></span></span>
+      <p class="consent__count">{t.countBefore}<span data-consent-count>{seconds}</span>{t.countAfter}</p>
+      <Btn class="consent__btn consent__btn--deny" data-consent-answer="deny" {...btnAttrs}>{t.deny}</Btn>
+      <Btn class="consent__btn consent__btn--allow" data-consent-answer="allow" {...btnAttrs}>{t.allow}</Btn>
+    </div>
+  </div>
+</div>
+
+<style>
+  .consent-wrap {
+    container-type: inline-size;
+    width: 100%;
+    max-width: 440px;
+  }
+
+  .consent {
+    /* 440 px design width = 27.5em at 16 px. */
+    font-size: calc(100cqi / 27.5);
+    overflow: hidden;
+    border: 1px solid var(--hair-2);
+    border-radius: .5em;
+    background: var(--chrome);
+    box-shadow: var(--shadow-pop);
+    color: var(--text);
+    font-family: var(--font-sans);
+    line-height: 1;
+    text-align: left;
+  }
+
+  .consent__caption {
+    display: flex;
+    align-items: center;
+    gap: .5em;
+    height: 2em;
+    padding-left: .625em;
+    color: var(--dim);
+    font-size: 1em;
+  }
+
+  .consent__caption img {
+    width: 1em;
+    height: 1em;
+  }
+
+  .consent__caption span:first-of-type {
+    font-size: .75em;
+  }
+
+  .consent__close {
+    width: 2.875em;
+    height: 2em;
+    margin-left: auto;
+    background: center / .625em no-repeat
+      url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10' fill='none' stroke='%238f939b' stroke-width='1'><path d='M.5.5l9 9M9.5.5l-9 9'/></svg>");
+  }
+
+  .consent__client {
+    position: relative;
+    height: 10.25em; /* 164 px */
+  }
+
+  .consent__client > * {
+    position: absolute;
+    margin: 0;
+  }
+
+  /* Positions are in 16 px design units; each block converts them to its own font size. */
+  .consent__heading {
+    top: calc(1.25em * 16 / 17);
+    left: calc(1.5em * 16 / 17);
+    right: calc(1.5em * 16 / 17);
+    height: calc(1.75em * 16 / 17);
+    display: flex;
+    align-items: center;
+    overflow: hidden;
+    font-size: 1.0625em;
+    font-weight: 700;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .consent__kind {
+    top: calc(3.125em * 16 / 14);
+    left: calc(1.5em * 16 / 14);
+    height: calc(1.375em * 16 / 14);
+    display: flex;
+    align-items: center;
+    color: var(--dim);
+    font-size: .875em;
+  }
+
+  .consent__track {
+    top: 5.375em;
+    left: 1.5em;
+    right: 1.5em;
+    height: .1875em;
+    border-radius: .125em;
+    background: #36373b;
+    overflow: hidden;
+  }
+
+  .consent__bar {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: calc(var(--left, 1) * 100%);
+    border-radius: inherit;
+    background: var(--amber);
+  }
+
+  .consent__count {
+    top: calc(6.75em * 16 / 12);
+    left: calc(1.5em * 16 / 12);
+    height: calc(2.25em * 16 / 12);
+    line-height: calc(2.25em * 16 / 12);
+    white-space: nowrap;
+    color: var(--dim);
+    font-size: .75em;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .consent__btn {
+    top: calc(6.75em * 16 / 14);
+    height: calc(2.25em * 16 / 14);
+    display: grid;
+    place-items: center;
+    border-radius: calc(.375em * 16 / 14);
+    color: var(--text);
+    font-size: .875em;
+    font-weight: 700;
+    transition: background-color var(--dur-hover) var(--ease-ui);
+  }
+
+  .consent__btn--deny {
+    left: calc(13.375em * 16 / 14);
+    width: calc(5.75em * 16 / 14);
+    background: #c93b36;
+  }
+
+  .consent__btn--allow {
+    left: calc(19.75em * 16 / 14);
+    width: calc(6.25em * 16 / 14);
+    background: var(--accent);
+  }
+
+  button.consent__btn--deny:hover {
+    background: #dc4a45;
+  }
+
+  button.consent__btn--allow:hover {
+    background: var(--accent-hover);
+  }
+</style>

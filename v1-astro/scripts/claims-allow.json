@@ -1,0 +1,69 @@
+{
+  "$comment": "Exact strings that lint-claims.mjs lets through although they contain a denied pattern (DESIGN.md section 6). Matching uses `text` only; `where` says where the string lives. Add an entry only for a string that states a limit or a caveat, and copy it exactly from the copy file.",
+  "allow": [
+    {
+      "where": "src/sections/faq/copy.ts copy.zh.items[0] (macos).q",
+      "text": "支持 macOS 或 Linux 吗？"
+    },
+    {
+      "where": "src/sections/faq/copy.ts copy.zh.items[0] (macos).a",
+      "text": "不支持做被控端或主控端。电脑端只有 Windows 10/11 版本，Linux 只用来运行自建中转。手机和平板可以用 Android 或 iOS 应用做主控。"
+    },
+    {
+      "where": "src/sections/faq/copy.ts copy.en.items[0] (macos).q",
+      "text": "Does it run on macOS or Linux?"
+    },
+    {
+      "where": "src/sections/faq/copy.ts copy.en.items[0] (macos).a",
+      "text": "Not as a host or a controller. The desktop app runs on Windows 10/11 only, and Linux runs only the private relay. Phones and tablets can be controllers with the Android or iOS app."
+    },
+    {
+      "where": "src/sections/faq/copy.ts copy.zh.items[6] (appstore).q",
+      "text": "iOS 版在 App Store 上吗？"
+    },
+    {
+      "where": "src/sections/faq/copy.ts copy.zh.items[6] (appstore).a",
+      "text": "不在，也不在 TestFlight。iOS 版是未签名的预发布 IPA，需要用 Apple ID 签名后侧载；免费账号的签名 7 天有效。"
+    },
+    {
+      "where": "src/sections/faq/copy.ts copy.en.items[6] (appstore).q",
+      "text": "Is the iOS app on the App Store?"
+    },
+    {
+      "where": "src/sections/faq/copy.ts copy.en.items[6] (appstore).a",
+      "text": "No, and not on TestFlight either. The iOS app is an unsigned prerelease IPA that you sign with an Apple ID and sideload; a free account’s signature lasts 7 days."
+    },
+    {
+      "where": "src/sections/faq/copy.ts copy.zh.items[9] (update).q",
+      "text": "会自动更新吗？"
+    },
+    {
+      "where": "src/sections/faq/copy.ts copy.zh.items[9] (update).a",
+      "text": "不会。在「设置 → 检查更新」或运行 `remote-control update` 手动更新。更新清单有 Ed25519 签名，下载后校验 SHA-256。"
+    },
+    {
+      "where": "src/sections/faq/copy.ts copy.en.items[9] (update).q",
+      "text": "Does it update automatically?"
+    },
+    {
+      "where": "src/sections/faq/copy.ts copy.en.items[9] (update).a",
+      "text": "No. Update by hand under Settings → Check for updates or with `remote-control update`. The manifest is Ed25519-signed, and the download is SHA-256-checked."
+    },
+    {
+      "where": "src/sections/download/copy.ts copy.zh.ios.steps[1]",
+      "text": "在 Windows 或 macOS 上用 Sideloadly 或 AltStore，以免费 Apple ID 签名，并通过 USB 安装到设备。"
+    },
+    {
+      "where": "src/sections/download/copy.ts copy.zh.ios.note",
+      "text": "不在 App Store 或 TestFlight 上架，IPA 只在 GitHub 提供。App 里的「检查更新」会在 Safari 打开 Release 页。"
+    },
+    {
+      "where": "src/sections/download/copy.ts copy.en.ios.steps[1]",
+      "text": "On Windows or macOS, sign it with a free Apple ID in Sideloadly or AltStore and install it on the device over USB."
+    },
+    {
+      "where": "src/sections/download/copy.ts copy.en.ios.note",
+      "text": "Not on the App Store or TestFlight; the IPA is on GitHub only. Check for updates in the app opens the Release page in Safari."
+    }
+  ]
+}

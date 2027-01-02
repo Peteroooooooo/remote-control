@@ -1,0 +1,694 @@
+/* ==========================================================================
+   Bespoke Screen Animation — Test (Surface Studio 2+, Windows, #f4aabc)
+   ========================================================================== */
+/* Reserve the right-hand completion badge and bottom taskbar, including halos. */
+.anim-test {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  clip-path: inset(0 calc(14% + 17cqw) 12cqw 0);
+}
+
+.anim-test-win {
+  position: absolute;
+  inset: 6% calc(14% + 20cqw) max(21%, 18cqw) 5%;
+  container-type: inline-size;
+  /* Control centres, ring origins and cursor tip all use the same padding box. */
+  --test-hit-1-x: calc(95% - 13.25cqw);
+  --test-hit-1-y: 35%;
+  --test-hit-2-x: calc(5% + 8.65cqw);
+  --test-hit-2-y: 58%;
+  --test-hit-3-x: 50%;
+  --test-hit-3-y: 82%;
+  border-radius: 4.5cqw;
+  padding: 0;
+  box-sizing: border-box;
+  display: block;
+  background: linear-gradient(155deg, rgba(255, 255, 255, .91), rgba(246, 249, 255, .82));
+  border: .9cqw solid rgba(255, 255, 255, .88);
+  box-shadow:
+    inset 0 .7cqw 0 rgba(255, 255, 255, .96),
+    0 3.2cqw 8cqw rgba(15, 23, 42, .22);
+  backdrop-filter: blur(1.4cqw);
+  -webkit-backdrop-filter: blur(1.4cqw);
+  overflow: hidden;
+  transition: border-color .35s ease, box-shadow .35s ease;
+}
+
+.anim-test-win::before {
+  content: '';
+  position: absolute;
+  inset: -20% -40%;
+  background: linear-gradient(
+    112deg,
+    transparent 38%,
+    rgba(255, 255, 255, .52) 50%,
+    transparent 62%
+  );
+  transform: translateX(-65%);
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Header with pill tab bar and Windows caption buttons */
+.anim-test-header {
+  position: absolute;
+  inset: 0 5% auto;
+  height: 21%;
+  border-bottom: .55cqw solid #bac4d1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3cqw;
+}
+
+.anim-test-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 1.8cqw;
+  padding: 1cqw 1.4cqw;
+  border-radius: 2.4cqw;
+  background: rgba(203, 213, 225, .42);
+}
+
+.anim-test-tab {
+  display: block;
+  height: 3.4cqw;
+  border-radius: 1.6cqw;
+  transition: background .28s ease;
+}
+
+.anim-test-tab-1 {
+  width: 15cqw;
+  background: #ffffff;
+  box-shadow: 0 .4cqw 1cqw rgba(15, 23, 42, .1);
+}
+
+.anim-test-tab-2 {
+  width: 11cqw;
+  background: rgba(148, 163, 184, .34);
+}
+
+.anim-test-winbtns {
+  display: inline-flex;
+  align-items: center;
+  gap: 1.6cqw;
+}
+
+.anim-test-winbtns i {
+  display: block;
+  width: 2.8cqw;
+  height: 2.8cqw;
+  border-radius: .8cqw;
+  background: rgba(100, 116, 139, .34);
+}
+
+.anim-test-winbtns i:first-child {
+  height: .7cqw;
+  border-radius: 0;
+  background: #64748b;
+}
+
+.anim-test-winbtns i:nth-child(2) {
+  border: .65cqw solid #64748b;
+  background: transparent;
+}
+
+.anim-test-winbtns .anim-test-winclose {
+  background: color-mix(in srgb, var(--station, #f4aabc) 76%, #e11d6d);
+}
+
+/* Row 1: Label bar + primary interactive Toggle Switch #1 */
+.anim-test-row-1 {
+  position: absolute;
+  inset: var(--test-hit-1-y) 5% auto;
+  translate: 0 -50%;
+  height: 20%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4cqw;
+  padding: 0 3cqw;
+  border-radius: 3.2cqw;
+  background: rgba(255, 255, 255, .74);
+  border: .75cqw solid rgba(148, 163, 184, .28);
+  transition: background .3s ease, border-color .3s ease, box-shadow .3s ease;
+}
+
+.anim-test-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.8cqw;
+  flex: 1;
+  min-width: 0;
+}
+
+.anim-test-dot {
+  flex: none;
+  width: 3.4cqw;
+  height: 3.4cqw;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--station, #f4aabc) 75%, #db2777);
+}
+
+.anim-test-bar {
+  display: block;
+  height: 3.4cqw;
+  width: 72%;
+  border-radius: 99cqw;
+  background: #94a3b8;
+}
+
+.anim-test-bar-sm {
+  width: 62%;
+  height: 3cqw;
+}
+
+.anim-test-bar-xs {
+  width: 44%;
+  height: 2.8cqw;
+  background: #cbd5e1;
+}
+
+/* Pill toggle switches */
+.anim-test-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  width: 19cqw;
+  height: 10cqw;
+  padding: 1.3cqw;
+  box-sizing: border-box;
+  border-radius: 99cqw;
+  background: #cbd5e1;
+  box-shadow: inset 0 .4cqw 1cqw rgba(15, 23, 42, .14);
+  transition: background .28s ease, box-shadow .28s ease;
+}
+
+.anim-test-toggle i {
+  display: block;
+  width: 7.4cqw;
+  height: 7.4cqw;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 .6cqw 1.4cqw rgba(15, 23, 42, .22);
+  transform: translateX(0);
+  transition: transform .28s cubic-bezier(.22, 1.25, .36, 1);
+}
+
+.anim-test-toggle-mini {
+  width: 13.5cqw;
+  height: 7.4cqw;
+  padding: 1cqw;
+}
+
+.anim-test-toggle-mini i {
+  width: 5.4cqw;
+  height: 5.4cqw;
+}
+
+.anim-test-toggle-mini.anim-test-on {
+  background: color-mix(in srgb, var(--station, #f4aabc) 58%, #94a3b8);
+}
+
+.anim-test-toggle-mini.anim-test-on i {
+  transform: translateX(6.1cqw);
+}
+
+/* Row 2: Two-column control strip (Control #2 on left, secondary toggle on right) */
+.anim-test-row-2 {
+  position: absolute;
+  inset: var(--test-hit-2-y) 5% auto;
+  translate: 0 -50%;
+  height: 20%;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4.5%;
+}
+
+.anim-test-ctrl {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 2.8cqw;
+  padding: 0 3.6cqw;
+  border-radius: 3.2cqw;
+  background: rgba(255, 255, 255, .74);
+  border: .75cqw solid rgba(148, 163, 184, .28);
+  transition: background .3s ease, border-color .3s ease, box-shadow .3s ease;
+}
+
+.anim-test-check {
+  flex: none;
+  width: 8.6cqw;
+  height: 8.6cqw;
+  border-radius: 2.2cqw;
+  background: #e2e8f0;
+  border: .8cqw solid #94a3b8;
+  box-sizing: border-box;
+  display: grid;
+  place-items: center;
+  color: #ffffff;
+  transition: background .28s ease, border-color .28s ease, box-shadow .28s ease;
+}
+
+.anim-test-check svg {
+  width: 6.4cqw;
+  height: 6.4cqw;
+  opacity: 0;
+  transform: scale(.4);
+  transition: opacity .24s ease, transform .24s ease;
+}
+
+/* Row 3: Primary action button */
+.anim-test-cta {
+  position: absolute;
+  inset: calc(var(--test-hit-3-y) - 9.5%) 5% auto;
+  height: 19%;
+  border-radius: 3.2cqw;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3cqw;
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--station, #f4aabc) 68%, #be185d),
+    color-mix(in srgb, var(--station, #f4aabc) 88%, #e11d6d)
+  );
+  box-shadow:
+    inset 0 .6cqw 0 rgba(255, 255, 255, .36),
+    0 1.4cqw 3.2cqw rgba(190, 24, 93, .26);
+  color: #ffffff;
+  transition: background .3s ease, box-shadow .3s ease, transform .2s ease;
+}
+
+.anim-test-cta-ico {
+  position: relative;
+  width: 6.6cqw;
+  height: 6.6cqw;
+  display: grid;
+  place-items: center;
+}
+
+.anim-test-cta-ico svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.anim-test-cta-check {
+  position: absolute;
+  left: calc(50% - 16.8cqw);
+  opacity: 0;
+  transform: scale(.4);
+}
+
+.anim-test-cta-bar {
+  display: block;
+  width: 24cqw;
+  height: 3.4cqw;
+  border-radius: 99cqw;
+  background: rgba(255, 255, 255, .92);
+}
+
+/* Click-ripple rings anchored to the 3 click coordinates inside .anim-test-win */
+.anim-test-ripple {
+  position: absolute;
+  width: 14cqw;
+  height: 14cqw;
+  border-radius: 50%;
+  box-sizing: border-box;
+  margin: -7cqw 0 0 -7cqw;
+  border: 1.5cqw solid color-mix(in srgb, var(--station, #f4aabc) 72%, #e11d6d);
+  background: color-mix(in srgb, var(--station, #f4aabc) 32%, transparent);
+  box-shadow: 0 0 0 .8cqw rgba(255, 255, 255, .7);
+  opacity: 0;
+  transform: scale(.2);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.anim-test-ripple-1 { left: var(--test-hit-1-x); top: var(--test-hit-1-y); }
+.anim-test-ripple-2 { left: var(--test-hit-2-x); top: var(--test-hit-2-y); }
+.anim-test-ripple-3 { left: var(--test-hit-3-x); top: var(--test-hit-3-y); }
+
+/* High-contrast remote pointer */
+.anim-test-cursor {
+  position: absolute;
+  left: 16%;
+  top: 18%;
+  width: 11.5cqw;
+  height: 13.8cqw;
+  translate: -12.5% -9.167%;
+  transform-origin: 12.5% 9.167%;
+  opacity: 0;
+  z-index: 4;
+  filter: drop-shadow(0 1.2cqw 2cqw rgba(15, 23, 42, .35));
+}
+
+.anim-test-cursor svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+/* ============================================================
+   Static & Reduced-Motion Visual States per Step (0, 1, 2)
+   ============================================================ */
+
+/* Step 1 static state (manual scrub or prefers-reduced-motion: reduce) */
+.agent-scenario-board[data-step="1"] .anim-test-row-1,
+.agent-scenario-board[data-step="1"] .anim-test-ctrl-2 {
+  border-color: color-mix(in srgb, var(--station, #f4aabc) 78%, #db2777);
+  background: rgba(255, 246, 250, .94);
+}
+
+.agent-scenario-board[data-step="1"] .anim-test-tab-2 {
+  background: color-mix(in srgb, var(--station, #f4aabc) 62%, #ffffff);
+}
+
+.agent-scenario-board[data-step="1"] .anim-test-toggle-main {
+  background: color-mix(in srgb, var(--station, #f4aabc) 72%, #be185d);
+  box-shadow: 0 0 0 1.4cqw color-mix(in srgb, var(--station, #f4aabc) 34%, transparent);
+}
+
+.agent-scenario-board[data-step="1"] .anim-test-toggle-main i {
+  transform: translateX(9cqw);
+}
+
+.agent-scenario-board[data-step="1"] .anim-test-check {
+  background: color-mix(in srgb, var(--station, #f4aabc) 72%, #be185d);
+  border-color: color-mix(in srgb, var(--station, #f4aabc) 72%, #be185d);
+  box-shadow: 0 0 0 1.4cqw color-mix(in srgb, var(--station, #f4aabc) 34%, transparent);
+}
+
+.agent-scenario-board[data-step="1"] .anim-test-check svg {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.agent-scenario-board[data-step="1"] .anim-test-cursor {
+  left: var(--test-hit-3-x);
+  top: var(--test-hit-3-y);
+  opacity: 1;
+}
+
+.agent-scenario-board[data-step="1"] .anim-test-ripple-3 {
+  opacity: .72;
+  transform: scale(1.1);
+}
+
+/* Step 2 (Gather): Pointer parked cleanly, all targeted controls glow in passed state */
+.agent-scenario-board[data-step="2"] .anim-test-win {
+  border-color: rgba(117, 245, 198, .85);
+  box-shadow:
+    inset 0 .7cqw 0 rgba(255, 255, 255, .96),
+    0 0 0 1.4cqw rgba(16, 185, 129, .24),
+    0 3.2cqw 8cqw rgba(15, 23, 42, .22);
+}
+
+.agent-scenario-board[data-step="2"] .anim-test-tab-2 {
+  background: #bbf7d0;
+}
+
+.agent-scenario-board[data-step="2"] .anim-test-row-1,
+.agent-scenario-board[data-step="2"] .anim-test-ctrl-2 {
+  border-color: rgba(16, 185, 129, .62);
+  background: rgba(240, 253, 248, .94);
+  box-shadow: 0 0 2.4cqw rgba(16, 185, 129, .2);
+}
+
+.agent-scenario-board[data-step="2"] .anim-test-toggle-main {
+  background: linear-gradient(135deg, #10b981, color-mix(in srgb, var(--station, #f4aabc) 40%, #059669));
+  box-shadow: 0 0 0 1.5cqw rgba(16, 185, 129, .28);
+}
+
+.agent-scenario-board[data-step="2"] .anim-test-toggle-main i {
+  transform: translateX(9cqw);
+}
+
+.agent-scenario-board[data-step="2"] .anim-test-check {
+  background: #10b981;
+  border-color: #10b981;
+  box-shadow: 0 0 0 1.5cqw rgba(16, 185, 129, .28);
+}
+
+.agent-scenario-board[data-step="2"] .anim-test-check svg {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.agent-scenario-board[data-step="2"] .anim-test-cta {
+  background: linear-gradient(135deg, #10b981, #059669);
+  box-shadow:
+    inset 0 .6cqw 0 rgba(255, 255, 255, .36),
+    0 0 0 1.6cqw rgba(16, 185, 129, .3),
+    0 1.6cqw 3.4cqw rgba(5, 150, 105, .32);
+}
+
+.agent-scenario-board[data-step="2"] .anim-test-cta-play {
+  opacity: 0;
+  transform: scale(.4);
+}
+
+.agent-scenario-board[data-step="2"] .anim-test-cta-check {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.agent-scenario-board[data-step="2"] .anim-test-cursor {
+  left: 84%;
+  top: 15%;
+  opacity: .78;
+  transform: scale(.92);
+}
+
+/* ============================================================
+   Keyframe Animations (Gated by prefers-reduced-motion)
+   ============================================================ */
+@media (prefers-reduced-motion: no-preference) {
+  /* Step 0: Subtle frosted glass sheen on idle window */
+  .agent-scenario-board[data-running="true"][data-step="0"] .anim-test-win::before {
+    animation: test-win-sheen 2.4s ease-in-out var(--lag, 240ms) 1 both;
+  }
+
+  /* Step 1: Frame-locked 3.2s 3-point remote click choreography */
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-test-cursor {
+    animation: test-pointer-path 3.2s cubic-bezier(.34, .06, .24, 1) var(--lag, 240ms) both;
+  }
+
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-test-ripple-1 {
+    animation: test-ripple-1 3.2s linear var(--lag, 240ms) both;
+  }
+
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-test-ripple-2 {
+    animation: test-ripple-2 3.2s linear var(--lag, 240ms) both;
+  }
+
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-test-ripple-3 {
+    animation: test-ripple-3 3.2s linear var(--lag, 240ms) both;
+  }
+
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-test-row-1 {
+    animation: test-row1-glow 3.2s linear var(--lag, 240ms) both;
+  }
+
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-test-toggle-main {
+    animation: test-toggle-track 3.2s linear var(--lag, 240ms) both;
+  }
+
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-test-toggle-main i {
+    animation: test-toggle-thumb 3.2s linear var(--lag, 240ms) both;
+  }
+
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-test-ctrl-2 {
+    animation: test-ctrl2-card 3.2s linear var(--lag, 240ms) both;
+  }
+
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-test-check {
+    animation: test-ctrl2-box 3.2s linear var(--lag, 240ms) both;
+  }
+
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-test-check svg {
+    animation: test-ctrl2-mark 3.2s linear var(--lag, 240ms) both;
+  }
+
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-test-tab-2 {
+    animation: test-tab-activate 3.2s linear var(--lag, 240ms) both;
+  }
+
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-test-cta {
+    animation: test-cta-press 3.2s linear var(--lag, 240ms) both;
+  }
+
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-test-cta-play {
+    animation: test-cta-play-out 3.2s linear var(--lag, 240ms) both;
+  }
+
+  .agent-scenario-board[data-running="true"][data-step="1"] .anim-test-cta-check {
+    animation: test-cta-check-in 3.2s linear var(--lag, 240ms) both;
+  }
+
+  /* Step 2: Calm pass-glow pulse across verified window & CTA */
+  .agent-scenario-board[data-running="true"][data-step="2"] .anim-test-win {
+    animation: test-pass-aura 2.4s ease-in-out infinite;
+  }
+
+@keyframes test-win-sheen {
+  0% { opacity: 0; transform: translateX(-65%); }
+  25% { opacity: 1; }
+  75% { opacity: .85; }
+  100% { opacity: 0; transform: translateX(70%); }
+}
+
+@keyframes test-pointer-path {
+  0% { left: 16%; top: 18%; opacity: 0; transform: scale(.82); }
+  7% { left: 20%; top: 21%; opacity: 1; transform: scale(1); }
+  24% { left: var(--test-hit-1-x); top: var(--test-hit-1-y); opacity: 1; transform: scale(1); }
+  26.5% { left: var(--test-hit-1-x); top: var(--test-hit-1-y); opacity: 1; transform: scale(.82); }
+  30% { left: var(--test-hit-1-x); top: var(--test-hit-1-y); opacity: 1; transform: scale(1); }
+  48% { left: var(--test-hit-2-x); top: var(--test-hit-2-y); opacity: 1; transform: scale(1); }
+  50.5% { left: var(--test-hit-2-x); top: var(--test-hit-2-y); opacity: 1; transform: scale(.82); }
+  54% { left: var(--test-hit-2-x); top: var(--test-hit-2-y); opacity: 1; transform: scale(1); }
+  72% { left: var(--test-hit-3-x); top: var(--test-hit-3-y); opacity: 1; transform: scale(1); }
+  74.5% { left: var(--test-hit-3-x); top: var(--test-hit-3-y); opacity: 1; transform: scale(.82); }
+  78.5% { left: var(--test-hit-3-x); top: var(--test-hit-3-y); opacity: 1; transform: scale(1); }
+  94%, 100% { left: 84%; top: 15%; opacity: .78; transform: scale(.92); }
+}
+
+@keyframes test-ripple-1 {
+  0%, 25.5% { opacity: 0; transform: scale(.2); }
+  27.5% { opacity: .95; transform: scale(.48); }
+  42%, 100% { opacity: 0; transform: scale(2.2); }
+}
+
+@keyframes test-ripple-2 {
+  0%, 49.5% { opacity: 0; transform: scale(.2); }
+  51.5% { opacity: .95; transform: scale(.48); }
+  66%, 100% { opacity: 0; transform: scale(2.2); }
+}
+
+@keyframes test-ripple-3 {
+  0%, 73.5% { opacity: 0; transform: scale(.2); }
+  75.5% { opacity: .95; transform: scale(.48); }
+  92%, 100% { opacity: 0; transform: scale(2.35); }
+}
+
+@keyframes test-row1-glow {
+  0%, 25.5% {
+    border-color: rgba(148, 163, 184, .28);
+    background: rgba(255, 255, 255, .74);
+  }
+  32%, 100% {
+    border-color: color-mix(in srgb, var(--station, #f4aabc) 78%, #db2777);
+    background: rgba(255, 246, 250, .94);
+  }
+}
+
+@keyframes test-toggle-track {
+  0%, 25.5% {
+    background: #cbd5e1;
+    box-shadow: inset 0 .4cqw 1cqw rgba(15, 23, 42, .14);
+  }
+  32%, 100% {
+    background: color-mix(in srgb, var(--station, #f4aabc) 72%, #be185d);
+    box-shadow: 0 0 0 1.4cqw color-mix(in srgb, var(--station, #f4aabc) 36%, transparent);
+  }
+}
+
+@keyframes test-toggle-thumb {
+  0%, 25.5% { transform: translateX(0); }
+  32%, 100% { transform: translateX(9cqw); }
+}
+
+@keyframes test-ctrl2-card {
+  0%, 49.5% {
+    border-color: rgba(148, 163, 184, .28);
+    background: rgba(255, 255, 255, .74);
+  }
+  56%, 100% {
+    border-color: color-mix(in srgb, var(--station, #f4aabc) 78%, #db2777);
+    background: rgba(255, 246, 250, .94);
+  }
+}
+
+@keyframes test-ctrl2-box {
+  0%, 49.5% {
+    background: #e2e8f0;
+    border-color: #94a3b8;
+    box-shadow: none;
+  }
+  56%, 100% {
+    background: color-mix(in srgb, var(--station, #f4aabc) 72%, #be185d);
+    border-color: color-mix(in srgb, var(--station, #f4aabc) 72%, #be185d);
+    box-shadow: 0 0 0 1.4cqw color-mix(in srgb, var(--station, #f4aabc) 36%, transparent);
+  }
+}
+
+@keyframes test-ctrl2-mark {
+  0%, 50% { opacity: 0; transform: scale(.4); }
+  57%, 100% { opacity: 1; transform: scale(1); }
+}
+
+@keyframes test-tab-activate {
+  0%, 50% { background: rgba(148, 163, 184, .34); }
+  57%, 100% { background: color-mix(in srgb, var(--station, #f4aabc) 62%, #ffffff); }
+}
+
+@keyframes test-cta-press {
+  0%, 73% {
+    transform: scale(1);
+    background: linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--station, #f4aabc) 68%, #be185d),
+      color-mix(in srgb, var(--station, #f4aabc) 88%, #e11d6d)
+    );
+    box-shadow:
+      inset 0 .6cqw 0 rgba(255, 255, 255, .36),
+      0 1.4cqw 3.2cqw rgba(190, 24, 93, .26);
+  }
+  75.5% {
+    transform: scale(.94);
+    background: #be185d;
+    box-shadow: 0 .6cqw 1.6cqw rgba(190, 24, 93, .36);
+  }
+  82%, 100% {
+    transform: scale(1);
+    background: linear-gradient(135deg, #10b981, #059669);
+    box-shadow:
+      inset 0 .6cqw 0 rgba(255, 255, 255, .36),
+      0 0 0 1.6cqw rgba(16, 185, 129, .3),
+      0 1.6cqw 3.4cqw rgba(5, 150, 105, .32);
+  }
+}
+
+@keyframes test-cta-play-out {
+  0%, 74.5% { opacity: 1; transform: scale(1); }
+  79%, 100% { opacity: 0; transform: scale(.4); }
+}
+
+@keyframes test-cta-check-in {
+  0%, 77% { opacity: 0; transform: scale(.4); }
+  83%, 100% { opacity: 1; transform: scale(1); }
+}
+
+@keyframes test-pass-aura {
+  0%, 100% {
+    box-shadow:
+      inset 0 .7cqw 0 rgba(255, 255, 255, .96),
+      0 0 0 1.4cqw rgba(16, 185, 129, .24),
+      0 3.2cqw 8cqw rgba(15, 23, 42, .22);
+  }
+  50% {
+    box-shadow:
+      inset 0 .7cqw 0 rgba(255, 255, 255, .98),
+      0 0 0 2.6cqw color-mix(in srgb, var(--station, #f4aabc) 42%, rgba(16, 185, 129, .34)),
+      0 3.2cqw 9cqw rgba(16, 185, 129, .26);
+  }
+}
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .anim-test *, .anim-test *::before { transition: none; }
+}

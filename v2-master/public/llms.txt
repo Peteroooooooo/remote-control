@@ -1,0 +1,10 @@
+# Remote Control
+
+Remote Control is an open-source, account-free, cross-platform remote desktop, terminal, file transfer, and AI Agent control tool.
+
+## Primary resources
+
+- [Website](http://localhost:4173/)
+- [GitHub repository](https://github.com/Peteroooooooo/remote-control)
+- [Latest releases](https://github.com/Peteroooooooo/remote-control/releases/latest)
+- [Documentation](https://github.com/Peteroooooooo/remote-control/tree/main/docs)

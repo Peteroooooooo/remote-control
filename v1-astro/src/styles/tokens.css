@@ -1,0 +1,231 @@
+/*
+ * Design tokens (DESIGN.md section 1). Every value here is the single source for colour, type,
+ * spacing, radii, shadows and motion. Sections read these through var(); they never hard-code
+ * the palette.
+ *
+ * Breakpoints (custom properties cannot be used in media queries, so they are listed here):
+ *   sm 480 · md 768 · lg 1024 · xl 1280 · xxl 1440   ->  @media (width >= 1024px) { … }
+ *   "Desktop" = >= 1024 px, "mobile" = < 768 px.
+ */
+
+/* 1.2 Palette ------------------------------------------------------------------------------ */
+:root {
+  color-scheme: dark;
+
+  /* Grounds */
+  --desk: #0b0c0f;                     /* page */
+  --band: rgb(255 255 255 / .022);     /* alternating section band, laid over --desk */
+  --chrome: #1b1c20;                   /* nav, window title bars */
+  --layer: #222428;                    /* panels, lab surfaces */
+  --card: #2a2c31;                     /* cards, device rows */
+  --raised: #2d2f34;                   /* hover, popovers, pressed row */
+  --border: #313338;                   /* 1px borders */
+  --hair-1: rgb(255 255 255 / .04);
+  --hair-2: rgb(255 255 255 / .08);
+  --hair-3: rgb(255 255 255 / .14);
+  --term-bg: #0c0c0c;                  /* Windows Terminal ground */
+  --term-fg: #cccccc;                  /* 12.18:1 on --term-bg */
+
+  /* Text */
+  --text: #e6e7ea;                     /* 15.82:1; 11.30:1 on --card */
+  --dim: #8f939b;                      /* 6.35:1; 4.53:1 on --card (AA floor), 5.52 on --chrome */
+  --faint: #6b6f77;                    /* 3.88:1: decoration and text >= 24px only */
+  --gone: #5a5e66;                     /* disabled */
+
+  /* App accent */
+  --accent: #3b7fe0;                   /* 4.93:1; focus rings, My Devices tier; never small text on --card */
+  --accent-hover: #4b8be6;
+  --accent-pressed: #3471c9;
+  --link: #8db6f0;                     /* 9.39:1 */
+
+  /* Icon colours = the two sides */
+  --sky: #7db8ff;                      /* remote side, packets, primary CTA fill; 9.47:1 */
+  --sky-hover: #96c6ff;
+  --sky-pressed: #6aa9f5;
+  --cobalt: #2563c9;                   /* local side; white on it 5.67:1 */
+  --cobalt-deep: #153b80;
+  --ink: #0b1a36;                      /* screen ink; CTA label on sky 8.37:1, on sky-hover 9.73:1 */
+
+  /* States (app) */
+  --green: #3fb950;                    /* online, direct, exit 0; 7.70:1, 5.50 on --card */
+  --amber: #d29922;                    /* relay path, warnings (non-text) */
+  --amber-text: #e3b34a;               /* amber text, stderr; 10.07:1 */
+  --red: #e5534b;                      /* lost, dead (non-text) */
+  --danger: #ff8a83;                   /* error text, exit 255; 8.58:1 */
+  --violet: #b6a8ff;                   /* Trusted Devices tier only; 9.35:1 */
+  --violet-bg: rgb(139 124 246 / .16);
+  --accent-bg: rgb(59 127 224 / .16);  /* My Devices avatar ground (app) */
+
+  /* Semantic aliases: use these in diagrams */
+  --remote: var(--sky);
+  --local: var(--cobalt);
+  --path-direct: var(--green);
+  --path-relay: var(--amber);
+  --path-public: var(--dim);           /* always dotted */
+  --path-lost: var(--red);
+  --packet: var(--sky);
+  --out-stdout: var(--term-fg);
+  --out-stderr: var(--amber-text);
+  --exit-ok: var(--green);
+  --exit-err: var(--danger);
+  --tier-temp: var(--dim);
+  --tier-trusted: var(--violet);
+  --tier-mine: var(--accent);
+}
+
+/* 1.3 Typography --------------------------------------------------------------------------- */
+/*
+ * --font-mona / --font-cascadia are emitted by Astro's <Font /> component (family + metric
+ * fallback + generic). The second argument covers the @fontsource fallback path.
+ */
+:root {
+  --font-sans: var(--font-mona, "Mona Sans Variable"), "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC",
+    "Source Han Sans SC", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: var(--font-cascadia, "Cascadia Mono Variable"), "Cascadia Mono", Consolas,
+    "SFMono-Regular", Menlo, "Microsoft YaHei UI", "PingFang SC", monospace;
+}
+
+/*
+ * Fluid type scale (360 -> 1600 px viewport). Each step has size, line height, weight and
+ * tracking tokens so the zh overrides below can swap all of them at once.
+ * en values: :root and the top element of any English island inside a Chinese page.
+ */
+:root,
+:not(:lang(en)) > :lang(en) {
+  --fs-display: clamp(2.75rem, 1.6rem + 5.2vw, 6.5rem);     /* 44 -> 104 px, hero h1 */
+  --lh-display: .98;
+  --fw-display: 680;
+  --tr-display: -.035em;
+
+  --fs-h2: clamp(2rem, 1.35rem + 2.9vw, 4rem);              /* 32 -> 64 */
+  --lh-h2: 1.04;
+  --fw-h2: 640;
+  --tr-h2: -.025em;
+
+  --fs-h3: clamp(1.25rem, 1.1rem + .6vw, 1.5rem);           /* 20 -> 24 */
+  --lh-h3: 1.3;
+  --fw-h3: 600;
+
+  --fs-stat: clamp(2.5rem, 1.6rem + 3.6vw, 4.5rem);         /* 40 -> 72, proof numbers */
+  --lh-stat: 1;
+  --fw-stat: 650;
+  --tr-stat: -.03em;
+
+  --fs-lead: clamp(1.0625rem, 1rem + .35vw, 1.25rem);       /* 17 -> 20 */
+  --lh-lead: 1.5;
+
+  --fs-body: 1rem;
+  --lh-body: 1.6;
+
+  --fs-small: .875rem;
+  --lh-small: 1.55;
+
+  --fs-label: .75rem;                                       /* mono, uppercase */
+  --lh-label: 1.3;
+  --fw-label: 500;
+  --tr-label: .08em;
+  --tt-label: uppercase;
+  --ff-label: var(--font-mono);
+
+  --fs-code: clamp(.8125rem, .78rem + .15vw, .875rem);      /* 13 -> 14 */
+  --lh-code: 1.6;
+
+  --measure: 64ch;                                          /* prose measure */
+}
+
+/* zh overrides: no negative tracking, no uppercase, taller lines, 36em measure. */
+:root:lang(zh),
+:not(:lang(zh)) > :lang(zh) {
+  --fs-display: clamp(2.375rem, 1.5rem + 4vw, 5.25rem);     /* 38 -> 84 px */
+  --lh-display: 1.12;
+  --fw-display: 700;
+  --tr-display: 0;
+
+  --fs-h2: clamp(1.75rem, 1.2rem + 2.3vw, 3.25rem);         /* 28 -> 52 */
+  --lh-h2: 1.22;
+  --fw-h2: 700;
+  --tr-h2: 0;
+
+  --lh-h3: 1.4;
+  --fw-h3: 700;
+
+  --tr-stat: 0;
+
+  --lh-lead: 1.75;
+  --lh-body: 1.75;
+  --lh-small: 1.65;
+
+  --fs-label: .8125rem;                                     /* sans, no uppercase */
+  --tr-label: .02em;
+  --tt-label: none;
+  --ff-label: var(--font-sans);
+
+  --measure: 36em;
+}
+
+/* 1.4 Spacing, grid ------------------------------------------------------------------------ */
+:root {
+  --space-1: 4px;  --space-2: 8px;  --space-3: 12px; --space-4: 16px; --space-5: 24px;
+  --space-6: 32px; --space-7: 48px; --space-8: 64px; --space-9: 96px; --space-10: 128px;
+  --gutter: clamp(20px, 1rem + 2vw, 48px);           /* page side padding */
+  --section-pad: clamp(4.5rem, 2.5rem + 6vw, 10rem);  /* 72 -> 136 px block padding */
+  --container: 1280px;                                 /* content max width */
+  --container-wide: 1440px;                            /* hero, labs */
+  --nav-h: 56px;
+
+  /* Grid: 4 cols / 16 px gaps < 768, 8 cols 768-1023, 12 cols / 24 px gaps >= 1024. */
+  --grid-cols: 4;
+  --grid-gap: 16px;
+}
+@media (width >= 768px) {
+  :root { --grid-cols: 8; --grid-gap: 24px; }
+}
+@media (width >= 1024px) {
+  :root { --grid-cols: 12; }
+}
+
+/* 1.5 Radii, borders, shadows, glows ------------------------------------------------------- */
+:root {
+  --r-1: 4px;    /* keycaps, small chips */
+  --r-2: 6px;    /* buttons (app and consent popup use 6) */
+  --r-3: 8px;    /* inputs, menus */
+  --r-4: 10px;   /* cards and device rows (lobby) */
+  --r-5: 14px;   /* lab panels, terminal windows */
+  --r-6: 22px;   /* device frames and the hero screens (icon front screen rx 22) */
+  --r-pill: 999px;
+
+  --shadow-top: inset 0 1px 0 rgb(255 255 255 / .06);  /* app's top highlight */
+  --shadow-panel: inset 0 1px 0 rgb(255 255 255 / .06), 0 1px 2px rgb(0 0 0 / .4),
+                  0 40px 80px -20px rgb(0 0 0 / .55);
+  --shadow-pop: 0 0 0 1px rgb(255 255 255 / .06), 0 12px 32px rgb(0 0 0 / .5);
+
+  --glow-local: 0 0 0 1px rgb(37 99 201 / .35), 0 30px 120px -10px rgb(37 99 201 / .45);
+  --glow-remote: 0 30px 140px -20px rgb(125 184 255 / .40);
+  --glow-direct: 0 0 12px rgb(63 185 80 / .55);
+  --glow-relay: 0 0 12px rgb(210 153 34 / .55);
+  --spill-local: radial-gradient(60% 50% at 50% 0%, rgb(37 99 201 / .28), transparent 70%);
+  --spill-remote: radial-gradient(60% 50% at 50% 0%, rgb(125 184 255 / .22), transparent 70%);
+}
+
+/* 1.6 Dot grid (diagrams only: Path Lab, Failover Lab, Shard Lab) ------------------------- */
+:root {
+  /* Use as a `background` shorthand value: background: var(--dot-grid); */
+  --dot-grid: radial-gradient(circle at 1px 1px, rgb(255 255 255 / .06) 1px, transparent 1.2px) 0 0 / 24px 24px;
+}
+
+/* 1.7 Motion ------------------------------------------------------------------------------- */
+:root {
+  --ease-ui: cubic-bezier(.2, .8, .2, 1);       /* app --ease: hovers, menus, reveals */
+  --ease-spring: cubic-bezier(.22, 1.2, .36, 1); /* app --spring: arrivals, chips, badges */
+  --ease-inout: cubic-bezier(.65, 0, .35, 1);    /* scene changes */
+  --ease-exit: cubic-bezier(.4, 0, 1, 1);        /* leaving */
+  --dur-press: 100ms;   /* press feedback (app .12s) */
+  --dur-hover: 160ms;   /* hover, state */
+  --dur-state: 240ms;   /* chip and colour state changes */
+  --dur-panel: 280ms;   /* menus, popovers, sheets */
+  --dur-reveal: 600ms;  /* section reveal: opacity + 16px rise, once */
+  --dur-arrive: 700ms;  /* a screen arriving inside another */
+  --dur-scene: 900ms;   /* diagram scene change */
+  --stagger: 60ms;
+}

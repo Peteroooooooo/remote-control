@@ -1,0 +1,30 @@
+button.download-button { border: 0; }
+.install-choices {
+  position: fixed; padding: 0; border: 1px solid var(--line); border-radius: 25px;
+  width: min(470px, 94vw); max-width: none; max-height: 88dvh; overflow: auto;
+  color: var(--text); background: var(--bg); box-shadow: var(--shadow); text-align: left;
+}
+.install-choices::backdrop { background: #07132668; backdrop-filter: blur(7px); }
+.install-choices > div { position: relative; padding: clamp(19px, 4.5vw, 30px); }
+.install-choices button {
+  position: absolute; top: 12px; right: 12px; border-radius: 50%; background: var(--surface);
+  border: 1px solid var(--line); width: 40px; height: 40px; font-size: 22px;
+}
+.install-choices h3 { font-size: 25px; letter-spacing: -.03em; padding-right: 28px; }
+.install-choices h3 small { font-size: 14px; color: var(--muted); letter-spacing: 0; font-weight: 500; }
+.install-choices p { color: var(--muted); font-size: 14px; line-height: 1.6; margin: 10px 0 18px; }
+.install-files { display: grid; gap: 7px; }
+.install-files a {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 11px 14px;
+  border: 1px solid var(--line); border-radius: 14px; background: var(--surface);
+}
+.install-files a:hover { border-color: var(--blue-2); }
+.install-files small { display: block; font-size: 12px; color: var(--muted); margin-top: 3px; }
+.install-files a > span:last-child { font-size: 13px; color: var(--blue); white-space: nowrap; }
+.install-docs { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 20px; color: var(--blue); font-size: 13px; font-weight: 600; }
+.install-docs a:hover { text-decoration: underline; }
+html:has(.install-choices[open]) { overflow: hidden; }
+@media (max-width: 370px) {
+  .install-files a { padding: 9px; }
+  .install-docs { gap: 11px; font-size: 12px; }
+}

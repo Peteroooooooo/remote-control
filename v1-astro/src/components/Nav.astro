@@ -1,0 +1,428 @@
+---
+// Site navigation (DESIGN.md 2.2). Sticky bar at the top of the page; it overlaps the first
+// section (negative margin-bottom = its height), so the hero's padding-top includes --nav-h.
+//   - skip link first in DOM
+//   - brand -> language home
+//   - section links (>= 1024 px), current section underlined (nav.ts)
+//   - menu <details> sheet below 1024 px
+//   - language switch (keeps the hash), GitHub stars badge, compact OS-aware download button,
+//     hidden while #hero [data-cta] is in view
+// `minimal` (404) drops the section links, the menu and the language switch.
+import type { Lang } from '../lib/i18n.ts';
+import { fill, homePath, otherLang, withBase, HTML_LANG } from '../lib/i18n.ts';
+import { nav } from '../lib/ui-copy.ts';
+import { REPO_URL, type Releases } from '../lib/release.ts';
+import Icon from './Icon.astro';
+
+interface Props {
+  lang: Lang;
+  release: Releases;
+  minimal?: boolean;
+}
+
+const { lang, release, minimal = false } = Astro.props;
+const t = nav[lang];
+const other = otherLang(lang);
+const home = homePath(lang);
+// Section links point at the language home so they also work from the 404 page.
+const links = t.links.map((l) => ({ ...l, id: l.href.slice(1) }));
+const stars = release.stars;
+const dlHref = minimal ? `${home}#download` : '#download';
+const starsAria = stars === null ? t.starsLabelNoCount : fill(t.starsLabel, { n: stars });
+---
+
+<a class="skip-link" href="#main">{t.skip}</a>
+<header class="nav" data-nav>
+  <div class="nav__inner container--wide">
+    <a class="nav__brand" href={home} aria-label={t.home}>
+      <img src={withBase('icon.svg')} alt="" width="24" height="24" />
+      <span lang="en">Remote Control</span>
+    </a>
+
+    {
+      !minimal && (
+        <nav class="nav__links" aria-label={lang === 'zh' ? '页面章节' : 'Page sections'}>
+          <ul role="list">
+            {links.map((l) => (
+              <li>
+                <a href={l.href} data-nav-link={l.id}>
+                  {l.label}
+                </a>
+              </li>
+            ))}
+          </ul>
+        </nav>
+      )
+    }
+
+    <div class="nav__right">
+      {
+        !minimal && (
+          <details class="nav__menu" data-nav-menu>
+            <summary class="nav__icon-btn" aria-label={t.menu}>
+              <Icon name="menu" size={20} />
+            </summary>
+            <div class="nav__sheet">
+              <ul role="list">
+                {links.map((l) => (
+                  <li>
+                    <a href={l.href} data-nav-link={l.id}>
+                      {l.label}
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </details>
+        )
+      }
+
+      {
+        !minimal && (
+          <a
+            class="nav__lang"
+            href={homePath(other)}
+            hreflang={HTML_LANG[other]}
+            aria-label={t.langSwitchLabel}
+            data-nav-lang
+          >
+            <span lang={HTML_LANG[other]}>{t.langSwitch}</span>
+          </a>
+        )
+      }
+
+      <a
+        class="btn btn--sm btn--secondary nav__stars"
+        href={REPO_URL}
+        aria-label={starsAria}
+        data-rc-stars-label={t.starsLabel}
+      >
+        <Icon name="github" size={16} />
+        <span>{t.stars}</span>
+        <span class="nav__count" data-rc-stars hidden={stars === null}>{stars ?? ''}</span>
+      </a>
+
+      <div class="nav__cta" data-nav-cta>
+        <a class="btn btn--sm btn--primary nav__cta-v nav__cta-v--windows" href={release.windows.url} data-rc-href="windows">
+          <Icon name="laptop" size={18} />
+          <span>{t.download}</span>
+        </a>
+        <a class="btn btn--sm btn--primary nav__cta-v nav__cta-v--android" href={release.android.url} data-rc-href="android">
+          <Icon name="phone" size={18} />
+          <span>{t.download}</span>
+        </a>
+        <a class="btn btn--sm btn--primary nav__cta-v nav__cta-v--ios" href={dlHref}>
+          <Icon name="tablet" size={18} />
+          <span>{t.download}</span>
+        </a>
+        <a class="btn btn--sm btn--primary nav__cta-v nav__cta-v--other" href={dlHref}>
+          <Icon name="download" size={18} />
+          <span>{t.download}</span>
+        </a>
+      </div>
+    </div>
+  </div>
+</header>
+
+<script>
+  import { initNav } from './nav.ts';
+  initNav();
+</script>
+
+<style>
+  .skip-link {
+    position: fixed;
+    top: 8px;
+    left: 8px;
+    z-index: 100;
+    padding: 10px 16px;
+    border-radius: var(--r-2);
+    background: var(--sky);
+    color: var(--ink);
+    font-weight: 600;
+    text-decoration: none;
+    translate: 0 -200%;
+  }
+
+  .skip-link:focus,
+  .skip-link:focus-visible {
+    translate: none;
+    box-shadow: inset 0 0 0 2px var(--ink);
+  }
+
+  .nav {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    height: var(--nav-h);
+    margin-bottom: calc(var(--nav-h) * -1);
+    background: rgb(27 28 32 / .8);
+    -webkit-backdrop-filter: blur(12px) saturate(1.2);
+    backdrop-filter: blur(12px) saturate(1.2);
+    border-bottom: 1px solid transparent;
+    transition: border-color var(--dur-state) var(--ease-ui);
+  }
+
+  .nav.is-scrolled {
+    border-bottom-color: var(--hair-1);
+  }
+
+  .nav__inner {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 24px;
+    height: 100%;
+  }
+
+  .nav__brand {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 10px;
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: -.005em;
+    text-decoration: none;
+    white-space: nowrap;
+  }
+
+  .nav__brand img {
+    width: 24px;
+    height: 24px;
+  }
+
+  .nav__links {
+    display: none;
+    flex: 1;
+    justify-content: center;
+  }
+
+  .nav__links ul {
+    display: flex;
+    gap: 4px;
+  }
+
+  .nav__links a {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    height: var(--nav-h);
+    padding-inline: 12px;
+    color: var(--dim);
+    font-size: 14px;
+    text-decoration: none;
+    white-space: nowrap;
+    transition: color var(--dur-hover) var(--ease-ui);
+  }
+
+  .nav__links a::after {
+    content: "";
+    position: absolute;
+    left: 12px;
+    right: 12px;
+    bottom: 12px;
+    height: 2px;
+    border-radius: 1px;
+    background: var(--sky);
+    opacity: 0;
+    transition: opacity var(--dur-state) var(--ease-ui);
+  }
+
+  .nav__links a:hover,
+  .nav__links a[aria-current] {
+    color: var(--text);
+  }
+
+  .nav__links a[aria-current]::after {
+    opacity: 1;
+  }
+
+  .nav__right {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
+  }
+
+  /* Menu (below 1024 px): last item on the right, its sheet drops below the bar. */
+  .nav__menu {
+    position: static;
+    order: 10;
+  }
+
+  .nav__icon-btn {
+    display: grid;
+    place-items: center;
+    width: 36px;
+    height: 36px;
+    border: 1px solid var(--hair-3);
+    border-radius: var(--r-2);
+    color: var(--text);
+    list-style: none;
+    transition: background-color var(--dur-hover) var(--ease-ui);
+  }
+
+  .nav__icon-btn::-webkit-details-marker {
+    display: none;
+  }
+
+  .nav__icon-btn:hover,
+  .nav__menu[open] > .nav__icon-btn {
+    background: var(--raised);
+  }
+
+  .nav__sheet {
+    position: absolute;
+    top: calc(100% + 8px);
+    right: var(--gutter);
+    width: min(320px, calc(100vw - 2 * var(--gutter)));
+    padding: 8px;
+    border: 1px solid var(--hair-2);
+    border-radius: var(--r-4);
+    background: var(--layer);
+    box-shadow: var(--shadow-pop);
+    animation: nav-sheet var(--dur-panel) var(--ease-ui);
+  }
+
+  @keyframes nav-sheet {
+    from {
+      opacity: 0;
+      translate: 0 -6px;
+    }
+  }
+
+  .nav__sheet a {
+    display: flex;
+    align-items: center;
+    height: 48px;
+    padding-inline: 14px;
+    border-radius: var(--r-3);
+    color: var(--text);
+    font-size: 15px;
+    text-decoration: none;
+  }
+
+  .nav__sheet a:hover {
+    background: var(--raised);
+  }
+
+  .nav__sheet a[aria-current] {
+    box-shadow: inset 2px 0 0 var(--sky);
+  }
+
+  .nav__lang {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 40px;
+    height: 36px;
+    padding-inline: 8px;
+    border-radius: var(--r-2);
+    color: var(--dim);
+    font-size: 14px;
+    font-weight: 500;
+    text-decoration: none;
+    transition: color var(--dur-hover) var(--ease-ui), background-color var(--dur-hover) var(--ease-ui);
+  }
+
+  .nav__lang:hover {
+    color: var(--text);
+    background: var(--raised);
+  }
+
+  .nav__count {
+    font-variant-numeric: tabular-nums;
+    color: var(--dim);
+  }
+
+  .nav__count::before {
+    content: "★ " / "";
+    color: var(--amber-text);
+  }
+
+  /* Compact download: four stacked variants, picked by html[data-os] like DownloadCta. */
+  .nav__cta {
+    display: flex;
+    transition: opacity var(--dur-state) var(--ease-ui), visibility 0s;
+  }
+
+  /* Inactive variants are display: none (all four are the same size, so nothing shifts). */
+  .nav__cta-v {
+    display: none;
+  }
+
+  :global(html:not([data-os])) .nav__cta-v--windows,
+  :global(html[data-os="windows"]) .nav__cta-v--windows,
+  :global(html[data-os="android"]) .nav__cta-v--android,
+  :global(html[data-os="ios"]) .nav__cta-v--ios,
+  :global(html[data-os="other"]) .nav__cta-v--other {
+    display: inline-flex;
+  }
+
+  /* With JS, the compact button stays out until nav.ts says the hero CTA has left the view. */
+  :global(html.js) .nav__cta:not(.is-shown) {
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity var(--dur-state) var(--ease-ui), visibility 0s linear var(--dur-state);
+  }
+
+  @media (width < 600px) {
+    .nav__stars {
+      display: none;
+    }
+  }
+
+  @media (width < 420px) {
+    .nav__inner {
+      gap: 12px;
+    }
+
+    .nav__right {
+      gap: 4px;
+    }
+
+    .nav__cta-v :global(svg) {
+      display: none;
+    }
+  }
+
+  /* "Download" is wider than "下载": below 400 px the en bar has no room for the wordmark and
+     the compact CTA together. While the CTA is hidden it takes no slot and the wordmark shows;
+     once it is shown the wordmark text drops (the link keeps its aria-label). */
+  @media (width < 400px) {
+    :global(html.js[lang="en"]) .nav__cta:not(.is-shown) {
+      display: none;
+    }
+
+    :global(html[lang="en"]) .nav__inner:has(.nav__cta.is-shown) .nav__brand span {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+  }
+
+  /* Below 1024 px the CTA slot sits left of the language switch, so while the CTA is hidden the
+     reserved space reads as part of the gap after the brand, not as a hole before the menu. */
+  @media (width < 1024px) {
+    .nav__cta {
+      order: -1;
+    }
+  }
+
+  @media (width >= 1024px) {
+    .nav__links {
+      display: flex;
+    }
+
+    .nav__menu {
+      display: none;
+    }
+  }
+</style>

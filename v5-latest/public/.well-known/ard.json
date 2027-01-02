@@ -1,0 +1,9 @@
+{
+  "name": "Remote Control",
+  "description": "Open-source, account-free cross-platform remote desktop, terminal, file transfer, and AI Agent control tool.",
+  "entries": [
+    {"identifier": "urn:air:remote-control:website", "displayName": "Remote Control website", "type": "text/html", "url": "http://localhost:4173/", "description": "Official product website", "representativeQueries": ["What is Remote Control?", "How do I download Remote Control?"]},
+    {"identifier": "urn:air:remote-control:github", "displayName": "Remote Control GitHub repository", "type": "text/html", "url": "https://github.com/Peteroooooooo/remote-control", "description": "Source, issues, and contribution guide", "representativeQueries": ["Where is the Remote Control source code?", "How can I contribute to Remote Control?"]},
+    {"identifier": "urn:air:remote-control:releases", "displayName": "Remote Control releases", "type": "text/html", "url": "https://github.com/Peteroooooooo/remote-control/releases/latest", "description": "Official release downloads", "representativeQueries": ["Download the latest Remote Control release", "Where are Remote Control installers?"]}
+  ]
+}

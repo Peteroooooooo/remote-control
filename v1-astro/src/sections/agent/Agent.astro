@@ -1,0 +1,1290 @@
+---
+// Section `agent` (DESIGN.md §3.4 + §8.4): Two-pane agent replay, OUTPUT/STDERR/EXIT/FILE stream
+// lanes, three mechanism cards, Exit-code explorer with ConsentPopup, Skill install card, and
+// command reference.
+import type { Lang } from '../../lib/i18n.ts';
+import type { Releases } from '../../lib/release.ts';
+import { fill, rich } from '../../lib/i18n.ts';
+import { SOURCE_TAG } from '../../lib/sources.ts';
+import { shared } from '../../lib/ui-copy.ts';
+import SectionHead from '../../components/SectionHead.astro';
+import Tag from '../../components/Tag.astro';
+import SourceChip from '../../components/SourceChip.astro';
+import CodeBlock from '../../components/CodeBlock.astro';
+import ConsentPopup from '../../components/ConsentPopup.astro';
+import Icon from '../../components/Icon.astro';
+import { copy } from './copy.ts';
+import { buildReplayScript, EXPLORER_COMMANDS, explorerWaitingText } from './replay.ts';
+
+interface Props {
+  lang: Lang;
+  release: Releases;
+}
+
+const { lang } = Astro.props;
+const c = copy[lang];
+const s = shared[lang];
+const script = buildReplayScript(lang, c);
+const replayNote = fill(c.replayNote, { tag: SOURCE_TAG });
+const hostName = lang === 'zh' ? '主力机' : 'Main PC';
+const bannerStatic = `${c.banner} 00:01`;
+const pointFiles = [
+  'apps/remote-control/src/term.rs',
+  'apps/remote-control/src/consent.rs',
+  'apps/remote-control/src/term.rs',
+] as const;
+---
+
+<section id="agent" class="section" aria-labelledby="agent-h">
+  <div class="container">
+    <SectionHead id="agent" label={c.label} title={c.title} lead={c.lead} />
+
+    <!-- Control bar -->
+    <div class="agent-toolbar" data-reveal>
+      <div class="agent-toolbar__left">
+        <div class="agent-tablist" role="tablist" aria-label="Agent">
+          {c.tabs.map((tab, i) => (
+            <button
+              type="button"
+              role="tab"
+              class="chip"
+              aria-selected={i === 0 ? 'true' : 'false'}
+              tabindex={i === 0 ? 0 : -1}
+              data-agent-tab={tab}
+            >
+              <Icon name="agent" size={14} />
+              <span>{tab}</span>
+            </button>
+          ))}
+        </div>
+        <p class="small agent-sameskill">{c.sameSkill}</p>
+      </div>
+
+      <div class="agent-controls" data-agent-controls>
+        <button
+          type="button"
+          class="chip"
+          aria-pressed="true"
+          aria-label={c.controls.play}
+          data-agent-play
+          data-state="paused"
+        >
+          <span class="agent-ic-play" aria-hidden="true"><Icon name="play" size={14} /></span>
+          <span class="agent-ic-pause" aria-hidden="true"><Icon name="pause" size={14} /></span>
+          <span data-label>{c.controls.play}</span>
+        </button>
+        <button type="button" class="chip" data-agent-replay>
+          <Icon name="replay" size={14} />
+          <span>{c.controls.replay}</span>
+        </button>
+        <button type="button" class="chip" data-agent-step>
+          <Icon name="step" size={14} />
+          <span>{c.controls.step}</span>
+        </button>
+        <div class="agent-speed" role="group" aria-label={c.controls.speed}>
+          <button type="button" class="chip" aria-pressed="true" data-agent-speed="1">1×</button>
+          <button type="button" class="chip" aria-pressed="false" data-agent-speed="2">2×</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Mobile pane switcher & mobile lane chips -->
+    <div class="agent-mobile-bar">
+      <div class="agent-tablist" role="tablist" aria-label={c.paneAgent}>
+        <button
+          type="button"
+          role="tab"
+          class="chip"
+          aria-selected="true"
+          tabindex="0"
+          data-agent-pane-tab="agent"
+        >{c.paneAgent}</button>
+        <button
+          type="button"
+          role="tab"
+          class="chip"
+          aria-selected="false"
+          tabindex="-1"
+          data-agent-pane-tab="remote"
+        >{c.paneRemote}</button>
+      </div>
+      <div class="agent-lane-chips" aria-hidden="true">
+        <span class="agent-mchip agent-mchip--out" data-lane-chip="out">stdout</span>
+        <span class="agent-mchip agent-mchip--err" data-lane-chip="err">stderr</span>
+        <span class="agent-mchip agent-mchip--exit" data-lane-chip="exit">exit</span>
+        <span class="agent-mchip agent-mchip--file" data-lane-chip="file">file</span>
+      </div>
+    </div>
+
+    <!-- Stage: two panes + stream lanes -->
+    <div
+      class="agent-stage"
+      data-reveal
+      data-agent-config={JSON.stringify({
+        tabs: c.tabs,
+        paneAgent: c.paneAgent,
+        prompt: c.prompt,
+        readSkill: c.readSkill,
+        answer: c.answer,
+        banner: c.banner,
+        controls: c.controls,
+        waiting15: c.explorer.waiting15,
+        enterNote: c.explorer.enterNote,
+        refusedNote: c.explorer.refusedNote,
+        popupHint: c.explorer.popupHint,
+      })}
+    >
+      <div class="agent-panes" data-agent-panes data-mobile-pane="agent">
+        <!-- Left pane: Agent terminal -->
+        <div class="win agent-pane agent-pane--term spill">
+          <div class="win__bar">
+            <Icon name="terminal" size={14} />
+            <span class="win__title" data-agent-pane-title>{`${c.tabs[0]} · ${c.paneAgent}`}</span>
+          </div>
+          <div class="agent-progress" aria-hidden="true"><span class="agent-progress__bar" data-agent-progress></span></div>
+          <div
+            class="term agent-term"
+            role="log"
+            aria-live="off"
+            aria-label={c.paneAgent}
+            data-lenis-prevent
+            data-agent-term
+          >
+            {script.map(([, kind, text, pane]) => {
+              if (pane === 'remote' || pane === 'lanes') return null;
+              if (kind === 'i') return <span class="t-in">{text}</span>;
+              if (kind === 'o') return <span class="t-out">{text}</span>;
+              if (kind === 'e') return <span class="t-err">{text}</span>;
+              if (kind === 'x') return (
+                <span class="agent-exit-row">
+                  <span class:list={['agent-exit', text === '0' ? 'agent-exit--ok' : 'agent-exit--err']}>{`exit ${text}`}</span>
+                </span>
+              );
+              if (kind === 'ui') return <span class="agent-skill-desc">{text}</span>;
+              return <span class="t-note">{text}</span>;
+            })}
+          </div>
+        </div>
+
+        <!-- Right pane: Remote desktop with ctlbar -->
+        <div class="agent-pane agent-pane--remote panel spill spill--remote">
+          <div class="agent-remote__bar">
+            <span class="agent-remote__dot" aria-hidden="true"></span>
+            <span class="agent-remote__title">{c.paneRemote}</span>
+            <Tag kind="illustration" lang={lang} class="agent-remote__tag" />
+          </div>
+          <div class="agent-remote__screen">
+            {/* Control bar replica (ctlbar.rs) */}
+            <div class="agent-ctlbar" data-agent-banner data-state="folded" aria-hidden="true">
+              <div class="agent-ctlbar__full">
+                <span class="agent-ctlbar__dot"></span>
+                <span class="agent-ctlbar__text" data-agent-banner-text>{bannerStatic}</span>
+                <span class="agent-ctlbar__btn">{c.bannerAction}</span>
+              </div>
+              <div class="agent-ctlbar__tab"></div>
+            </div>
+
+            <!-- Minimal desktop + editor window inside remote screen -->
+            <div class="agent-mock-desktop" aria-hidden="true">
+              <div class="agent-mock-win">
+                <div class="agent-mock-win__bar">
+                  <span class="mono">D:\proj — PowerShell</span>
+                </div>
+                <div class="agent-mock-win__body mono">
+                  <div class="agent-mock-line">PS D:\proj&gt; git status --short</div>
+                  <div class="agent-mock-line is-mod">&nbsp;M src/main.rs</div>
+                  <div class="agent-mock-line is-new">?? build.log</div>
+                </div>
+              </div>
+              <div class="agent-mock-taskbar">
+                <span class="agent-mock-pill"></span>
+                <span class="agent-mock-clock mono">14:32</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Stream lanes (full width under both panes) -->
+      <div class="agent-lanes panel" data-agent-lanes>
+        <div class="agent-lanes__head">
+          <span class="agent-lanes__ep agent-lanes__ep--local">
+            <Icon name="desktop" size={14} />
+            <span>{c.paneAgent}</span>
+          </span>
+          <span class="agent-lanes__proto mono">← ALPN rc/term/1</span>
+          <span class="agent-lanes__ep agent-lanes__ep--remote">
+            <span>laptop</span>
+            <Icon name="laptop" size={14} />
+          </span>
+        </div>
+
+        <div class="agent-lane agent-lane--out">
+          <span class="agent-lane__label mono">{c.lanes.out}</span>
+          <div class="agent-lane__track" data-lane-track="out">
+            <span class="agent-lane__static mono">M src/main.rs</span>
+          </div>
+        </div>
+        <div class="agent-lane agent-lane--err">
+          <span class="agent-lane__label mono">{c.lanes.err}</span>
+          <div class="agent-lane__track" data-lane-track="err">
+            <span class="agent-lane__static mono">182.4 KB</span>
+          </div>
+        </div>
+        <div class="agent-lane agent-lane--exit">
+          <span class="agent-lane__label mono">{c.lanes.exit}</span>
+          <div class="agent-lane__track" data-lane-track="exit">
+            <span class="agent-lane__static agent-lane__static--ok mono">exit 0</span>
+          </div>
+        </div>
+        <div class="agent-lane agent-lane--file">
+          <span class="agent-lane__label mono">{c.lanes.file}</span>
+          <div class="agent-lane__track agent-lane__track--file" data-lane-track="file">
+            <span class="agent-lane__static mono">build.log</span>
+          </div>
+        </div>
+
+        <div class="agent-lanes__foot">
+          <p class="small" set:html={rich(c.lanesCaption)} />
+          <SourceChip file="apps/remote-control/src/term.rs" lang={lang} />
+        </div>
+      </div>
+
+      <p class="small agent-replay-note">
+        <span>{replayNote}</span>
+        <SourceChip file="apps/remote-control/src/cli.rs" lang={lang} />
+        <SourceChip file="apps/remote-control/src/ctlbar.rs" lang={lang} />
+      </p>
+
+      <div class="visually-hidden" aria-live="polite" data-agent-live></div>
+    </div>
+
+    <!-- Three point cards -->
+    <div class="agent-points" data-reveal-group>
+      {c.points.map((pt, i) => (
+        <article class="card agent-point" data-reveal>
+          <div class="agent-point__head">
+            <h3 class="h3">{pt.title}</h3>
+            <SourceChip file={pointFiles[i]} lang={lang} />
+          </div>
+          <p class="small agent-point__body" set:html={rich(pt.body)} />
+        </article>
+      ))}
+    </div>
+
+    <!-- Exit-code explorer -->
+    <div class="agent-explorer panel" data-explorer data-case="0" data-reveal>
+      <div class="agent-exp__head">
+        <div class="agent-exp__title-row">
+          <h3 class="h3">{c.explorer.title}</h3>
+          <Tag kind="illustration" lang={lang} />
+          <span class="chip agent-exp__badge10" hidden data-exp-badge10>{s.speed10}</span>
+        </div>
+        <div class="agent-exp__bar">
+          <div class="agent-tablist" role="tablist" aria-label={c.explorer.title}>
+            {c.explorer.tabs.map((tab, i) => (
+              <button
+                type="button"
+                role="tab"
+                class="chip"
+                aria-selected={i === 0 ? 'true' : 'false'}
+                tabindex={i === 0 ? 0 : -1}
+                data-exp-tab={String(i)}
+              >{tab}</button>
+            ))}
+          </div>
+          <button type="button" class="btn btn--primary btn--sm" data-exp-run>
+            <Icon name="play" size={14} />
+            <span>{c.explorer.run}</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="agent-exp__grid">
+        <div class="win agent-exp__win">
+          <div class="win__bar">
+            <Icon name="terminal" size={14} />
+            <span class="win__title">PowerShell · {hostName}</span>
+          </div>
+          <div class="term agent-exp__term" data-lenis-prevent data-exp-term>
+            <span class="t-in">{EXPLORER_COMMANDS[0]}</span>
+            <span class="t-err">{explorerWaitingText(lang)}</span>
+          </div>
+        </div>
+
+        <div class="agent-exp__side">
+          <div class="agent-exp__popup-box" data-exp-popup-box>
+            <ConsentPopup lang={lang} name={hostName} kind="trusted" seconds={30} interactive />
+            <p class="small agent-exp__hint" data-exp-hint></p>
+          </div>
+          <div class="agent-exp__status small" data-exp-status></div>
+        </div>
+      </div>
+      <div class="visually-hidden" aria-live="polite" data-exp-live></div>
+    </div>
+
+    <!-- Install card + Command reference -->
+    <div class="agent-bottom" data-reveal-group>
+      <article class="card agent-install" data-reveal>
+        <div class="agent-install__head">
+          <Icon name="agent" size={20} />
+          <h3 class="h3">{c.installTitle}</h3>
+          <SourceChip file="apps/remote-control/src/term.rs" lang={lang} />
+        </div>
+        <ol class="agent-install__steps">
+          {c.installSteps.map((step) => (
+            <li set:html={rich(step)} />
+          ))}
+        </ol>
+        <p class="small agent-install__note" set:html={rich(c.pathNote)} />
+        <p class="small agent-install__scope">{c.scope}</p>
+      </article>
+
+      <details class="card agent-ref" data-reveal>
+        <summary class="agent-ref__summary">
+          <span class="h3">{c.refTitle}</span>
+          <span class="agent-ref__sub mono">remote-control --help</span>
+          <span class="agent-ref__chev" aria-hidden="true"></span>
+        </summary>
+
+        <div class="agent-ref__body">
+          <p class="agent-ref__desc">{c.ref.name}</p>
+          <pre class="agent-ref__syn mono" data-lenis-prevent>{c.ref.synopsis}</pre>
+
+          <dl class="agent-ref__dl">
+            {c.ref.commands.map(([cmd, desc]) => (
+              <div class="agent-ref__row">
+                <dt class="mono">{cmd}</dt>
+                <dd>{desc}</dd>
+              </div>
+            ))}
+          </dl>
+
+          <div class="agent-ref__cols">
+            <div>
+              <h4 class="agent-ref__subh">{c.ref.exitTitle}</h4>
+              <dl class="agent-ref__dl agent-ref__dl--compact">
+                {c.ref.exit.map(([code, desc]) => (
+                  <div class="agent-ref__row">
+                    <dt class="mono">{code}</dt>
+                    <dd set:html={rich(desc)} />
+                  </div>
+                ))}
+              </dl>
+            </div>
+            <div>
+              <h4 class="agent-ref__subh">{c.ref.filesTitle}</h4>
+              <dl class="agent-ref__dl agent-ref__dl--stack">
+                {c.ref.files.map(([path, desc]) => (
+                  <div class="agent-ref__row">
+                    <dt class="mono">{path}</dt>
+                    <dd>{desc}</dd>
+                  </div>
+                ))}
+              </dl>
+            </div>
+          </div>
+
+          <h4 class="agent-ref__subh">{c.ref.examplesTitle}</h4>
+          <CodeBlock code={c.ref.examples} lang="powershell" title="PowerShell" locale={lang} id="agent-ref-examples" />
+
+          <h4 class="agent-ref__subh">{c.ref.notesTitle}</h4>
+          <ul class="agent-ref__notes small">
+            {c.ref.notes.map((n) => (
+              <li set:html={rich(n)} />
+            ))}
+          </ul>
+        </div>
+      </details>
+    </div>
+  </div>
+</section>
+
+<script>
+  import './agent.ts';
+</script>
+
+<style>
+  /* Toolbar -------------------------------------------------------------------------------- */
+  .agent-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-4);
+    margin-bottom: var(--space-4);
+  }
+
+  .agent-toolbar__left {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-3);
+  }
+
+  .agent-tablist {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+
+  .agent-sameskill {
+    color: var(--dim);
+  }
+
+  .agent-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  @media (width < 480px) {
+    .agent-controls {
+      gap: 6px;
+    }
+    .agent-controls .chip {
+      padding-inline: 10px;
+    }
+  }
+
+  .agent-speed {
+    display: inline-flex;
+    gap: var(--space-1);
+  }
+
+  @media (width >= 480px) {
+    .agent-speed {
+      padding-left: var(--space-2);
+      border-left: 1px solid var(--hair-2);
+    }
+  }
+
+  .agent-ic-play,
+  .agent-ic-pause {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  [data-agent-play][data-state="playing"] .agent-ic-play,
+  [data-agent-play]:not([data-state="playing"]) .agent-ic-pause {
+    display: none;
+  }
+
+  /* Mobile pane bar & lane chips ----------------------------------------------------------- */
+  .agent-mobile-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    margin-bottom: var(--space-3);
+  }
+
+  .agent-lane-chips {
+    display: inline-flex;
+    gap: 6px;
+  }
+
+  .agent-mchip {
+    padding: 3px 8px;
+    border-radius: var(--r-pill);
+    border: 1px solid var(--hair-2);
+    background: var(--layer);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--dim);
+    transition: border-color var(--dur-hover) var(--ease-ui), color var(--dur-hover) var(--ease-ui);
+  }
+
+  .agent-mchip--out.is-flash {
+    color: var(--text);
+    border-color: var(--sky);
+  }
+
+  .agent-mchip--err.is-flash {
+    color: var(--out-stderr);
+    border-color: var(--amber);
+  }
+
+  .agent-mchip--exit.is-flash {
+    color: var(--exit-ok);
+    border-color: var(--green);
+  }
+
+  .agent-mchip--file.is-flash {
+    color: var(--sky);
+    border-color: var(--sky);
+  }
+
+  @media (width >= 1024px) {
+    .agent-mobile-bar {
+      display: none;
+    }
+  }
+
+  /* Two-pane replay stage ------------------------------------------------------------------ */
+  .agent-panes {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: var(--grid-gap);
+  }
+
+  .agent-pane--term {
+    height: 440px;
+  }
+
+  .agent-pane--remote {
+    display: flex;
+    flex-direction: column;
+    height: 440px;
+    overflow: hidden;
+    border: 1px solid var(--hair-2);
+  }
+
+  @media (width < 1024px) {
+    .agent-panes[data-mobile-pane="agent"] .agent-pane--remote,
+    .agent-panes[data-mobile-pane="remote"] .agent-pane--term {
+      display: none;
+    }
+
+    .agent-pane--remote {
+      height: 300px;
+    }
+  }
+
+  @media (width >= 1024px) {
+    .agent-panes {
+      grid-template-columns: 7fr 5fr;
+    }
+  }
+
+  .agent-progress {
+    height: 2px;
+    background: var(--hair-1);
+    flex: none;
+  }
+
+  .agent-progress__bar {
+    display: block;
+    height: 100%;
+    width: calc(var(--p, 1) * 100%);
+    background: var(--sky);
+  }
+
+  .agent-term {
+    gap: 4px;
+  }
+
+  .agent-term :global(.t-in) {
+    margin-top: 6px;
+  }
+
+  .agent-term :global(.agent-skill-desc) {
+    display: block;
+    padding: 4px 10px;
+    margin-bottom: 4px;
+    border-left: 2px solid rgb(125 184 255 / .35);
+    color: var(--dim);
+    font-family: var(--font-sans);
+    font-size: var(--fs-small);
+    line-height: var(--lh-small);
+    white-space: pre-wrap;
+  }
+
+  .agent-term :global(.agent-exit-row) {
+    display: block;
+    margin-top: 4px;
+    margin-bottom: 6px;
+  }
+
+  .agent-term :global(.agent-exit),
+  .agent-exp__term :global(.agent-exit) {
+    display: inline-flex;
+    align-items: center;
+    height: 22px;
+    padding-inline: 9px;
+    border-radius: var(--r-pill);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1;
+  }
+
+  .agent-term :global(.agent-exit--ok),
+  .agent-exp__term :global(.agent-exit--ok) {
+    background: rgb(63 185 80 / .16);
+    border: 1px solid rgb(63 185 80 / .45);
+    color: var(--exit-ok);
+  }
+
+  .agent-term :global(.agent-exit--err),
+  .agent-exp__term :global(.agent-exit--err) {
+    background: rgb(229 83 75 / .16);
+    border: 1px solid rgb(229 83 75 / .45);
+    color: var(--exit-err);
+  }
+
+  /* Remote desktop pane -------------------------------------------------------------------- */
+  .agent-remote__bar {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 36px;
+    padding-inline: 12px;
+    background: var(--chrome);
+    border-bottom: 1px solid var(--hair-1);
+    font-size: var(--fs-small);
+    color: var(--dim);
+  }
+
+  .agent-remote__dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--sky);
+    flex: none;
+  }
+
+  .agent-remote__title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .agent-remote__screen {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    background:
+      radial-gradient(80% 70% at 65% 20%, rgb(125 184 255 / .14), transparent 70%),
+      linear-gradient(180deg, #101520 0%, #0b0e16 100%);
+    overflow: hidden;
+  }
+
+  /* ctlbar.rs top control banner */
+  .agent-ctlbar {
+    position: absolute;
+    top: 0;
+    left: 50%;
+    z-index: 3;
+    transform: translateX(-50%);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    pointer-events: none;
+  }
+
+  .agent-ctlbar__full {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    height: 36px;
+    padding: 0 8px 0 12px;
+    background: var(--chrome);
+    border: 1px solid #3a3c42;
+    border-top: 0;
+    border-radius: 0 0 10px 10px;
+    box-shadow: var(--shadow-pop);
+    color: var(--text);
+    font-size: 12px;
+    white-space: nowrap;
+    transform-origin: top center;
+    transition: transform var(--dur-panel) var(--ease-ui), opacity var(--dur-panel) var(--ease-ui);
+  }
+
+  .agent-ctlbar__dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--red);
+  }
+
+  .agent-ctlbar__btn {
+    padding: 4px 10px;
+    border-radius: 5px;
+    background: rgb(229 83 75 / .2);
+    color: var(--danger);
+    font-weight: 600;
+    font-size: 11px;
+  }
+
+  .agent-ctlbar__tab {
+    width: 64px;
+    height: 6px;
+    border-radius: 0 0 4px 4px;
+    background: var(--red);
+    opacity: 0;
+    transform: translateY(-6px);
+    transition: opacity var(--dur-panel) var(--ease-ui), transform var(--dur-panel) var(--ease-ui);
+  }
+
+  .agent-ctlbar[data-state="hidden"] .agent-ctlbar__full {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+
+  .agent-ctlbar[data-state="full"] .agent-ctlbar__full {
+    transform: translateY(0);
+    opacity: 1;
+  }
+
+  .agent-ctlbar[data-state="folded"] .agent-ctlbar__full {
+    transform: translateY(-100%);
+    opacity: 0;
+    position: absolute;
+  }
+
+  .agent-ctlbar[data-state="folded"] .agent-ctlbar__tab {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  .agent-mock-desktop {
+    position: relative;
+    height: 100%;
+    padding: 28px 18px 42px;
+    display: grid;
+    place-items: center;
+  }
+
+  .agent-mock-win {
+    width: 100%;
+    max-width: 360px;
+    border: 1px solid var(--hair-2);
+    border-radius: var(--r-3);
+    background: rgb(12 12 12 / .9);
+    box-shadow: var(--shadow-pop);
+    overflow: hidden;
+  }
+
+  .agent-mock-win__bar {
+    padding: 8px 12px;
+    background: var(--chrome);
+    border-bottom: 1px solid var(--hair-1);
+    font-size: 11px;
+    color: var(--dim);
+  }
+
+  .agent-mock-win__body {
+    padding: 12px;
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--term-fg);
+  }
+
+  .agent-mock-line.is-mod {
+    color: var(--sky);
+  }
+
+  .agent-mock-line.is-new {
+    color: var(--amber-text);
+  }
+
+  .agent-mock-taskbar {
+    position: absolute;
+    inset: auto 0 0 0;
+    height: 28px;
+    padding-inline: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: rgb(27 28 32 / .85);
+    border-top: 1px solid var(--hair-1);
+  }
+
+  .agent-mock-pill {
+    width: 48px;
+    height: 4px;
+    border-radius: var(--r-pill);
+    background: var(--hair-3);
+  }
+
+  .agent-mock-clock {
+    font-size: 11px;
+    color: var(--dim);
+  }
+
+  /* Stream lanes --------------------------------------------------------------------------- */
+  .agent-lanes {
+    margin-top: var(--space-4);
+    padding: var(--space-4) var(--space-5);
+    border: 1px solid var(--hair-1);
+    display: grid;
+    gap: 10px;
+  }
+
+  .agent-lanes__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--hair-1);
+    font-size: 12px;
+  }
+
+  .agent-lanes__ep {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+  }
+
+  .agent-lanes__ep--local {
+    color: var(--link);
+  }
+
+  .agent-lanes__ep--remote {
+    color: var(--sky);
+  }
+
+  .agent-lanes__proto {
+    color: var(--dim);
+    font-size: 11px;
+  }
+
+  .agent-lane {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 6px;
+    align-items: center;
+  }
+
+  @media (width >= 768px) {
+    .agent-lane {
+      grid-template-columns: 185px 1fr;
+      gap: var(--space-4);
+    }
+  }
+
+  @media (width < 1024px) {
+    .agent-lanes .agent-lane,
+    .agent-lanes__head {
+      display: none;
+    }
+  }
+
+  .agent-lane__label {
+    font-size: 12px;
+    color: var(--dim);
+    white-space: nowrap;
+  }
+
+  .agent-lane--out .agent-lane__label {
+    color: var(--out-stdout);
+  }
+
+  .agent-lane--err .agent-lane__label {
+    color: var(--out-stderr);
+  }
+
+  .agent-lane--exit .agent-lane__label {
+    color: var(--exit-ok);
+  }
+
+  .agent-lane--file .agent-lane__label {
+    color: var(--dim);
+  }
+
+  .agent-lane--file:has(.is-pulsing) .agent-lane__label {
+    color: var(--sky);
+  }
+
+  .agent-lane__track {
+    position: relative;
+    height: 24px;
+    border-radius: var(--r-pill);
+    background: rgb(255 255 255 / .03);
+    border: 1px solid var(--hair-1);
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    padding-inline: 10px;
+  }
+
+  .agent-lane__track--file {
+    border-style: dashed;
+    transition: border-color var(--dur-state) var(--ease-ui), background-color var(--dur-state) var(--ease-ui);
+  }
+
+  .agent-lane__track--file.is-pulsing {
+    border-style: solid;
+    border-color: var(--sky);
+    background: rgb(125 184 255 / .12);
+  }
+
+  .agent-lane__static {
+    font-size: 11px;
+    color: var(--dim);
+    opacity: .78;
+    transition: opacity var(--dur-hover) var(--ease-ui);
+  }
+
+  .agent-lanes[data-playing="true"] .agent-lane__static {
+    opacity: 0;
+  }
+
+  .agent-lane__static--ok {
+    color: var(--exit-ok);
+  }
+
+  .agent-lane__track :global(.agent-token) {
+    position: absolute;
+    left: 8px;
+    top: 2px;
+    height: 18px;
+    padding-inline: 8px;
+    border-radius: var(--r-pill);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 18px;
+    white-space: nowrap;
+    transform: translateX(var(--tx, 100%));
+    will-change: transform, opacity;
+  }
+
+  .agent-lane__track :global(.agent-token--out) {
+    background: rgb(204 204 204 / .16);
+    color: var(--term-fg);
+    border: 1px solid rgb(204 204 204 / .35);
+  }
+
+  .agent-lane__track :global(.agent-token--err) {
+    background: rgb(210 153 34 / .18);
+    color: var(--out-stderr);
+    border: 1px solid rgb(210 153 34 / .4);
+  }
+
+  .agent-lane__track :global(.agent-token--exit) {
+    background: rgb(63 185 80 / .18);
+    color: var(--exit-ok);
+    border: 1px solid rgb(63 185 80 / .45);
+  }
+
+  .agent-lane__track :global(.agent-token--exit.is-err) {
+    background: rgb(229 83 75 / .18);
+    color: var(--exit-err);
+    border-color: rgb(229 83 75 / .45);
+  }
+
+  .agent-lanes__foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    padding-top: 6px;
+  }
+
+  .agent-replay-note {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: var(--space-3);
+  }
+
+  /* Three point cards ---------------------------------------------------------------------- */
+  .agent-points {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: var(--grid-gap);
+    margin-top: var(--space-7);
+  }
+
+  @media (width >= 1024px) {
+    .agent-points {
+      grid-template-columns: repeat(3, 1fr);
+    }
+  }
+
+  .agent-point {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+  }
+
+  .agent-point__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+  }
+
+  .agent-point__body {
+    color: var(--dim);
+  }
+
+  /* Exit-code explorer --------------------------------------------------------------------- */
+  .agent-explorer {
+    margin-top: var(--space-7);
+    padding: clamp(20px, 2vw, 28px);
+    border: 1px solid var(--hair-1);
+    display: grid;
+    gap: var(--space-5);
+  }
+
+  .agent-exp__head {
+    display: grid;
+    gap: var(--space-3);
+  }
+
+  .agent-exp__title-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-3);
+  }
+
+  .agent-exp__badge10 {
+    height: 24px;
+    font-size: 11px;
+    color: var(--amber-text);
+    border-color: rgb(210 153 34 / .4);
+  }
+
+  .agent-exp__bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+  }
+
+  .agent-exp__grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: var(--grid-gap);
+    align-items: start;
+  }
+
+  @media (width >= 1024px) {
+    .agent-exp__grid {
+      grid-template-columns: 7fr 5fr;
+    }
+  }
+
+  .agent-exp__win {
+    min-height: 186px;
+  }
+
+  .agent-exp__term {
+    min-height: 150px;
+    gap: 6px;
+  }
+
+  .agent-exp__side {
+    display: grid;
+    gap: var(--space-3);
+    align-content: start;
+  }
+
+  .agent-exp__popup-box {
+    display: grid;
+    gap: var(--space-2);
+    justify-items: start;
+    transition: opacity var(--dur-state) var(--ease-ui);
+  }
+
+  .agent-explorer:not([data-case="0"]) .agent-exp__popup-box,
+  .agent-explorer:not([data-case="0"]) .agent-exp__side {
+    display: none;
+  }
+
+  .agent-explorer:not([data-case="0"]) .agent-exp__grid {
+    grid-template-columns: 1fr;
+  }
+
+  .agent-exp__popup-box :global([data-consent]) {
+    border-color: var(--hair-2);
+    opacity: .68;
+    transition: border-color var(--dur-state) var(--ease-ui), box-shadow var(--dur-state) var(--ease-ui), opacity var(--dur-state) var(--ease-ui);
+  }
+
+  .agent-exp__popup-box :global([data-consent][data-active]) {
+    opacity: 1;
+    border-color: rgb(210 153 34 / .65);
+    box-shadow: 0 0 0 1px rgb(210 153 34 / .25), var(--shadow-pop);
+  }
+
+  .agent-exp__popup-box :global([data-consent]:not([data-active]) button) {
+    cursor: default;
+    opacity: .72;
+  }
+
+  .agent-exp__status {
+    min-height: 1.5em;
+    color: var(--text);
+  }
+
+  /* Install card & Command reference ------------------------------------------------------- */
+  .agent-bottom {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: var(--grid-gap);
+    margin-top: var(--space-7);
+    align-items: start;
+  }
+
+  @media (width >= 1024px) {
+    .agent-bottom {
+      grid-template-columns: 5fr 7fr;
+    }
+  }
+
+  .agent-install {
+    display: grid;
+    gap: var(--space-3);
+  }
+
+  .agent-install__head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    flex-wrap: wrap;
+  }
+
+  .agent-install__head .h3 {
+    margin-right: auto;
+  }
+
+  .agent-install__steps {
+    padding-left: 1.3em;
+    display: grid;
+    gap: 8px;
+    color: var(--text);
+    font-size: var(--fs-small);
+    line-height: var(--lh-small);
+  }
+
+  .agent-install__note,
+  .agent-install__scope {
+    padding-top: var(--space-2);
+    border-top: 1px solid var(--hair-1);
+  }
+
+  .agent-ref__summary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1) var(--space-3);
+    list-style: none;
+  }
+
+  .agent-ref__summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .agent-ref__sub {
+    margin-left: auto;
+    font-size: 12px;
+    color: var(--dim);
+    white-space: nowrap;
+  }
+
+  .agent-ref__chev {
+    width: 10px;
+    height: 10px;
+    border-right: 1.6px solid var(--dim);
+    border-bottom: 1.6px solid var(--dim);
+    transform: rotate(45deg);
+    transition: transform var(--dur-hover) var(--ease-ui);
+    margin-right: 4px;
+  }
+
+  .agent-ref[open] .agent-ref__chev {
+    transform: rotate(225deg);
+  }
+
+  .agent-ref__body {
+    margin-top: var(--space-4);
+    padding-top: var(--space-4);
+    border-top: 1px solid var(--hair-1);
+    display: grid;
+    gap: var(--space-4);
+  }
+
+  .agent-ref__desc {
+    font-size: var(--fs-small);
+    color: var(--dim);
+  }
+
+  .agent-ref__syn {
+    padding: 10px 12px;
+    border-radius: var(--r-3);
+    background: var(--term-bg);
+    border: 1px solid var(--hair-1);
+    font-size: var(--fs-code);
+    color: var(--text);
+    overflow-x: auto;
+  }
+
+  .agent-ref__dl {
+    display: grid;
+    gap: 8px;
+  }
+
+  .agent-ref__row {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 2px 16px;
+    padding-block: 4px;
+    border-bottom: 1px solid var(--hair-1);
+    font-size: var(--fs-small);
+  }
+
+  @media (width >= 768px) {
+    .agent-ref__row {
+      grid-template-columns: minmax(190px, 42%) 1fr;
+    }
+  }
+
+  .agent-ref__row dt {
+    color: var(--sky);
+    font-size: var(--fs-code);
+    overflow-wrap: anywhere;
+  }
+
+  .agent-ref__row dd {
+    color: var(--dim);
+  }
+
+  .agent-ref__cols {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: var(--space-4);
+  }
+
+  @media (width >= 768px) {
+    .agent-ref__cols {
+      grid-template-columns: 1fr 1fr;
+    }
+  }
+
+  .agent-ref__dl--compact .agent-ref__row {
+    grid-template-columns: minmax(48px, auto) 1fr;
+  }
+
+  .agent-ref__dl--stack .agent-ref__row {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+
+  .agent-ref__subh {
+    font-size: var(--fs-small);
+    font-weight: 600;
+    color: var(--text);
+    margin-bottom: 6px;
+  }
+
+  .agent-ref__notes {
+    padding-left: 1.25em;
+    display: grid;
+    gap: 6px;
+  }
+</style>

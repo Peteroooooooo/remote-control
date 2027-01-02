@@ -1,0 +1,1308 @@
+---
+import type { Lang } from '../../lib/i18n.ts';
+import { fill, rich } from '../../lib/i18n.ts';
+import type { Releases } from '../../lib/release.ts';
+import SectionHead from '../../components/SectionHead.astro';
+import Tag from '../../components/Tag.astro';
+import SourceChip from '../../components/SourceChip.astro';
+import Keycap from '../../components/Keycap.astro';
+import Icon from '../../components/Icon.astro';
+import { copy } from './copy.ts';
+
+interface Props {
+  lang: Lang;
+  release: Releases;
+}
+
+const { lang } = Astro.props;
+const c = copy[lang];
+
+const resValues = ['auto', 'native', '1440p', '1080p', '720p'] as const;
+const fpsValues = ['auto', '30', '60', '120', '144'] as const;
+const rateValues = ['auto', '5M', '10M', '20M', '40M', '80M'] as const;
+const textValues = ['standard', 'sharp'] as const;
+const routeValues = ['auto', 'relay'] as const;
+
+const ssrFoot = fill(c.menu.foot, {
+  w: 2560,
+  h: 1440,
+  fps: 60,
+  mbps: `20${c.illustrativeRes}`,
+});
+const ssrStrip = fill(c.strip, { fps: 60 });
+const cardIcons = ['clipboard', 'monitors', 'lock', 'info'] as const;
+---
+
+<section id="desktop" class="section desktop" aria-labelledby="desktop-h">
+  <div class="container">
+    <SectionHead id="desktop" label={c.label} title={c.title} lead={c.lead} />
+
+    <!-- Row A: Picture menu replica (cols 1-6) | Auto fps & motion strip (cols 7-12) -->
+    <div class="desk-row desk-row--a" data-reveal-group>
+      <div class="win desk-menu spill spill--remote" data-reveal>
+        <div class="win__bar">
+          <span class="win__title">{c.menu.saved}</span>
+          <Tag kind="illustration" lang={lang} class="desk-bar-tag" />
+        </div>
+        <div class="win__body desk-menu__body">
+          <div class="pm-row" role="radiogroup" aria-label={c.menu.rows.res} data-menu-group="res">
+            <span class="pm-label">{c.menu.rows.res}</span>
+            <div class="pm-chips-wrap">
+              <div class="pm-chips" data-lenis-prevent>
+                {c.menu.res.map((label, i) => (
+                  <button
+                    type="button"
+                    role="radio"
+                    class="chip pm-chip"
+                    data-value={resValues[i]}
+                    aria-checked={i === 0 ? 'true' : 'false'}
+                    tabindex={i === 0 ? 0 : -1}
+                  >{label}</button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div class="pm-row" role="radiogroup" aria-label={c.menu.rows.fps} data-menu-group="fps">
+            <span class="pm-label">{c.menu.rows.fps}</span>
+            <div class="pm-chips-wrap">
+              <div class="pm-chips" data-lenis-prevent>
+                {c.menu.fps.map((label, i) => (
+                  <button
+                    type="button"
+                    role="radio"
+                    class="chip pm-chip"
+                    data-value={fpsValues[i]}
+                    aria-checked={i === 0 ? 'true' : 'false'}
+                    tabindex={i === 0 ? 0 : -1}
+                  >{label}</button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div class="pm-row" role="radiogroup" aria-label={c.menu.rows.rate} data-menu-group="rate">
+            <span class="pm-label">{c.menu.rows.rate}</span>
+            <div class="pm-chips-wrap">
+              <div class="pm-chips" data-lenis-prevent>
+                {c.menu.rate.map((label, i) => (
+                  <button
+                    type="button"
+                    role="radio"
+                    class="chip pm-chip"
+                    data-value={rateValues[i]}
+                    aria-checked={i === 0 ? 'true' : 'false'}
+                    tabindex={i === 0 ? 0 : -1}
+                  >{label}</button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div class="pm-row" role="radiogroup" aria-label={c.menu.rows.text} data-menu-group="text">
+            <span class="pm-label">{c.menu.rows.text}</span>
+            <div class="pm-chips-wrap">
+              <div class="pm-chips" data-lenis-prevent>
+                {c.menu.text.map((label, i) => (
+                  <button
+                    type="button"
+                    role="radio"
+                    class="chip pm-chip"
+                    data-value={textValues[i]}
+                    aria-checked={i === 0 ? 'true' : 'false'}
+                    tabindex={i === 0 ? 0 : -1}
+                  >{label}</button>
+                ))}
+              </div>
+              <span class="pm-note">{c.menu.textNote}</span>
+            </div>
+          </div>
+
+          <div class="pm-row pm-row--disabled" role="radiogroup" aria-label={c.menu.rows.route} aria-disabled="true" data-menu-group="route">
+            <span class="pm-label">{c.menu.rows.route}</span>
+            <div class="pm-chips-wrap">
+              <div class="pm-chips" data-lenis-prevent>
+                {c.menu.route.map((label, i) => (
+                  <button
+                    type="button"
+                    role="radio"
+                    class="chip pm-chip"
+                    data-value={routeValues[i]}
+                    aria-checked={i === 0 ? 'true' : 'false'}
+                    disabled
+                  >{label}</button>
+                ))}
+              </div>
+              <span class="pm-note">{c.menu.routeNote}</span>
+            </div>
+          </div>
+
+          <div class="pm-foot">
+            <span class="mono pm-foot__text" data-menu-foot>{ssrFoot}</span>
+            <Tag kind="illustrative" lang={lang} />
+          </div>
+        </div>
+      </div>
+
+      <div class="desk-auto" data-reveal>
+        <h3 class="h3">{c.autoTitle}</h3>
+        <p class="prose desk-auto__body">{c.autoBody}</p>
+
+        <div class="probe-box">
+          <p class="probe-line mono" data-probe-text hidden>{c.probePending}</p>
+          <p class="small">{c.probeNote}</p>
+        </div>
+
+        <div class="strip-panel panel">
+          <canvas class="strip-canvas" data-strip-canvas aria-hidden="true"></canvas>
+          <div class="strip-ruler" data-strip-ruler hidden>
+            <div class="strip-ruler__ticks" aria-hidden="true">
+              {Array.from({ length: 12 }).map(() => <span class="strip-ruler__tick" />)}
+            </div>
+            <span class="mono strip-ruler__label" data-strip-ruler-label>60 fps</span>
+          </div>
+          <div class="strip-meta">
+            <p class="small" data-strip-note>{ssrStrip}</p>
+            <p class="small strip-over" data-strip-over hidden></p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Row B: Five-step pipeline -->
+    <div class="desk-row desk-row--b">
+      <div class="pipe-head" data-reveal>
+        <h3 class="h3">{c.pipelineTitle}</h3>
+      </div>
+      <div class="pipe" data-pipeline data-reveal-group>
+        <div class="pipe__rail" aria-hidden="true">
+          <div class="pipe__dot" data-pipe-dot></div>
+        </div>
+        <ol class="pipe__list" role="list">
+          {c.pipeline.map((step) => (
+            <li class="card pipe__card" data-pipe-node data-reveal>
+              <div class="pipe__top">
+                <span class="mono pipe__num">{step.n}</span>
+                <SourceChip file={step.file} lang={lang} />
+              </div>
+              <h4 class="pipe__title">{step.title}</h4>
+              <p class="small pipe__body">{step.body}</p>
+              {'link' in step && step.link && (
+                <a class="pipe__link small" href={step.link}>
+                  {c.pipelineLink}
+                  <Icon name="arrow-right" size={14} />
+                </a>
+              )}
+            </li>
+          ))}
+        </ol>
+      </div>
+      <div class="pipe-footnotes" data-reveal>
+        <p class="small pipe-foot">{c.footPresent}</p>
+        <p class="small pipe-foot">
+          <span>{c.footGpu}</span>
+          <SourceChip file="apps/remote-control/src/pipeline.rs" lang={lang} class="pipe-foot__chip" />
+        </p>
+      </div>
+    </div>
+
+    <!-- Row C: Chroma loupe (cols 1-7) | text (cols 8-12) -->
+    <div class="desk-row desk-row--c" data-reveal-group>
+      <div class="panel loupe-panel spill" data-loupe data-reveal>
+        <div class="loupe-bar">
+          <span class="mono loupe-tag">{c.loupeLeft}</span>
+          <Tag kind="illustrative" lang={lang} />
+          <span class="mono loupe-tag loupe-tag--sky">{c.loupeRight}</span>
+        </div>
+        <div class="loupe-stage" data-loupe-stage>
+          <canvas class="loupe-canvas" data-loupe-canvas width="512" height="256"></canvas>
+          <div
+            class="loupe-divider"
+            data-loupe-divider
+            role="slider"
+            tabindex="0"
+            aria-label={c.loupeSlider}
+            aria-valuemin={5}
+            aria-valuemax={95}
+            aria-valuenow={50}
+          >
+            <span class="loupe-handle" aria-hidden="true">↔</span>
+          </div>
+          <div class="loupe-lens" data-loupe-lens hidden aria-hidden="true">
+            <canvas class="loupe-lens__canvas" data-loupe-lens-canvas width="160" height="160"></canvas>
+          </div>
+        </div>
+        <p class="small loupe-hint">{c.loupeHint}</p>
+      </div>
+
+      <div class="loupe-copy" data-reveal>
+        <h3 class="h3">{c.loupeTitle}</h3>
+        <p class="prose">{c.loupeBody}</p>
+        <p class="small loupe-note">{c.loupeNote}</p>
+      </div>
+    </div>
+
+    <!-- Row D: Four feature cards -->
+    <div class="desk-row desk-row--d" data-reveal-group>
+      {c.cards.map((card, i) => (
+        <article class="card desk-card" data-reveal>
+          <div class="desk-card__head">
+            <span class="desk-card__icon"><Icon name={cardIcons[i]} size={18} /></span>
+            <SourceChip file={card.file} lang={lang} />
+          </div>
+          <h3 class="desk-card__title">{card.title}</h3>
+          <p class="small desk-card__body">{card.body}</p>
+        </article>
+      ))}
+    </div>
+
+    <!-- Row E: Shortcuts (cols 1-7) | Audio (cols 8-12) -->
+    <div class="desk-row desk-row--e" data-reveal-group>
+      <div class="card sc-card" tabindex="0" data-shortcuts-card data-reveal>
+        <div class="sc-card__head">
+          <div class="sc-card__title-row">
+            <Icon name="keyboard" size={18} />
+            <h3 class="h3">{c.shortcutsTitle}</h3>
+          </div>
+          <SourceChip file="apps/remote-control/src/window.rs" lang={lang} />
+        </div>
+        <p class="small sc-card__hint">{c.shortcutsHint}</p>
+        <ul class="sc-list" role="list">
+          {c.shortcuts.map((item, idx) => (
+            <li class="sc-row" data-shortcut-idx={idx}>
+              <Keycap keys={[...item.keys]} />
+              <span class="small sc__body">{item.body}</span>
+            </li>
+          ))}
+        </ul>
+        <p class="small sc-card__note">{c.shortcutsNote}</p>
+      </div>
+
+      <div class="card audio-card" data-reveal>
+        <div class="audio-card__head">
+          <div class="audio-card__title-row">
+            <Icon name="waveform" size={18} />
+            <h3 class="h3">{c.audioTitle}</h3>
+          </div>
+          <SourceChip file="apps/remote-control/src/audio/codec.rs" lang={lang} />
+        </div>
+        <p class="small audio-card__body">{c.audioBody}</p>
+        <div class="audio-chips">
+          {c.audioChips.map((chip) => <span class="chip audio-spec">{chip}</span>)}
+        </div>
+
+        <div class="audio-menu" aria-label={c.audioTitle}>
+          <div class="audio-menu__head">
+            <Tag kind="illustration" lang={lang} />
+            <SourceChip file="apps/remote-control/src/toolbar.rs" lang={lang} />
+          </div>
+          <label class="am-slider">
+            <span class="am-label">{c.audioMenu.volume}</span>
+            <input type="range" min="0" max="100" value="80" class="am-range" data-audio-range aria-label={c.audioMenu.volume} />
+            <span class="mono am-val" data-audio-val>80%</span>
+          </label>
+          <label class="am-slider">
+            <span class="am-label">{c.audioMenu.host}</span>
+            <input type="range" min="0" max="100" value="100" class="am-range" data-audio-range aria-label={c.audioMenu.host} />
+            <span class="mono am-val" data-audio-val>100%</span>
+          </label>
+          <div class="am-row" role="radiogroup" aria-label={c.audioMenu.quality} data-audio-group>
+            <span class="am-label">{c.audioMenu.quality}</span>
+            <div class="am-chips">
+              {c.audioMenu.qualityOpts.map((opt, i) => (
+                <button
+                  type="button"
+                  role="radio"
+                  class="chip am-chip"
+                  aria-checked={i === 0 ? 'true' : 'false'}
+                  tabindex={i === 0 ? 0 : -1}
+                >{opt}</button>
+              ))}
+            </div>
+          </div>
+          <div class="am-row" role="radiogroup" aria-label={c.audioMenu.channels} data-audio-group>
+            <span class="am-label">{c.audioMenu.channels}</span>
+            <div class="am-chips">
+              {c.audioMenu.channelOpts.map((opt, i) => (
+                <button
+                  type="button"
+                  role="radio"
+                  class="chip am-chip"
+                  aria-checked={i === 0 ? 'true' : 'false'}
+                  tabindex={i === 0 ? 0 : -1}
+                >{opt}</button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <p class="small audio-card__note">{c.audioNote}</p>
+      </div>
+    </div>
+
+    <!-- Row F: Virtual displays (cols 1-6 text | cols 7-12 static display-menu replica) -->
+    <div class="desk-row desk-row--f" data-reveal-group>
+      <div class="vd-copy" data-reveal>
+        <h3 class="h3">{c.vdTitle}</h3>
+        <p class="prose vd-copy__body">{c.vdBody}</p>
+        <ul class="vd-kinds" role="list">
+          {c.vdKinds.map((kind) => (
+            <li class="vd-kind">
+              <span class="vd-pill">{kind.tag}</span>
+              <span class="small vd-kind__body" set:html={rich(kind.body)} />
+            </li>
+          ))}
+        </ul>
+        <div class="vd-chips">
+          {c.vdChips.map((chip) => <span class="chip vd-spec">{chip}</span>)}
+        </div>
+        <p class="small vd-driver">
+          <span>{c.vdDriver}</span>
+          <SourceChip file="apps/remote-control/src/vdisplay.rs" lang={lang} class="vd-driver__chip" />
+        </p>
+      </div>
+
+      <div class="vd-replica-wrap" data-reveal>
+        <div class="win vd-menu spill">
+          <div class="win__bar">
+            <span class="win__title">{c.vdMenu.title}</span>
+            <Tag kind="illustration" lang={lang} class="desk-bar-tag" />
+          </div>
+          <div class="win__body vd-menu__body">
+            <ul class="vd-menu__list" role="list">
+              {c.vdMenu.rows.map((row, idx) => (
+                <li class:list={['vd-menu__row', idx === 0 && 'is-selected']}>
+                  <span class="vd-menu__name-wrap">
+                    <span class="vd-menu__dot" aria-hidden="true"></span>
+                    <span class="vd-menu__name">{row.name}</span>
+                    {'tag' in row && row.tag && <span class="vd-menu__tag">{row.tag}</span>}
+                  </span>
+                  <span class="mono vd-menu__spec">{row.spec}</span>
+                </li>
+              ))}
+            </ul>
+            <div class="vd-menu__sep" aria-hidden="true"></div>
+            <div class="vd-menu__add" aria-hidden="true">
+              <Icon name="plus" size={15} />
+              <span>{c.vdMenu.add}</span>
+            </div>
+            <p class="mono vd-menu__hint">{c.vdMenu.hint}</p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="visually-hidden" aria-live="polite" data-desktop-live></div>
+  </div>
+</section>
+
+<script>
+  import './desktop.ts';
+</script>
+
+<style>
+  .desktop .container {
+    display: grid;
+    gap: var(--space-8);
+  }
+
+  .desk-row {
+    display: grid;
+    gap: var(--space-5);
+  }
+
+  /* Row A ------------------------------------------------------------------------------------ */
+  .desk-bar-tag {
+    margin-right: 4px;
+  }
+
+  .desk-menu__body {
+    padding: 12px 14px 14px;
+    background: var(--chrome);
+    display: grid;
+    gap: 6px;
+    overflow: hidden;
+  }
+
+  .pm-row {
+    display: grid;
+    grid-template-columns: 76px minmax(0, 1fr);
+    align-items: start;
+    gap: 10px;
+    padding-block: 4px;
+    min-width: 0;
+  }
+
+  .pm-label {
+    font-size: 13px;
+    line-height: 28px;
+    color: var(--dim);
+    white-space: nowrap;
+  }
+
+  .pm-chips-wrap {
+    position: relative;
+    min-width: 0;
+    display: grid;
+    gap: 4px;
+  }
+
+  .pm-chips {
+    display: flex;
+    gap: 6px;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-bottom: 2px;
+    mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 14px), transparent 100%);
+  }
+
+  @media (width >= 480px) {
+    .pm-chips {
+      mask-image: none;
+    }
+  }
+
+  .pm-chips::-webkit-scrollbar {
+    display: none;
+  }
+
+  .pm-chip {
+    height: 28px;
+    padding-inline: 11px;
+    font-size: 13px;
+    flex: none;
+  }
+
+  .pm-chip[aria-checked="true"] {
+    background: rgb(59 127 224 / .2);
+    border-color: rgb(59 127 224 / .55);
+    color: #d6e6ff;
+  }
+
+  .pm-row--disabled .pm-chip {
+    opacity: .5;
+  }
+
+  .pm-note {
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--dim);
+  }
+
+  .pm-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 6px;
+    padding-top: 10px;
+    border-top: 1px solid var(--hair-1);
+    font-size: 12px;
+    color: var(--dim);
+  }
+
+  .pm-foot__text {
+    color: var(--text);
+    min-width: 0;
+  }
+
+  .desk-auto {
+    display: grid;
+    align-content: start;
+    gap: var(--space-4);
+  }
+
+  .probe-box {
+    display: grid;
+    gap: 4px;
+    padding: 12px 14px;
+    border: 1px solid var(--hair-2);
+    border-radius: var(--r-3);
+    background: var(--layer);
+  }
+
+  .probe-line {
+    font-size: var(--fs-small);
+    color: var(--sky);
+  }
+
+  .strip-panel {
+    padding: 14px;
+    display: grid;
+    gap: 10px;
+    border: 1px solid var(--hair-2);
+  }
+
+  .strip-canvas {
+    width: 100%;
+    height: 56px;
+    border-radius: var(--r-2);
+    background: var(--term-bg);
+    border: 1px solid var(--hair-1);
+  }
+
+  .strip-ruler {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    height: 56px;
+    padding-inline: 12px;
+    border-radius: var(--r-2);
+    background: var(--term-bg);
+    border: 1px solid var(--hair-1);
+  }
+
+  .strip-ruler__ticks {
+    flex: 1;
+    display: grid;
+    grid-template-columns: repeat(12, 1fr);
+    align-items: center;
+    gap: 4px;
+  }
+
+  .strip-ruler__tick {
+    height: 14px;
+    border-left: 1px solid var(--sky);
+    opacity: .65;
+  }
+
+  .strip-ruler__label {
+    font-size: 12px;
+    color: var(--sky);
+  }
+
+  .strip-meta {
+    display: grid;
+    gap: 4px;
+  }
+
+  .strip-over {
+    color: var(--amber-text);
+  }
+
+  /* Row B: Pipeline -------------------------------------------------------------------------- */
+  .desk-row--b {
+    gap: var(--space-4);
+  }
+
+  .pipe {
+    position: relative;
+  }
+
+  .pipe__rail {
+    position: absolute;
+    left: 11px;
+    top: 20px;
+    bottom: 20px;
+    width: 1px;
+    background: rgb(125 184 255 / .35);
+    pointer-events: none;
+  }
+
+  .pipe__dot {
+    position: absolute;
+    left: -3px;
+    top: calc(var(--p, 0) * 100%);
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--sky);
+    box-shadow: 0 0 10px rgb(125 184 255 / .8);
+    transform: translateY(-50%);
+  }
+
+  .pipe__list {
+    display: grid;
+    gap: var(--space-3);
+    padding-left: 28px;
+  }
+
+  .pipe__card {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+    min-width: 0;
+    gap: 8px;
+    padding: 14px;
+    transition: border-color var(--dur-state) var(--ease-ui);
+  }
+
+  .pipe__card.is-lit {
+    border-color: var(--hair-3);
+  }
+
+  .pipe__top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .pipe__top :global(.src-chip) {
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  .pipe__num {
+    font-size: 12px;
+    color: var(--sky);
+  }
+
+  .pipe__title {
+    font-size: 1rem;
+    font-weight: 650;
+    color: var(--text);
+  }
+
+  .pipe__body {
+    color: var(--dim);
+    overflow-wrap: anywhere;
+  }
+
+  .pipe__link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--link);
+    margin-top: 2px;
+  }
+
+  .pipe-footnotes {
+    display: grid;
+    gap: var(--space-2);
+  }
+
+  .pipe-foot {
+    display: block;
+    max-width: var(--measure);
+  }
+
+  .pipe-foot :global(.pipe-foot__chip) {
+    margin-inline-start: 6px;
+  }
+
+  .pipe-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-4);
+  }
+
+  /* Row C: Chroma loupe ---------------------------------------------------------------------- */
+  .loupe-panel {
+    padding: 14px;
+    display: grid;
+    gap: 10px;
+    border: 1px solid var(--hair-2);
+  }
+
+  .loupe-bar {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .loupe-tag {
+    font-size: 12px;
+    color: var(--dim);
+  }
+
+  .loupe-tag--sky {
+    color: var(--sky);
+    text-align: right;
+  }
+
+  .loupe-stage {
+    position: relative;
+    aspect-ratio: 2 / 1;
+    width: 100%;
+    overflow: hidden;
+    border-radius: var(--r-3);
+    border: 1px solid var(--hair-2);
+    background: var(--term-bg);
+    touch-action: pan-y;
+    cursor: ew-resize;
+  }
+
+  .loupe-canvas {
+    width: 100%;
+    height: 100%;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+  }
+
+  .loupe-divider {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    width: 2px;
+    transform: translateX(-50%);
+    background: var(--sky);
+    cursor: ew-resize;
+  }
+
+  .loupe-divider:focus-visible {
+    outline: 2px solid #fff;
+    outline-offset: 2px;
+  }
+
+  .loupe-handle {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background: var(--chrome);
+    border: 1px solid var(--sky);
+    color: var(--sky);
+    font-size: 12px;
+    line-height: 1;
+    box-shadow: var(--shadow-pop);
+  }
+
+  .loupe-lens {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 160px;
+    height: 160px;
+    margin: -80px 0 0 -80px;
+    border-radius: 50%;
+    border: 2px solid var(--sky);
+    box-shadow: var(--shadow-pop);
+    overflow: hidden;
+    pointer-events: none;
+    background: var(--term-bg);
+  }
+
+  .loupe-lens__canvas {
+    width: 160px;
+    height: 160px;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+  }
+
+  .loupe-hint {
+    color: var(--dim);
+  }
+
+  .loupe-copy {
+    display: grid;
+    align-content: center;
+    gap: var(--space-4);
+  }
+
+  .loupe-note {
+    color: var(--dim);
+    padding-left: 12px;
+    border-left: 2px solid var(--hair-2);
+  }
+
+  /* Row D: Feature cards --------------------------------------------------------------------- */
+  .desk-card {
+    display: grid;
+    align-content: start;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .desk-card__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .desk-card__icon {
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    border-radius: var(--r-2);
+    background: var(--accent-bg);
+    color: var(--sky);
+  }
+
+  .desk-card__title {
+    font-size: 1.0625rem;
+    font-weight: 650;
+    color: var(--text);
+  }
+
+  /* Row E: Shortcuts & Audio ----------------------------------------------------------------- */
+  .sc-card {
+    display: grid;
+    align-content: start;
+    gap: var(--space-4);
+  }
+
+  .sc-card:focus-visible {
+    border-color: var(--sky);
+  }
+
+  .sc-card__head,
+  .audio-card__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .sc-card__title-row,
+  .audio-card__title-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--sky);
+  }
+
+  .sc-list {
+    display: grid;
+    gap: 8px;
+  }
+
+  .sc-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
+    padding: 10px 12px;
+    border-radius: var(--r-3);
+    border: 1px solid var(--hair-1);
+    background: rgb(11 12 15 / .35);
+    transition: border-color var(--dur-state) var(--ease-ui), background-color var(--dur-state) var(--ease-ui);
+  }
+
+  .sc-row :global(.kbd-combo) {
+    flex: none;
+  }
+
+  .sc__body {
+    flex: 1 1 12rem;
+    text-align: left;
+  }
+
+  @media (width >= 540px) {
+    .sc__body {
+      text-align: right;
+    }
+  }
+
+  .sc-row.is-active {
+    border-color: var(--sky);
+    background: rgb(125 184 255 / .12);
+  }
+
+  .audio-card {
+    display: grid;
+    align-content: start;
+    gap: var(--space-3);
+  }
+
+  .audio-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .audio-spec {
+    cursor: default;
+    height: 28px;
+    font-size: 12px;
+  }
+
+  .audio-menu {
+    display: grid;
+    gap: 8px;
+    padding: 12px 14px;
+    border-radius: var(--r-3);
+    border: 1px solid var(--hair-2);
+    background: var(--chrome);
+  }
+
+  .audio-menu__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 2px;
+  }
+
+  .am-slider {
+    display: grid;
+    grid-template-columns: 96px minmax(0, 1fr) 40px;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .am-label {
+    font-size: 13px;
+    color: var(--dim);
+    white-space: nowrap;
+  }
+
+  .am-range {
+    width: 100%;
+    height: 4px;
+    appearance: none;
+    background: linear-gradient(to right, var(--accent) 0%, var(--accent) var(--val, 80%), var(--hair-2) var(--val, 80%), var(--hair-2) 100%);
+    border-radius: var(--r-pill);
+    outline: none;
+    cursor: pointer;
+  }
+
+  .am-range::-webkit-slider-thumb {
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--text);
+    border: 2px solid var(--accent);
+  }
+
+  .am-range::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--text);
+    border: 2px solid var(--accent);
+  }
+
+  .am-range:focus-visible {
+    outline: 2px solid var(--sky);
+    outline-offset: 4px;
+  }
+
+  .am-val {
+    text-align: right;
+    font-size: 12px;
+    color: var(--text);
+  }
+
+  .am-row {
+    display: grid;
+    grid-template-columns: 96px minmax(0, 1fr);
+    align-items: center;
+    gap: 10px;
+  }
+
+  .am-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .am-chip {
+    height: 26px;
+    padding-inline: 10px;
+    font-size: 12px;
+  }
+
+  .am-chip[aria-checked="true"] {
+    background: rgb(59 127 224 / .2);
+    border-color: rgb(59 127 224 / .55);
+    color: #d6e6ff;
+  }
+
+  /* Row F: Virtual displays ------------------------------------------------------------------ */
+  .vd-copy {
+    display: grid;
+    align-content: start;
+    gap: var(--space-4);
+  }
+
+  .vd-kinds {
+    display: grid;
+    gap: 10px;
+  }
+
+  .vd-kind {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .vd-pill {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 48px;
+    height: 22px;
+    padding-inline: 8px;
+    margin-top: 2px;
+    border-radius: var(--r-1);
+    background: var(--accent-bg);
+    color: #d6e6ff;
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .vd-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .vd-spec {
+    cursor: default;
+    height: 28px;
+    font-size: 12px;
+  }
+
+  .vd-driver {
+    display: block;
+    max-width: var(--measure);
+  }
+
+  .vd-driver :global(.vd-driver__chip) {
+    margin-inline-start: 6px;
+  }
+
+  .vd-menu__body {
+    padding: 10px;
+    background: var(--chrome);
+    display: grid;
+    gap: 6px;
+  }
+
+  .vd-menu__list {
+    display: grid;
+    gap: 2px;
+  }
+
+  .vd-menu__row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: var(--r-2);
+  }
+
+  .vd-menu__row.is-selected {
+    background: rgb(59 127 224 / .16);
+  }
+
+  .vd-menu__name-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .vd-menu__dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: transparent;
+    flex: none;
+  }
+
+  .vd-menu__row.is-selected .vd-menu__dot {
+    background: var(--sky);
+  }
+
+  .vd-menu__name {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .vd-menu__tag {
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    padding-inline: 6px;
+    border-radius: var(--r-1);
+    background: rgb(125 184 255 / .14);
+    color: var(--sky);
+    font-size: 11px;
+    font-weight: 500;
+  }
+
+  .vd-menu__spec {
+    font-size: 12px;
+    color: var(--dim);
+    white-space: nowrap;
+  }
+
+  .vd-menu__sep {
+    height: 1px;
+    margin-inline: 6px;
+    background: var(--hair-1);
+  }
+
+  .vd-menu__add {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: var(--r-2);
+    color: var(--link);
+    font-size: 13px;
+    font-weight: 500;
+    user-select: none;
+  }
+
+  .vd-menu__hint {
+    padding: 2px 10px 4px;
+    font-size: 11px;
+    color: var(--dim);
+  }
+
+  /* Responsive grid breakpoints -------------------------------------------------------------- */
+  @media (width < 480px) {
+    .pm-row {
+      grid-template-columns: 64px minmax(0, 1fr);
+      gap: 8px;
+    }
+
+    .am-slider {
+      grid-template-columns: 82px minmax(0, 1fr) 36px;
+      gap: 8px;
+    }
+
+    .am-row {
+      grid-template-columns: 82px minmax(0, 1fr);
+      gap: 8px;
+    }
+
+    .vd-menu__row {
+      flex-wrap: wrap;
+      gap: 4px 10px;
+    }
+
+    .vd-menu__spec {
+      margin-left: 14px;
+    }
+  }
+
+  @media (width >= 768px) {
+    .desk-row--d {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (width >= 1024px) and (width < 1200px) {
+    .pipe__card {
+      padding: 12px;
+    }
+
+    .pipe__top {
+      gap: 4px;
+    }
+
+    .pipe__top :global(.src-chip) {
+      padding-inline: 7px;
+      font-size: 11px;
+    }
+  }
+
+  @media (width >= 1024px) {
+    .desk-row--a {
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      align-items: start;
+    }
+
+    .desk-menu {
+      grid-column: 1 / 7;
+    }
+
+    .desk-auto {
+      grid-column: 7 / 13;
+    }
+
+    /* Pipeline becomes 5 horizontal cards joined by 1px sky line */
+    .pipe__rail {
+      left: 8%;
+      right: 8%;
+      top: 22px;
+      bottom: auto;
+      width: auto;
+      height: 1px;
+    }
+
+    .pipe__dot {
+      top: -3px;
+      left: calc(var(--p, 0) * 100%);
+      transform: translateX(-50%);
+    }
+
+    .pipe__list {
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      padding-left: 0;
+      padding-top: 38px;
+      gap: var(--space-4);
+    }
+
+    .desk-row--c {
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      align-items: center;
+    }
+
+    .loupe-panel {
+      grid-column: 1 / 8;
+    }
+
+    .loupe-copy {
+      grid-column: 8 / 13;
+    }
+
+    .desk-row--d {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+
+    .desk-row--e {
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      align-items: start;
+    }
+
+    .sc-card {
+      grid-column: 1 / 8;
+    }
+
+    .audio-card {
+      grid-column: 8 / 13;
+    }
+
+    .desk-row--f {
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      align-items: center;
+    }
+
+    .vd-copy {
+      grid-column: 1 / 7;
+    }
+
+    .vd-replica-wrap {
+      grid-column: 7 / 13;
+    }
+  }
+
+  /* Reduced motion / no-JS fallbacks --------------------------------------------------------- */
+  @media (prefers-reduced-motion: reduce) {
+    .strip-canvas {
+      display: none !important;
+    }
+
+    .strip-ruler {
+      display: flex !important;
+    }
+  }
+</style>

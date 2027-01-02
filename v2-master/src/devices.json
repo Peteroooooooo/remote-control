@@ -1,0 +1,16 @@
+{
+  "mate-x8":          { "name": "HUAWEI Mate X8",        "size": [550, 568],   "screen": [11, 11, 527, 546, 17] },
+  "mate-x8-folded":   { "name": "Mate X8 外屏",           "size": [560, 1158],  "screen": [22, 20, 519, 1116, 43] },
+  "iphone-17":        { "name": "iPhone 17",             "size": [644, 1320],  "screen": [30, 26, 584, 1269, 101] },
+  "galaxy-s26-ultra": { "name": "Galaxy S26 Ultra",      "size": [845, 1764],  "screen": [25, 26, 790, 1708, 59] },
+  "ipad-pro":         { "name": "iPad Pro",              "size": [1960, 1500], "screen": [63, 63, 1836, 1377, 37] },
+  "ipad-pencil":      { "name": "iPad Pro + Apple Pencil","size": [1588, 1264], "screen": [53, 99, 1484, 1113, 36] },
+  "macbook-air":      { "name": "MacBook Air",           "size": [1960, 1192], "screen": [201, 44, 1559, 1015, [21, 21, 0, 0]] },
+  "imac":             { "name": "iMac",                  "size": [1656, 1394], "screen": [44, 42, 1568, 884, 1] },
+  "studio-display":   { "name": "Studio Display",        "size": [2456, 1888], "screen": [54, 54, 2347, 1323, 2] },
+  "windows-desktop":  { "name": "Surface Studio 2+",     "size": [1513, 1330], "screen": [46, 49, 1421, 948, 0] },
+  "windows-laptop":   { "name": "Surface Laptop 15″",    "size": [1306, 1102], "screen": [127, 27, 1052, 702, 12] },
+  "rog-zephyrus-g16": { "name": "ROG Zephyrus G16",      "size": [1500, 1031], "screen": [171, 31, 1156, 719, 4] },
+  "thinkpad-x1":      { "name": "ThinkPad X1 Carbon",    "size": [1116, 880],  "screen": [139, 35, 838, 550, 3] },
+  "alienware-16":     { "name": "Alienware 16 Area-51",  "size": [1250, 1058], "screen": [149, 33, 951, 595, 3] }
+}

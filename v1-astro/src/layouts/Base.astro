@@ -1,0 +1,125 @@
+---
+// Page shell (DESIGN.md 2.6): head meta, fonts, inline OS/motion script, global CSS, and the one
+// deferred module that starts reveals, smooth scroll, the release refresh and copy buttons.
+//
+//   <Base lang="zh" release={release}>…</Base>                         home pages
+//   <Base lang="zh" release={release} path="404.html" noindex alternates={false} title=…>
+import { Font } from 'astro:assets';
+import '../styles/global.css';
+import { OS_INLINE_SCRIPT } from '../lib/os-inline.ts';
+import { HTML_LANG, OG_LOCALE, homePath, otherLang, withBase, type Lang } from '../lib/i18n.ts';
+import { REPO_URL, type Releases } from '../lib/release.ts';
+
+interface Props {
+  lang: Lang;
+  release: Releases;
+  /** Overrides the per-language title. */
+  title?: string;
+  /** Overrides the per-language description. */
+  description?: string;
+  /** Site-relative path of this page for the canonical URL; default = the language home. */
+  path?: string;
+  noindex?: boolean;
+  /** hreflang alternates for the two home pages; off for 404 and utility pages. */
+  alternates?: boolean;
+}
+
+const META = {
+  zh: {
+    title: 'Remote Control：单 exe 的 Windows 远程桌面、远程终端与 AI Agent 工具',
+    // facts.md §1 sub-line (README), verbatim.
+    description:
+      '基于 Rust 与 iroh，免账号、默认打洞直连；支持 Claude Code / Codex 跨设备跑命令与传文件，受限网络可 Docker 自建中转。',
+  },
+  en: {
+    title: 'Remote Control: single-exe Windows remote desktop, remote terminal and AI agent tool',
+    description:
+      'Built with Rust & iroh. No accounts, direct hole-punching by default; Integrates with Claude Code / Codex to run commands and transfer files across PCs, with optional Docker relay for restricted networks.',
+  },
+} as const;
+
+const { lang, release, title, description, path, noindex = false, alternates = true } = Astro.props;
+const meta = META[lang];
+const pageTitle = title ?? meta.title;
+const pageDescription = description ?? meta.description;
+const site = Astro.site ?? new URL('https://peteroooooooo.github.io');
+const abs = (p: string) => new URL(p, site).href;
+const canonical = abs(path !== undefined ? withBase(path) : homePath(lang));
+const ogImage = abs(withBase('og.png'));
+const other = otherLang(lang);
+
+const jsonLd = {
+  '@context': 'https://schema.org',
+  '@type': 'SoftwareApplication',
+  name: 'Remote Control',
+  description: pageDescription,
+  operatingSystem: 'Windows 10, Windows 11; Android 10+ (controller); iOS 16+ (controller, prerelease)',
+  applicationCategory: 'UtilitiesApplication',
+  softwareVersion: release.windows.version,
+  downloadUrl: release.windows.url,
+  license: 'https://www.gnu.org/licenses/agpl-3.0.html',
+  codeRepository: REPO_URL,
+  url: abs(homePath(lang)),
+  image: ogImage,
+  inLanguage: HTML_LANG[lang],
+};
+// Escape "<" so the JSON can never close the script element.
+const jsonLdText = JSON.stringify(jsonLd).replace(/</g, '\\u003c');
+---
+
+<!doctype html>
+<html lang={HTML_LANG[lang]} class="no-js">
+  <head>
+    <meta charset="utf-8" />
+    <script is:inline set:html={OS_INLINE_SCRIPT} />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>{pageTitle}</title>
+    <meta name="description" content={pageDescription} />
+    {noindex && <meta name="robots" content="noindex" />}
+    <link rel="canonical" href={canonical} />
+    {
+      alternates && (
+        <>
+          <link rel="alternate" hreflang="zh-CN" href={abs(homePath('zh'))} />
+          <link rel="alternate" hreflang="en" href={abs(homePath('en'))} />
+          <link rel="alternate" hreflang="x-default" href={abs(homePath('zh'))} />
+        </>
+      )
+    }
+    <meta name="theme-color" content="#0b0c0f" />
+    <meta name="color-scheme" content="dark" />
+    <link rel="icon" href={withBase('icon.svg')} type="image/svg+xml" />
+    <Font cssVariable="--font-mona" preload={lang === 'en'} />
+    <Font cssVariable="--font-cascadia" />
+
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Remote Control" />
+    <meta property="og:title" content={pageTitle} />
+    <meta property="og:description" content={pageDescription} />
+    <meta property="og:url" content={canonical} />
+    <meta property="og:image" content={ogImage} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:locale" content={OG_LOCALE[lang]} />
+    <meta property="og:locale:alternate" content={OG_LOCALE[other]} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={pageTitle} />
+    <meta name="twitter:description" content={pageDescription} />
+    <meta name="twitter:image" content={ogImage} />
+    {!noindex && <script is:inline type="application/ld+json" set:html={jsonLdText} />}
+  </head>
+  <body>
+    <slot />
+    <script>
+      import { initReveals, initSmoothScroll } from '../lib/motion.ts';
+      import { initReleaseClient } from '../lib/release-client.ts';
+      import { initCopyButtons } from '../lib/copy-button.ts';
+
+      const lang = document.documentElement.lang.startsWith('en') ? 'en' : 'zh';
+      initReveals();
+      void initSmoothScroll();
+      initReleaseClient();
+      initCopyButtons(lang);
+    </script>
+  </body>
+</html>

@@ -1,0 +1,1017 @@
+---
+// Section 05: mobile (DESIGN.md §3.5 + §8.5)
+// Android PC Hub screenshot (<Picture>), iOS prerelease spec card + Pencil strip,
+// shared limits line, and Touch Lab (trackpad + direct-touch state machines).
+import { Picture } from 'astro:assets';
+import androidHubImg from '../../assets/images/android-hub.jpg';
+import SectionHead from '../../components/SectionHead.astro';
+import Tag from '../../components/Tag.astro';
+import Icon from '../../components/Icon.astro';
+import { fill, repoDoc, rich, type Lang } from '../../lib/i18n.ts';
+import { formatSize, type Releases } from '../../lib/release.ts';
+import { copy } from './copy.ts';
+
+interface Props {
+  lang: Lang;
+  release: Releases;
+}
+
+const { lang, release } = Astro.props;
+const c = copy[lang];
+
+const baseNotepadLines =
+  lang === 'zh'
+    ? [
+        '- 画面优先走两端直连',
+        '- 剪贴板在会话内自动同步',
+        '- 装上后台服务后，锁屏、登录界面与 UAC 弹窗下照常控制',
+        '- 手机和平板可用触控板与直触模式控制',
+        '- 双指平行滑动滚动电脑页面（放大后也可用）',
+        '- 三指轻点或点快捷键按钮开关电脑键盘快捷栏',
+        '- 单指长按 0.35 秒或双指轻点打开右键菜单',
+        '- 切到后台 3 分钟内切回秒续连',
+      ]
+    : [
+        '- Video prefers direct P2P connection',
+        '- Clipboard syncs automatically during the session',
+        '- With Background Service installed, lock screen, sign-in & UAC prompts remain controllable',
+        '- Phones and tablets control via trackpad and direct-touch modes',
+        '- Two-finger parallel slide scrolls the PC page (even when zoomed)',
+        '- Three-finger tap or the keyboard button toggles the PC shortcut bar',
+        '- Hold one finger 0.35 s or two-finger tap for right click',
+        '- Resume within 3 min after switching to the background',
+      ];
+const notepadLines = [...baseNotepadLines, ...baseNotepadLines];
+
+// Helper to render "{size}" with a refreshable data-rc-size span.
+function renderReqWithSize(template: string, platform: 'android' | 'ios', sizeBytes: number): string {
+  const esc = (str: string) =>
+    str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return template
+    .split(/(\{size\})/)
+    .map((part) =>
+      part === '{size}'
+        ? `<span data-rc-size="${platform}">${esc(formatSize(sizeBytes))}</span>`
+        : esc(part),
+    )
+    .join('');
+}
+
+const notepadTitle = lang === 'zh' ? `README.md — ${c.lab.window}` : `README.md — ${c.lab.window}`;
+const androidReqHtml = renderReqWithSize(c.android.req, 'android', release.android.size);
+const iosReqHtml = renderReqWithSize(c.ios.req, 'ios', release.ios.size);
+const iosVerMatch = /(ios-v)\{version\}/.exec(c.ios.tag);
+const iosVerPrefix = iosVerMatch ? iosVerMatch[1] : 'ios-v';
+const androidGuideUrl = repoDoc('docs/guides/android.md', lang);
+const hintIds = 'mob-hint-touch mob-hint-mouse mob-hint-keys';
+---
+
+<section id="mobile" class="section" aria-labelledby="mobile-h">
+  <div class="container">
+    <SectionHead id="mobile" label={c.label} title={c.title} lead={c.lead} />
+
+    <div class="mob-layout">
+      <!-- Row A: Android + iOS -->
+      <div class="mob-platforms" data-reveal-group>
+        <!-- Android column (cols 1-7) -->
+        <article class="mob-android" data-reveal>
+          <div class="mob-plat-head">
+            <Icon name="phone" size={20} />
+            <h3 class="h3">{c.android.title}</h3>
+          </div>
+
+          <figure class="mob-figure">
+            <div class="mob-frame spill spill--remote">
+              <div class="mob-frame__bezel">
+                <Picture
+                  src={androidHubImg}
+                  widths={[640, 1280]}
+                  sizes="(min-width: 1024px) 680px, calc(100vw - 40px)"
+                  formats={['avif', 'webp']}
+                  width={1280}
+                  height={573}
+                  loading="lazy"
+                  decoding="async"
+                  alt={c.android.alt}
+                  class="mob-frame__img"
+                />
+              </div>
+            </div>
+            <figcaption class="small mob-caption">{c.android.caption}</figcaption>
+          </figure>
+
+          <ul class="mob-bullets">
+            {c.android.bullets.map((item) => <li set:html={rich(item)} />)}
+          </ul>
+
+          <p class="small mob-req" set:html={androidReqHtml} />
+
+          <div class="mob-actions">
+            <a
+              class="btn btn--primary btn--sm"
+              href={release.android.url}
+              data-rc-href="android"
+            >
+              <Icon name="download" size={16} />
+              <span>{c.android.download}</span>
+            </a>
+            <a
+              class="btn btn--secondary btn--sm"
+              href={androidGuideUrl}
+              target="_blank"
+              rel="noopener"
+            >
+              <span>{c.android.guide}</span>
+              <Icon name="external" size={14} />
+            </a>
+          </div>
+        </article>
+
+        <!-- iOS column (cols 8-12) -->
+        <article class="card mob-ios" data-reveal>
+          <div class="mob-plat-head mob-plat-head--between">
+            <div class="mob-plat-head__left">
+              <Icon name="tablet" size={20} />
+              <h3 class="h3">{c.ios.title}</h3>
+            </div>
+            <div class="mob-ios__badges">
+              <Tag kind="prerelease" lang={lang} />
+              <span class="mob-ios__ver mono">
+                {iosVerPrefix}<span data-rc-version="ios">{release.ios.version}</span>
+              </span>
+            </div>
+          </div>
+
+          <ul class="mob-ios__rows">
+            {c.ios.rows.map((row) => <li set:html={rich(row)} />)}
+          </ul>
+
+          <div class="mob-pencil">
+            <div class="mob-pencil__head">
+              <span class="mob-pencil__title">
+                <Icon name="pen" size={15} />
+                <span>{c.ios.pencilTitle}</span>
+              </span>
+              <Tag kind="illustration" lang={lang} />
+            </div>
+            <p class="small mob-pencil__hint">{c.ios.pencilHint}</p>
+            <canvas
+              class="mob-pencil__canvas"
+              width="440"
+              height="60"
+              aria-label={c.ios.pencilTitle}
+              data-mob-pencil
+            />
+            <p class="mono mob-pencil__readout" data-mob-pencil-readout>
+              {c.ios.pencilNone}
+            </p>
+          </div>
+
+          <p class="small mob-req" set:html={iosReqHtml} />
+
+          <div class="mob-actions">
+            <a class="btn btn--secondary btn--sm" href="#download-ios">
+              <span>{c.ios.steps}</span>
+              <Icon name="arrow-right" size={15} />
+            </a>
+          </div>
+        </article>
+      </div>
+
+      <!-- Row B: shared limits -->
+      <p class="small mob-limits" data-reveal>{c.limits}</p>
+
+      <!-- Row C: Touch Lab -->
+      <div class="panel mob-lab spill" data-reveal>
+        <div class="mob-lab__bar">
+          <div class="mob-lab__title-row">
+            <h3 class="h3">{c.lab.title}</h3>
+            <Tag kind="illustration" lang={lang} />
+          </div>
+          <div class="mob-lab__controls">
+            <div class="mob-modes" role="group" aria-label={c.lab.modeLabel}>
+              <button
+                type="button"
+                class="chip"
+                aria-pressed="true"
+                data-mob-mode="trackpad"
+              >
+                <Icon name="trackpad" size={15} />
+                <span>{c.lab.modes[0]}</span>
+              </button>
+              <button
+                type="button"
+                class="chip"
+                aria-pressed="false"
+                data-mob-mode="direct"
+              >
+                <Icon name="phone" size={15} />
+                <span>{c.lab.modes[1]}</span>
+              </button>
+            </div>
+            <button
+              type="button"
+              class="chip"
+              aria-pressed="false"
+              aria-label={c.lab.log.keybar}
+              data-mob-keybar-toggle
+              title={c.lab.log.keybar}
+            >
+              <Icon name="keyboard" size={16} />
+            </button>
+          </div>
+        </div>
+
+        <div class="mob-lab__grid">
+          <!-- Pad column (cols 1-8) -->
+          <div class="mob-pad-col">
+            <div
+              class="mob-pad"
+              tabindex="0"
+              role="group"
+              aria-label={c.lab.padLabel}
+              aria-describedby={hintIds}
+              data-mob-pad
+            >
+              <div class="mob-pad__canvas" data-mob-canvas>
+                <!-- Mini remote PC desktop -->
+                <div class="mob-desk">
+                  <div class="win mob-mini-win is-focused" data-mob-win>
+                    <div class="win__bar mob-mini-win__bar" data-mob-win-title>
+                      <span class="win__title">{notepadTitle}</span>
+                    </div>
+                    <div class="mob-mini-win__body" data-mob-notepad data-lenis-prevent>
+                      {notepadLines.map((line) => <p>{line}</p>)}
+                    </div>
+                    <canvas class="mob-ink" data-mob-ink aria-hidden="true" />
+                  </div>
+
+                  <div class="mob-taskbar" aria-hidden="true">
+                    <span class="mob-taskbar__dots">
+                      <span class="mob-taskbar__sq" />
+                      <span class="mob-taskbar__sq" />
+                      <span class="mob-taskbar__sq" />
+                      <span class="mob-taskbar__sq" />
+                    </span>
+                    <span class="mob-taskbar__clock mono">10:24</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Zoom badge -->
+              <button
+                type="button"
+                class="mob-zoom mono"
+                hidden
+                title={c.lab.zoomReset}
+                data-mob-zoom
+              >
+                {fill(c.lab.zoom, { z: '1.0' })}
+              </button>
+
+              <!-- Context menu (right click) -->
+              <div class="mob-menu" hidden data-mob-menu>
+                <div class="mob-menu__head">
+                  <Tag kind="illustration" lang={lang} />
+                </div>
+                {
+                  c.lab.menu.map((item) => (
+                    <button type="button" class="mob-menu__item" data-mob-menu-item>
+                      {item}
+                    </button>
+                  ))
+                }
+              </div>
+
+              <!-- Floating PC shortcut keybar -->
+              <div class="mob-keybar" hidden data-mob-keybar data-lenis-prevent>
+                <div class="mob-keybar__row">
+                  {
+                    c.lab.keybar.map((k) => (
+                      <button
+                        type="button"
+                        class="kbd mob-key"
+                        data-mob-key={k}
+                        aria-pressed={
+                          k === 'Ctrl' || k === 'Alt' || k === 'Shift' || k === 'Win'
+                            ? 'false'
+                            : undefined
+                        }
+                      >
+                        {k}
+                      </button>
+                    ))
+                  }
+                </div>
+              </div>
+
+              <!-- Ripples & Trackpad cursor overlay -->
+              <div class="mob-ripples" data-mob-ripples aria-hidden="true" />
+              <div class="mob-cursor" data-mob-cursor aria-hidden="true" />
+            </div>
+
+            <div class="mob-pad__foot">
+              <span class="small mob-legend">
+                <span class="mob-dot mob-dot--white" aria-hidden="true" />
+                <span class="mob-dot mob-dot--yellow" aria-hidden="true" />
+                <span>{c.lab.legend}</span>
+              </span>
+              <span class="mono small mob-lab-pen" data-mob-lab-pen />
+            </div>
+          </div>
+
+          <!-- Side panel (cols 9-12) -->
+          <div class="mob-side">
+            <div class="mob-log-box">
+              <div class="mob-log-box__head mono small">{lang === 'zh' ? '操作日志 · event log' : 'event log'}</div>
+              <ul class="mob-log mono" data-mob-log>
+                <li class="mob-log__item mob-log__item--empty">{`${c.lab.modeLabel}: ${c.lab.modes[0]}`}</li>
+              </ul>
+              <p class="visually-hidden" aria-live="polite" data-mob-live />
+            </div>
+
+            <div class="mob-hints small">
+              <p id="mob-hint-touch">{c.lab.hintTouch}</p>
+              <p id="mob-hint-mouse">{c.lab.hintMouse}</p>
+              <p id="mob-hint-keys">{c.lab.hintKeys}</p>
+            </div>
+
+            <details class="mob-tables">
+              <summary class="mob-tables__sum">{c.lab.tables}</summary>
+              <div class="mob-tables__body">
+                <p class="small mob-tables__sub">{c.lab.trackpadTitle}</p>
+                <table class="mob-table">
+                  <tbody>
+                    {
+                      c.lab.trackpad.map(([g, eff]) => (
+                        <tr>
+                          <th scope="row">{g}</th>
+                          <td>{eff}</td>
+                        </tr>
+                      ))
+                    }
+                  </tbody>
+                </table>
+
+                <p class="small mob-tables__sub">{c.lab.directTitle}</p>
+                <table class="mob-table">
+                  <tbody>
+                    {
+                      c.lab.direct.map(([g, eff]) => (
+                        <tr>
+                          <th scope="row">{g}</th>
+                          <td>{eff}</td>
+                        </tr>
+                      ))
+                    }
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<noscript>
+  <style>
+    #mobile .mob-tables > .mob-tables__body { display: grid; }
+  </style>
+</noscript>
+
+<script>
+  import './mobile.ts';
+</script>
+
+<style>
+  .mob-layout {
+    display: grid;
+    gap: var(--space-7);
+  }
+
+  /* Platforms row --------------------------------------------------------------------------- */
+  .mob-platforms {
+    display: grid;
+    gap: var(--space-6);
+    align-items: start;
+  }
+
+  .mob-android,
+  .mob-ios {
+    display: grid;
+    gap: var(--space-4);
+    min-width: 0;
+  }
+
+  .mob-plat-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    color: var(--text);
+  }
+
+  .mob-plat-head--between {
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--space-3);
+  }
+
+  .mob-plat-head__left {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  /* Android device frame */
+  .mob-figure {
+    display: grid;
+    gap: var(--space-2);
+    margin: 0;
+  }
+
+  .mob-frame {
+    z-index: 1;
+    border-radius: 28px;
+    background: var(--chrome);
+    padding: 10px;
+    border: 1px solid var(--hair-2);
+    box-shadow: var(--shadow-panel), var(--glow-remote);
+  }
+
+  .mob-frame__bezel {
+    overflow: hidden;
+    border-radius: 18px;
+    background: #000;
+  }
+
+  .mob-frame__img {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+
+  .mob-caption {
+    margin-top: var(--space-1);
+  }
+
+  .mob-bullets,
+  .mob-ios__rows {
+    display: grid;
+    gap: 8px;
+    padding-left: 1.15em;
+    color: var(--text);
+    font-size: var(--fs-small);
+    line-height: var(--lh-small);
+  }
+
+  .mob-bullets li::marker,
+  .mob-ios__rows li::marker {
+    color: var(--sky);
+  }
+
+  .mob-req {
+    padding-top: var(--space-2);
+    border-top: 1px solid var(--hair-1);
+  }
+
+  .mob-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-3);
+  }
+
+  /* iOS spec card */
+  .mob-ios {
+    align-content: start;
+  }
+
+  .mob-ios__badges {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .mob-ios__ver {
+    color: var(--amber-text);
+    font-size: var(--fs-small);
+  }
+
+  .mob-pencil {
+    display: grid;
+    gap: var(--space-2);
+    padding: 12px 14px;
+    border: 1px solid var(--hair-2);
+    border-radius: var(--r-4);
+    background: var(--layer);
+  }
+
+  .mob-pencil__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .mob-pencil__title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--fs-small);
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .mob-pencil__hint {
+    font-size: .8125rem;
+  }
+
+  .mob-pencil__canvas {
+    width: 100%;
+    height: 60px;
+    border: 1px solid var(--hair-1);
+    border-radius: var(--r-3);
+    background: var(--term-bg);
+    touch-action: none;
+    cursor: crosshair;
+  }
+
+  .mob-pencil__readout {
+    font-size: 12px;
+    color: var(--dim);
+  }
+
+  /* Limits line ----------------------------------------------------------------------------- */
+  .mob-limits {
+    padding: var(--space-3) var(--space-4);
+    border-left: 2px solid var(--hair-3);
+    background: rgb(255 255 255 / .02);
+    border-radius: 0 var(--r-2) var(--r-2) 0;
+  }
+
+  /* Touch Lab ------------------------------------------------------------------------------- */
+  .mob-lab {
+    z-index: 1;
+    padding: clamp(16px, 2vw, 24px);
+    border: 1px solid var(--hair-2);
+    display: grid;
+    gap: var(--space-5);
+  }
+
+  .mob-lab__bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+  }
+
+  .mob-lab__title-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+  }
+
+  .mob-lab__controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .mob-modes {
+    display: inline-flex;
+    gap: 6px;
+  }
+
+  .mob-lab__grid {
+    display: grid;
+    gap: var(--space-5);
+    align-items: start;
+  }
+
+  .mob-pad-col {
+    display: grid;
+    gap: var(--space-3);
+    min-width: 0;
+  }
+
+  .mob-pad {
+    position: relative;
+    aspect-ratio: 16 / 10;
+    width: 100%;
+    overflow: hidden;
+    border: 1px solid var(--hair-2);
+    border-radius: var(--r-5);
+    background: linear-gradient(160deg, #1b3b74 0%, #10244a 55%, var(--ink) 100%);
+    touch-action: none;
+    user-select: none;
+    outline: none;
+  }
+
+  .mob-pad:focus-visible {
+    outline: 2px solid var(--sky);
+    outline-offset: 2px;
+  }
+
+  .mob-pad__canvas {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    transform-origin: center center;
+    transition: transform var(--dur-state) var(--ease-ui);
+  }
+
+  .mob-desk {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    background: linear-gradient(160deg, rgb(125 184 255 / .24) 0%, rgb(37 99 201 / .22) 55%, rgb(11 26 54 / .85) 100%);
+  }
+
+  .mob-mini-win {
+    position: absolute;
+    left: 10%;
+    top: 10%;
+    width: 68%;
+    height: 66%;
+    border-color: var(--hair-2);
+    transition:
+      left var(--dur-state) var(--ease-ui),
+      top var(--dur-state) var(--ease-ui),
+      width var(--dur-state) var(--ease-ui),
+      height var(--dur-state) var(--ease-ui),
+      border-color var(--dur-hover) var(--ease-ui);
+  }
+
+  .mob-mini-win.is-focused {
+    border-color: rgb(125 184 255 / .55);
+  }
+
+  .mob-mini-win__bar {
+    height: 28px;
+    padding-left: 10px;
+    font-size: 12px;
+  }
+
+  .mob-mini-win__body {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding: 8px 10px;
+    background: var(--term-bg);
+    color: var(--term-fg);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+
+  .mob-mini-win__body p + p {
+    margin-top: 4px;
+  }
+
+  .mob-ink {
+    position: absolute;
+    inset: 28px 0 0 0;
+    width: 100%;
+    height: calc(100% - 28px);
+    pointer-events: none;
+  }
+
+  .mob-taskbar {
+    position: absolute;
+    inset: auto 0 0 0;
+    height: 32px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding-inline: 12px;
+    background: rgb(11 26 54 / .78);
+    border-top: 1px solid var(--hair-1);
+  }
+
+  .mob-taskbar__dots {
+    display: inline-flex;
+    gap: 8px;
+  }
+
+  .mob-taskbar__sq {
+    width: 14px;
+    height: 14px;
+    border-radius: 3px;
+    background: rgb(255 255 255 / .22);
+  }
+
+  .mob-taskbar__clock {
+    position: absolute;
+    right: 12px;
+    font-size: 11px;
+    color: var(--text);
+    opacity: .8;
+  }
+
+  .mob-zoom {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    z-index: 4;
+    padding: 4px 10px;
+    border: 1px solid var(--hair-3);
+    border-radius: var(--r-pill);
+    background: rgb(27 28 32 / .9);
+    color: var(--sky);
+    font-size: 12px;
+  }
+
+  .mob-menu {
+    position: absolute;
+    z-index: 5;
+    width: 136px;
+    padding: 4px;
+    border: 1px solid var(--hair-3);
+    border-radius: var(--r-3);
+    background: var(--raised);
+    box-shadow: var(--shadow-pop);
+    display: grid;
+    gap: 2px;
+  }
+
+  .mob-menu__head {
+    padding: 2px 6px 4px;
+    border-bottom: 1px solid var(--hair-1);
+  }
+
+  .mob-menu__item {
+    display: block;
+    width: 100%;
+    padding: 6px 10px;
+    border-radius: var(--r-1);
+    text-align: left;
+    font-size: 13px;
+    color: var(--text);
+  }
+
+  .mob-menu__item:hover {
+    background: var(--accent-bg);
+    color: #d6e6ff;
+  }
+
+  .mob-keybar {
+    position: absolute;
+    inset: auto 8px 38px 8px;
+    z-index: 5;
+    padding: 6px;
+    border: 1px solid var(--hair-3);
+    border-radius: var(--r-3);
+    background: rgb(27 28 32 / .94);
+    box-shadow: var(--shadow-pop);
+    overflow-x: auto;
+  }
+
+  .mob-keybar__row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .mob-key {
+    min-width: 28px;
+    height: 26px;
+    padding: 2px 7px;
+    font-size: 11px;
+  }
+
+  .mob-key[data-mod="1"] {
+    border-color: var(--sky);
+    background: var(--accent-bg);
+    color: var(--sky);
+  }
+
+  .mob-key[data-mod="2"] {
+    border-color: var(--sky);
+    background: var(--accent);
+    color: #fff;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .mob-ripples {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 6;
+  }
+
+  .mob-ripples :global(.mob-ripple) {
+    position: absolute;
+    width: 28px;
+    height: 28px;
+    margin: -14px 0 0 -14px;
+    border-radius: 50%;
+    border: 2px solid #fff;
+    background: rgb(255 255 255 / .22);
+    animation: mob-ripple 240ms var(--ease-ui) forwards;
+  }
+
+  .mob-ripples :global(.mob-ripple--right) {
+    border-color: var(--amber-text);
+    background: rgb(227 179 74 / .24);
+  }
+
+  @keyframes mob-ripple {
+    from {
+      transform: scale(.35);
+      opacity: .95;
+    }
+    to {
+      transform: scale(1.7);
+      opacity: 0;
+    }
+  }
+
+  .mob-cursor {
+    position: absolute;
+    z-index: 7;
+    width: 14px;
+    height: 18px;
+    margin: -1px 0 0 -1px;
+    pointer-events: none;
+    filter: drop-shadow(0 1px 2px rgb(0 0 0 / .5));
+  }
+
+  .mob-cursor :global(svg) {
+    width: 100%;
+    height: 100%;
+  }
+
+  .mob-pad__foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .mob-legend {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .mob-dot {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    display: inline-block;
+  }
+
+  .mob-dot--white {
+    background: #fff;
+  }
+
+  .mob-dot--yellow {
+    background: var(--amber-text);
+  }
+
+  /* Side panel ------------------------------------------------------------------------------ */
+  .mob-side {
+    display: grid;
+    gap: var(--space-4);
+    min-width: 0;
+  }
+
+  .mob-log-box {
+    border: 1px solid var(--hair-2);
+    border-radius: var(--r-4);
+    background: var(--term-bg);
+    padding: 12px 14px;
+    display: grid;
+    gap: 8px;
+  }
+
+  .mob-log-box__head {
+    color: var(--dim);
+    border-bottom: 1px solid var(--hair-1);
+    padding-bottom: 4px;
+  }
+
+  .mob-log {
+    list-style: none;
+    padding: 0;
+    display: grid;
+    gap: 4px;
+    align-content: start;
+    min-height: 126px;
+    font-size: 12px;
+    line-height: 1.45;
+  }
+
+  .mob-log :global(.mob-log__item) {
+    color: var(--dim);
+  }
+
+  .mob-log :global(.mob-log__item--new) {
+    color: var(--sky);
+  }
+
+  .mob-hints {
+    display: grid;
+    gap: 6px;
+  }
+
+  .mob-tables {
+    border: 1px solid var(--hair-2);
+    border-radius: var(--r-4);
+    background: var(--card);
+    padding: 10px 14px;
+  }
+
+  .mob-tables__sum {
+    font-size: var(--fs-small);
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .mob-tables__body {
+    display: grid;
+    gap: var(--space-3);
+    margin-top: var(--space-3);
+  }
+
+  .mob-tables__sub {
+    color: var(--text);
+    font-weight: 500;
+  }
+
+  .mob-table {
+    width: 100%;
+    font-size: 12px;
+    line-height: 1.5;
+  }
+
+  .mob-table th,
+  .mob-table td {
+    padding: 6px 8px 6px 0;
+    border-top: 1px solid var(--hair-1);
+    text-align: left;
+    vertical-align: top;
+  }
+
+  .mob-table th {
+    width: 44%;
+    font-weight: 500;
+    color: var(--text);
+  }
+
+  .mob-table td {
+    color: var(--dim);
+  }
+
+  /* Responsive: mobile (< 768) puts Touch Lab first per DESIGN.md §3.5 -------------------- */
+  @media (width < 768px) {
+    .mob-lab {
+      order: -2;
+    }
+
+    .mob-limits {
+      order: 2;
+    }
+
+    .mob-pad {
+      aspect-ratio: auto;
+      height: min(60svh, 420px);
+    }
+
+    .mob-mini-win {
+      left: 6%;
+      top: 8%;
+      width: 84%;
+      height: 68%;
+    }
+  }
+
+  @media (width >= 1024px) {
+    .mob-platforms {
+      grid-template-columns: 7fr 5fr;
+      gap: var(--space-6);
+    }
+
+    .mob-lab__grid {
+      grid-template-columns: 8fr 4fr;
+      gap: var(--space-5);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .mob-ripples :global(.mob-ripple) {
+      animation: mob-ripple-rm 150ms linear forwards;
+    }
+
+    @keyframes mob-ripple-rm {
+      from { opacity: .95; }
+      to { opacity: 0; }
+    }
+  }
+</style>

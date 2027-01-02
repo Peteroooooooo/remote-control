@@ -1,0 +1,291 @@
+---
+// Footer (DESIGN.md 2.5): brand column + four link columns, licence line, language switch,
+// build stamp, and the icon's two screens in outline with the cursor that slides home when the
+// footer enters view (footer.ts). Href tokens from ui-copy.ts are resolved here.
+import type { Lang } from '../lib/i18n.ts';
+import { HTML_LANG, demoPath, fill, homePath, otherLang, repoDoc, withBase } from '../lib/i18n.ts';
+import { footer, nav, shared } from '../lib/ui-copy.ts';
+import { CNB_RELEASES_URL, ISSUES_URL, RELEASES_URL, REPO_URL, formatDate, type Releases } from '../lib/release.ts';
+
+interface Props {
+  lang: Lang;
+  release: Releases;
+}
+
+const { lang, release } = Astro.props;
+const t = footer[lang];
+const other = otherLang(lang);
+
+function resolve(href: string): string {
+  switch (href) {
+    case 'DEMO':
+      return demoPath(lang);
+    case 'RELEASES':
+      return RELEASES_URL;
+    case 'CNB':
+      return CNB_RELEASES_URL;
+    case 'REPO':
+      return REPO_URL;
+    case 'ISSUES':
+      return ISSUES_URL;
+    case 'ANDROID_GUIDE':
+      return repoDoc('docs/guides/android.md', lang);
+    case 'HOME_RELAY':
+      return repoDoc('docs/guides/home-relay.md', lang);
+    case 'RELAY_DOCS':
+      return repoDoc('apps/rc-relay/README.md', lang);
+    default:
+      return href;
+  }
+}
+
+const stamp = fill(release.fetchedAt ? t.stamp : t.stampFallback, {
+  built: formatDate(release.builtAt),
+  win: release.windows.version,
+  ios: release.ios.version,
+});
+
+// Licence line: link the repository path at its end.
+const repoText = 'github.com/Peteroooooooo/remote-control';
+const [licenseBefore, licenseAfter = ''] = t.license.split(repoText);
+---
+
+<footer class="footer">
+  <div class="container footer__grid">
+    <div class="footer__brand">
+      <a class="footer__wordmark" href={homePath(lang)} aria-label={nav[lang].home}>
+        <img src={withBase('icon.svg')} alt="" width="28" height="28" loading="lazy" />
+        <span lang="en">Remote Control</span>
+      </a>
+      <p class="footer__one">{t.oneLiner}</p>
+    </div>
+
+    <nav class="footer__cols" aria-label={lang === 'zh' ? '页脚链接' : 'Footer links'}>
+      {
+        t.cols.map((col) => (
+          <div class="footer__col">
+            <h2 class="footer__title">{col.title}</h2>
+            <ul role="list">
+              {col.links.map((l) => (
+                <li>
+                  <a href={resolve(l.href)}>{l.label}</a>
+                  {l.href === 'DEMO' && <span class="footer__caveat">{shared[lang].demoCaveat}</span>}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))
+      }
+    </nav>
+  </div>
+
+  <div class="container footer__bottom">
+    <p class="footer__license">
+      {licenseBefore}
+      {t.license.includes(repoText) && <a href={REPO_URL}>{repoText}</a>}
+      {licenseAfter}
+    </p>
+    <a class="footer__lang" href={homePath(other)} hreflang={HTML_LANG[other]} aria-label={nav[lang].langSwitchLabel}>
+      <span lang={HTML_LANG[other]}>{nav[lang].langSwitch}</span>
+    </a>
+    <p class="footer__stamp mono">{stamp}</p>
+  </div>
+
+  <div class="container">
+    <div class="footer__mark" data-footer-mark aria-hidden="true">
+      <svg viewBox="10 22 236 210" width="120" height="107" fill="none">
+        <g class="footer__screens" stroke="#e6e7ea" stroke-width="1.5" vector-effect="non-scaling-stroke">
+          <rect x="92" y="30" width="146" height="114" rx="20" vector-effect="non-scaling-stroke" />
+          <rect x="104" y="60" width="122" height="72" rx="8" vector-effect="non-scaling-stroke" />
+          <rect x="18" y="92" width="164" height="132" rx="22" fill="#1b1c20" vector-effect="non-scaling-stroke" />
+          <rect x="30" y="124" width="140" height="88" rx="10" vector-effect="non-scaling-stroke" />
+          <rect x="32" y="103" width="18" height="11" rx="3" vector-effect="non-scaling-stroke" />
+        </g>
+        <g class="footer__cursor" data-footer-cursor>
+          <path
+            transform="translate(150 70) scale(0.76)"
+            d="M0 0 L0 92 L24 70 L40 106 L58 98 L42 63 L74 63 Z"
+            fill="#ffffff"
+            stroke="#0b1a36"
+            stroke-width="12"
+            stroke-linejoin="round"></path>
+        </g>
+      </svg>
+    </div>
+  </div>
+</footer>
+
+<script>
+  import { initFooter } from './footer.ts';
+  initFooter();
+</script>
+
+<style>
+  .footer {
+    background: var(--chrome);
+    border-top: 1px solid var(--hair-1);
+    padding-block: var(--space-9);
+    color: var(--dim);
+    font-size: var(--fs-small);
+    line-height: var(--lh-small);
+  }
+
+  .footer a {
+    color: var(--dim);
+    text-decoration-color: transparent;
+    transition: color var(--dur-hover) var(--ease-ui), text-decoration-color var(--dur-hover) var(--ease-ui);
+  }
+
+  .footer a:hover {
+    color: var(--text);
+    text-decoration-color: currentColor;
+  }
+
+  .footer__grid {
+    display: grid;
+    grid-template-columns: repeat(var(--grid-cols), minmax(0, 1fr));
+    gap: var(--space-7) var(--grid-gap);
+  }
+
+  .footer__brand {
+    grid-column: 1 / -1;
+    display: grid;
+    align-content: start;
+    gap: var(--space-4);
+  }
+
+  .footer__wordmark {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    justify-self: start;
+    color: var(--text) !important;
+    font-size: 17px;
+    font-weight: 600;
+    text-decoration: none !important;
+  }
+
+  .footer__wordmark img {
+    width: 28px;
+    height: 28px;
+  }
+
+  .footer__one {
+    max-width: 22rem;
+    color: var(--dim);
+  }
+
+  .footer__cols {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-7) var(--grid-gap);
+  }
+
+  .footer__title {
+    margin-bottom: var(--space-4);
+    color: var(--text);
+    font-size: var(--fs-label);
+    font-family: var(--ff-label);
+    font-weight: 600;
+    letter-spacing: var(--tr-label);
+    text-transform: var(--tt-label);
+    line-height: var(--lh-label);
+  }
+
+  .footer__col ul {
+    display: grid;
+    gap: 10px;
+  }
+
+  .footer__caveat {
+    display: block;
+    margin-top: 4px;
+    color: var(--dim);
+    font-size: .8125rem;
+    line-height: 1.5;
+  }
+
+  .footer__bottom {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-3) var(--space-5);
+    margin-top: var(--space-8);
+    padding-top: var(--space-5);
+    border-top: 1px solid var(--hair-1);
+  }
+
+  .footer__license {
+    flex: 1 1 24rem;
+  }
+
+  .footer__license a {
+    color: var(--link);
+  }
+
+  .footer__lang {
+    display: inline-flex;
+    align-items: center;
+    height: 32px;
+    padding-inline: 12px;
+    border: 1px solid var(--hair-2);
+    border-radius: var(--r-2);
+    color: var(--text) !important;
+    font-weight: 500;
+    text-decoration: none !important;
+  }
+
+  .footer__lang:hover {
+    background: var(--raised);
+  }
+
+  .footer__stamp {
+    flex: 1 1 100%;
+    color: var(--dim);
+    font-size: .8125rem;
+  }
+
+  .footer__mark {
+    width: 120px;
+    margin-top: var(--space-8);
+  }
+
+  .footer__mark svg {
+    width: 120px;
+    height: auto;
+    overflow: visible;
+  }
+
+  .footer__screens {
+    opacity: .4;
+  }
+
+  /* 40 CSS px up-left = 40 × 236 / 120 ≈ 79 viewBox units. */
+  :global(html.js:not([data-motion="reduce"])) .footer__cursor:not(.is-arrived) {
+    translate: -79px -79px;
+    opacity: 0;
+  }
+
+  .footer__cursor {
+    transition:
+      translate var(--dur-arrive) var(--ease-spring),
+      opacity 200ms var(--ease-ui);
+  }
+
+  @media (width >= 768px) {
+    .footer__cols {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+  }
+
+  @media (width >= 1024px) {
+    .footer__brand {
+      grid-column: 1 / span 4;
+    }
+
+    .footer__cols {
+      grid-column: 5 / -1;
+    }
+  }
+</style>

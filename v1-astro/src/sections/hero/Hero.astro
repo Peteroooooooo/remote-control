@@ -1,0 +1,1304 @@
+---
+// Hero section (DESIGN.md 3.1, 8.1): LCP H1, OS-aware DownloadCta, two-screen CSS composite
+// with 1:1 lobby replica, FLIP remote desktop arrival, 16x16 macroblock lattice, folded red
+// control banner, agent terminal card, and 4-cell proof strip.
+import type { Lang } from '../../lib/i18n.ts';
+import { demoPath, fill, withBase } from '../../lib/i18n.ts';
+import { formatDate, formatSize, type Releases } from '../../lib/release.ts';
+import { shared } from '../../lib/ui-copy.ts';
+import DownloadCta from '../../components/DownloadCta.astro';
+import Icon from '../../components/Icon.astro';
+import LobbyRow from '../../components/LobbyRow.astro';
+import Tag from '../../components/Tag.astro';
+import { copy } from './copy.ts';
+
+interface Props {
+  lang: Lang;
+  release: Releases;
+}
+
+const { lang, release } = Astro.props;
+const c = copy[lang];
+const s = shared[lang];
+
+const metaHtml = c.meta
+  .replace(
+    '{version}',
+    `<span data-rc-version="windows">${release.windows.version}</span>`,
+  )
+  .replace(
+    '{date}',
+    `<span data-rc-date="windows">${formatDate(release.windows.publishedAt)}</span>`,
+  );
+
+const winSize = formatSize(release.windows.size);
+---
+
+<section id="hero" class="section hero" aria-labelledby="hero-h">
+  <div class="container--wide hero__grid">
+    {/* Left column (cols 1-5): eyebrow, H1 (LCP), sub-line, CTA cluster, meta */}
+    <div class="hero__copy">
+      <p class="label">{c.eyebrow}</p>
+      <h1 id="hero-h" class="hero__h1">{c.h1}</h1>
+      <p class="lead hero__sub">{c.sub}</p>
+
+      <div class="hero__actions">
+        <DownloadCta lang={lang} release={release} size="lg" />
+
+        <div class="hero__demo-wrap">
+          <a class="btn btn--secondary hero__demo-btn" href={demoPath(lang)}>
+            {s.demo}
+            <Icon name="arrow-right" size={18} />
+          </a>
+          <p class="small hero__demo-caveat">{s.demoCaveat}</p>
+        </div>
+
+        <a class="btn btn--ghost btn--sm hero__all-link" href="#download">
+          {c.allPlatforms}
+          <Icon name="arrow-right" size={16} />
+        </a>
+      </div>
+
+      <p class="small mono hero__meta" set:html={metaHtml} />
+    </div>
+
+    {/* Right column (cols 6-12): two-screen CSS composite */}
+    <div class="hero__visual">
+      <div class="hero__stage" data-hero-stage>
+        {/* Back screen (remote, sky) */}
+        <div class="hero__back spill spill--remote" data-hero-back aria-hidden="true">
+          <div class="hero__back-inner" data-hero-back-inner>
+            <div class="hero__back-preview">
+              <div class="hero__back-win"></div>
+              <div class="hero__back-bar"></div>
+            </div>
+          </div>
+        </div>
+
+        {/* Front screen (local, cobalt bezel + dark inner screen) */}
+        <div class="hero__front spill" data-hero-front aria-hidden="true">
+          <span class="hero__bezel-tab"></span>
+          <div class="hero__front-inner" data-hero-front-inner>
+            {/* 1:1 HTML replica of the lobby (920x600 design em grid) */}
+            <div class="hero__screen hero__lobby" data-hero-lobby>
+              <div class="hl-titlebar">
+                <img class="hl-appicon" src={withBase('icon.svg')} alt="" width="16" height="16" />
+                <span class="hl-apptitle">{c.lobby.title}</span>
+                <span class="hl-winbtns"></span>
+              </div>
+
+              <div class="hl-body">
+                <aside class="hl-pane">
+                  <div class="hl-me">
+                    <span class="hl-me-av">
+                      <Icon name="desktop" size={18} />
+                    </span>
+                    <span class="hl-me-txt">
+                      <span class="hl-me-nm">{c.lobby.me}</span>
+                      <span class="hl-me-st">{c.lobby.meStatus}</span>
+                    </span>
+                  </div>
+
+                  <div class="hl-nav hl-nav--on">
+                    <Icon name="devices" size={16} />
+                    {c.lobby.navDevices}
+                    <span class="hl-nav-cnt">{c.lobby.navDevicesCount}</span>
+                  </div>
+                  <div class="hl-nav">
+                    <Icon name="settings" size={16} />
+                    {c.lobby.navSettings}
+                  </div>
+
+                  <div class="hl-relays">
+                    <div class="hl-relays-h">{c.lobby.relaysTitle}</div>
+                    <div class="hl-relay-row hl-relay-row--on">
+                      <span class="hl-relay-nm">{c.lobby.relayA}</span>
+                      <span class="hl-relay-st">{c.lobby.relayAState}</span>
+                    </div>
+                    <div class="hl-relay-row hl-relay-row--idle">
+                      <span class="hl-relay-nm">{c.lobby.relayB}</span>
+                      <span class="hl-relay-st">{c.lobby.relayBState}</span>
+                    </div>
+                  </div>
+                </aside>
+
+                <div class="hl-content">
+                  <div class="hl-head">
+                    <span class="hl-h1">{c.lobby.heading}</span>
+                    <span class="hl-copycode">
+                      <Icon name="copy" size={14} />
+                      {c.lobby.copyCode}
+                    </span>
+                  </div>
+
+                  <div class="hl-paste">
+                    <Icon name="link" size={16} />
+                    {c.lobby.paste}
+                  </div>
+
+                  <div class="hl-groups">
+                    {
+                      c.lobby.groups.map((grp) => (
+                        <div class="hl-grp">
+                          <div class="hl-sh">
+                            <span class="hl-sh-t">{grp.title}</span>
+                            <span class="hl-sh-n">{grp.note}</span>
+                          </div>
+                          <div class="hl-rows">
+                            {grp.rows.map((row) => (
+                              <LobbyRow
+                                name={row.name}
+                                status={row.status}
+                                tier={grp.tier}
+                                device={row.device}
+                                online={'online' in row ? row.online : true}
+                                extra={'extra' in row ? row.extra : undefined}
+                                action={row.action}
+                                data-hero-target={'target' in row && row.target ? '' : undefined}
+                              />
+                            ))}
+                          </div>
+                        </div>
+                      ))
+                    }
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Remote desktop (sibling of front screen, FLIPs from back screen into front inner rect) */}
+        <div class="hero__screen hero__remote" data-hero-remote aria-hidden="true">
+          {/* Wallpaper + Notepad window + Taskbar */}
+          <div class="hr-desk">
+            {/* Control banner at top edge (slides down then folds into 4px red tab) */}
+            <div class="hr-banner" data-hero-banner data-state="hidden">
+              <div class="hr-banner__tab"></div>
+              <div class="hr-banner__pill">
+                <span class="hr-banner__txt">{c.banner}</span>
+                <span class="hr-banner__tm mono" data-hero-timer>00:01</span>
+                <span class="hr-banner__stop">{c.bannerAction}</span>
+              </div>
+            </div>
+
+            {/* Viewer badge top-right */}
+            <div class="hr-badge" data-hero-badge>{c.badge}</div>
+
+            {/* Notepad window */}
+            <div class="hr-notepad">
+              <div class="hr-notepad__bar">
+                <span class="hr-notepad__title">{c.desktop.notepadTitle}</span>
+              </div>
+              <div class="hr-notepad__body">{c.desktop.notepadLines.join('\n')}</div>
+            </div>
+
+            {/* Taskbar */}
+            <div class="hr-taskbar">
+              <span class="hr-taskbar__icons"></span>
+              <span class="hr-taskbar__clock mono">{c.desktop.clock}</span>
+            </div>
+          </div>
+
+          {/* 16x16 macroblock lattice canvas */}
+          <canvas class="hero__blocks" data-hero-blocks></canvas>
+        </div>
+
+        {/* Packet dot traveling from remote desktop to terminal card */}
+        <span class="hero__packet" data-hero-packet aria-hidden="true"></span>
+
+        {/* Overlapping Agent terminal card */}
+        <div class="win hero__term" data-hero-term>
+          <div class="win__bar">
+            <span class="win__title">{c.termTitle}</span>
+          </div>
+          <div class="term hero__term-body" data-lenis-prevent>
+            <span class="t-in"><span data-hero-cmd data-cmd={c.termCommand}>{c.termCommand}</span><span class="hero__caret" data-hero-caret aria-hidden="true"></span></span>
+            {c.termOut.map((line) => <span class="t-out" data-hero-out>{line}</span>)}
+            <span class="hero__exit mono" data-hero-exit>{c.exitChip}</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Controls & Illustration Tag under the composite */}
+      <div class="hero__caption">
+        <Tag kind="illustration" lang={lang} />
+        <button
+          type="button"
+          class="btn btn--sm btn--ghost hero__ctl"
+          data-hero-ctl
+          data-mode="pause"
+          data-label-pause={c.pause}
+          data-label-resume={c.resume}
+          data-label-replay={c.replay}
+          aria-pressed="false"
+        >
+          <span class="hero__ctl-ic hero__ctl-ic--pause"><Icon name="pause" size={14} /></span>
+          <span class="hero__ctl-ic hero__ctl-ic--play"><Icon name="play" size={14} /></span>
+          <span class="hero__ctl-ic hero__ctl-ic--replay"><Icon name="replay" size={14} /></span>
+          <span data-label>{c.pause}</span>
+        </button>
+      </div>
+
+      <span class="visually-hidden" aria-live="polite" data-hero-live data-arrived={c.live.arrived} data-done={c.live.done}></span>
+    </div>
+  </div>
+
+  {/* Row 2: 4-cell proof strip across 12 columns */}
+  <div class="container--wide hero__proof">
+    <dl class="hero__stats">
+      {
+        c.stats.map((st, idx) => (
+          <div class="hero__stat">
+            <dt class="hero__stat-val" data-rc-size={idx === 2 ? 'windows' : undefined}>
+              {idx === 2 ? fill(st.value, { size: winSize }) : st.value}
+            </dt>
+            <dd class="hero__stat-lbl">{st.label}</dd>
+          </div>
+        ))
+      }
+    </dl>
+  </div>
+</section>
+
+<script>
+  import './hero.ts';
+</script>
+
+<style>
+  .hero {
+    min-height: min(100svh, 980px);
+    padding-top: calc(var(--nav-h) + 32px);
+    padding-bottom: clamp(48px, 5vw, 72px);
+    overflow-x: clip;
+  }
+
+  .hero__grid {
+    display: grid;
+    gap: 40px;
+    align-items: center;
+  }
+
+  /* Left copy column -------------------------------------------------------------------------- */
+  .hero__copy {
+    display: grid;
+    justify-items: start;
+    gap: 20px;
+    min-width: 0;
+  }
+
+  .hero__h1 {
+    font-size: var(--fs-display);
+    line-height: var(--lh-display);
+    font-weight: var(--fw-display);
+    letter-spacing: var(--tr-display);
+    color: var(--text);
+    text-wrap: balance;
+  }
+
+  :lang(en) .hero__h1 {
+    font-size: clamp(2.375rem, 1.2rem + 3vw, 4.15rem);
+  }
+
+  .hero__sub {
+    color: var(--dim);
+    max-width: 34em;
+  }
+
+  :lang(en) .hero__sub {
+    max-width: 50ch;
+  }
+
+  .hero__actions {
+    display: grid;
+    justify-items: start;
+    gap: 14px;
+    width: 100%;
+    padding-top: 4px;
+  }
+
+  .hero__demo-wrap {
+    display: grid;
+    justify-items: start;
+    gap: 6px;
+  }
+
+  .hero__all-link {
+    padding-inline: 0;
+    height: 28px;
+  }
+
+  .hero__meta {
+    color: var(--dim);
+    font-size: .8125rem;
+  }
+
+  /* Right composite --------------------------------------------------------------------------- */
+  .hero__visual {
+    --front-w: calc(100vw - 2 * var(--gutter));
+    --bezel: 8px;
+    --inner-w: calc(var(--front-w) - var(--bezel) * 2);
+    --inner-h: calc(var(--inner-w) * 600 / 920);
+    position: relative;
+    min-width: 0;
+  }
+
+  .hero__stage {
+    position: relative;
+    width: var(--front-w);
+    max-width: 100%;
+  }
+
+  /* Back screen (sky, hidden into box-shadow glow on < 768 px) */
+  .hero__back {
+    display: none;
+  }
+
+  /* Front screen (cobalt bezel, dark ink inner rect) */
+  .hero__front {
+    position: relative;
+    z-index: 2;
+    width: var(--front-w);
+    padding: var(--bezel);
+    border-radius: var(--r-5);
+    background: linear-gradient(135deg, #2563c9, #153b80);
+    box-shadow: var(--glow-local);
+  }
+
+  .hero__bezel-tab {
+    display: none;
+  }
+
+  .hero__front-inner {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 920 / 600;
+    border-radius: var(--r-3);
+    background: var(--ink);
+    overflow: hidden;
+  }
+
+  /* 920x600 em-scaled screen base (57.5em = 920px at 16px) */
+  .hero__screen {
+    font-size: calc(var(--inner-w) / 57.5);
+    line-height: 1.35;
+    user-select: none;
+  }
+
+  /* Lobby 1:1 replica ------------------------------------------------------------------------- */
+  .hero__lobby {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--chrome);
+    color: var(--text);
+    font-family: var(--font-sans);
+  }
+
+  .hl-titlebar {
+    flex: none;
+    height: 2em;
+    display: flex;
+    align-items: center;
+    gap: .5em;
+    padding-left: .75em;
+    font-size: 1em;
+  }
+
+  .hl-appicon {
+    width: 1em;
+    height: 1em;
+    flex: none;
+  }
+
+  .hl-apptitle {
+    font-size: .75em;
+    color: var(--dim);
+  }
+
+  .hl-winbtns {
+    margin-left: auto;
+    width: 8.625em;
+    height: 100%;
+    background: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 138 32' fill='none' stroke='%238f939b' stroke-width='1.1'><path d='M18 16h10M64 11.5h9v9h-9zM110 11.5l9 9M119 11.5l-9 9'/></svg>") center / contain no-repeat;
+  }
+
+  .hl-body {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+  }
+
+  .hl-pane {
+    width: 14.75em;
+    flex: none;
+    padding: .5em .75em .875em;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .hl-me {
+    display: flex;
+    align-items: center;
+    gap: .75em;
+    padding: .5em;
+    margin-bottom: .75em;
+  }
+
+  .hl-me-av {
+    width: 2.25em;
+    height: 2.25em;
+    border-radius: .5em;
+    background: var(--accent-bg);
+    color: var(--link);
+    display: grid;
+    place-items: center;
+    flex: none;
+  }
+
+  .hl-me-av :global(svg) {
+    width: 1.125em;
+    height: 1.125em;
+  }
+
+  .hl-me-txt {
+    display: grid;
+    gap: .15em;
+    min-width: 0;
+  }
+
+  .hl-me-nm {
+    font-size: 1em;
+    font-weight: 700;
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+
+  .hl-me-st {
+    display: flex;
+    align-items: center;
+    gap: .375em;
+    font-size: .75em;
+    color: var(--dim);
+  }
+
+  .hl-me-st::before {
+    content: "";
+    width: .58em;
+    height: .58em;
+    border-radius: 50%;
+    background: var(--green);
+    flex: none;
+  }
+
+  .hl-nav {
+    display: flex;
+    align-items: center;
+    gap: .75em;
+    height: 2.25em;
+    padding: 0 .75em;
+    border-radius: .375em;
+    margin-bottom: .125em;
+    position: relative;
+    font-size: .875em;
+    color: var(--text);
+  }
+
+  .hl-nav :global(svg) {
+    width: 1em;
+    height: 1em;
+    color: var(--dim);
+    flex: none;
+  }
+
+  .hl-nav--on {
+    background: rgb(255 255 255 / .068);
+  }
+
+  .hl-nav--on::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: .625em;
+    width: .1875em;
+    height: 1em;
+    border-radius: 2px;
+    background: var(--accent);
+  }
+
+  .hl-nav--on :global(svg) {
+    color: var(--text);
+  }
+
+  .hl-nav-cnt {
+    margin-left: auto;
+    font-size: .857em;
+    color: var(--dim);
+  }
+
+  .hl-relays {
+    margin-top: auto;
+    padding: .5em;
+    font-size: .75em;
+    color: var(--dim);
+  }
+
+  .hl-relays-h {
+    margin-bottom: .33em;
+  }
+
+  .hl-relay-row {
+    display: flex;
+    align-items: center;
+    gap: .66em;
+    height: 1.83em;
+    color: var(--text);
+  }
+
+  .hl-relay-row::before {
+    content: "";
+    width: .58em;
+    height: .58em;
+    border-radius: 50%;
+    flex: none;
+    background: var(--gone);
+  }
+
+  .hl-relay-row--on::before {
+    background: var(--green);
+  }
+
+  .hl-relay-nm {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .hl-relay-st {
+    margin-left: auto;
+    color: var(--dim);
+    flex: none;
+  }
+
+  .hl-content {
+    flex: 1;
+    min-width: 0;
+    padding: 1.375em 1.75em 1em;
+    background: var(--layer);
+    border-top-left-radius: .5em;
+    border-top: 1px solid rgb(255 255 255 / .047);
+    border-left: 1px solid rgb(255 255 255 / .047);
+    overflow: hidden;
+  }
+
+  .hl-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: .875em;
+  }
+
+  .hl-h1 {
+    font-size: 1.375em;
+    font-weight: 700;
+    line-height: 1.2;
+  }
+
+  .hl-copycode {
+    display: inline-flex;
+    align-items: center;
+    gap: .45em;
+    height: 2.3em;
+    padding: 0 .9em;
+    border-radius: .46em;
+    background: rgb(255 255 255 / .063);
+    border: 1px solid rgb(255 255 255 / .05);
+    font-size: .8125em;
+    color: var(--text);
+    white-space: nowrap;
+  }
+
+  .hl-copycode :global(svg) {
+    width: 1em;
+    height: 1em;
+    color: var(--dim);
+  }
+
+  .hl-paste {
+    display: flex;
+    align-items: center;
+    gap: .625em;
+    height: 2.625em;
+    padding: 0 .875em;
+    margin-bottom: 1.125em;
+    border-radius: .5em;
+    background: rgb(255 255 255 / .04);
+    border: 1px solid rgb(255 255 255 / .068);
+    color: var(--faint);
+    font-size: .875em;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  .hl-paste :global(svg) {
+    width: 1em;
+    height: 1em;
+    color: var(--dim);
+    flex: none;
+  }
+
+  .hl-groups {
+    display: grid;
+    gap: 1.1em;
+  }
+
+  .hl-sh {
+    display: flex;
+    align-items: center;
+    gap: .5em;
+    padding: 0 .25em .45em;
+  }
+
+  .hl-sh-t {
+    font-size: .8125em;
+    font-weight: 700;
+    color: var(--text);
+  }
+
+  .hl-sh-n {
+    font-size: .75em;
+    color: var(--dim);
+  }
+
+  .hl-rows {
+    border-radius: var(--r-4);
+    overflow: hidden;
+  }
+
+  /* Remote desktop (sibling of front screen, sits directly over front inner rect) ---------- */
+  .hero__remote {
+    position: absolute;
+    left: var(--bezel);
+    top: var(--bezel);
+    width: var(--inner-w);
+    height: var(--inner-h);
+    border-radius: var(--r-3);
+    overflow: hidden;
+    z-index: 1;
+    opacity: 0;
+    transform-origin: top left;
+    pointer-events: none;
+    will-change: transform, opacity;
+  }
+
+  .hr-desk {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    background: linear-gradient(160deg, #7db8ff 0%, #3b7fe0 55%, #153b80 100%);
+    overflow: hidden;
+  }
+
+  /* Control banner: slides down from top edge, then folds into a 4px red tab */
+  .hr-banner {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 6;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    pointer-events: none;
+  }
+
+  .hr-banner__tab {
+    position: absolute;
+    top: 0;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 4em;
+    height: 4px;
+    border-radius: 0 0 3px 3px;
+    background: var(--red);
+    opacity: 0;
+    transition: opacity var(--dur-state) var(--ease-ui);
+  }
+
+  .hr-banner__pill {
+    display: flex;
+    align-items: center;
+    gap: .625em;
+    height: 2.375em;
+    padding: 0 .5em 0 .875em;
+    border-radius: 0 0 .75em .75em;
+    background: var(--chrome);
+    border: 1px solid #3a3c42;
+    border-top: 0;
+    box-shadow: 0 8px 24px rgb(0 0 0 / .45);
+    white-space: nowrap;
+    font-size: .875em;
+    transition: transform 240ms var(--ease-ui), opacity 200ms var(--ease-ui);
+  }
+
+  .hr-banner[data-state="folded"] .hr-banner__pill {
+    transform: translateY(-120%);
+    opacity: 0;
+  }
+
+  .hr-banner[data-state="folded"] .hr-banner__tab {
+    opacity: 1;
+  }
+
+  .hr-banner__pill::before {
+    content: "";
+    width: .5em;
+    height: .5em;
+    border-radius: 50%;
+    background: var(--red);
+    flex: none;
+  }
+
+  .hr-banner__txt {
+    color: var(--text);
+  }
+
+  .hr-banner__tm {
+    color: var(--dim);
+  }
+
+  .hr-banner__stop {
+    display: inline-flex;
+    align-items: center;
+    height: 1.625em;
+    padding: 0 .625em;
+    border-radius: .375em;
+    background: #343539;
+    color: var(--danger);
+    font-size: .92em;
+  }
+
+  /* Viewer badge top-right */
+  .hr-badge {
+    position: absolute;
+    top: .875em;
+    right: .875em;
+    z-index: 5;
+    display: inline-flex;
+    align-items: center;
+    gap: .45em;
+    height: 2em;
+    padding: 0 .75em;
+    border-radius: var(--r-pill);
+    background: rgb(11 26 54 / .78);
+    border: 1px solid rgb(255 255 255 / .14);
+    color: var(--text);
+    font-size: .8125em;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .hr-badge::before {
+    content: "";
+    width: .45em;
+    height: .45em;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: var(--glow-direct);
+    flex: none;
+  }
+
+  /* Notepad window (left 14%, top 12%, 56% x 52%) */
+  .hr-notepad {
+    position: absolute;
+    left: 14%;
+    top: 12%;
+    width: 56%;
+    height: 52%;
+    display: flex;
+    flex-direction: column;
+    border-radius: .625em;
+    background: #1d2026;
+    border: 1px solid rgb(255 255 255 / .12);
+    box-shadow: 0 18px 40px rgb(0 0 0 / .42);
+    overflow: hidden;
+  }
+
+  .hr-notepad__bar {
+    flex: none;
+    height: 2.125em;
+    display: flex;
+    align-items: center;
+    padding: 0 .75em;
+    background: #252830;
+    border-bottom: 1px solid rgb(255 255 255 / .06);
+  }
+
+  .hr-notepad__title {
+    font-size: .8125em;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .hr-notepad__bar::after {
+    content: "";
+    margin-left: auto;
+    width: 3.5em;
+    height: .75em;
+    opacity: .45;
+    background:
+      linear-gradient(var(--dim), var(--dim)) 0 50% / .65em 1px no-repeat,
+      linear-gradient(var(--dim), var(--dim)) 50% 50% / .6em .6em no-repeat;
+  }
+
+  .hr-notepad__body {
+    flex: 1;
+    padding: 1em 1.125em;
+    color: #e6e7ea;
+    font-size: .875em;
+    line-height: 1.7;
+    white-space: pre-wrap;
+  }
+
+  /* Taskbar (48 / 600 = 8% high) */
+  .hr-taskbar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 8%;
+    background: rgb(11 26 54 / .72);
+    border-top: 1px solid rgb(255 255 255 / .1);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 1.25em;
+  }
+
+  .hr-taskbar__icons {
+    width: 11.375em;
+    height: 1.375em;
+    background: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 182 22'><rect x='0' y='0' width='22' height='22' rx='5' fill='%237db8ff' fill-opacity='.55' stroke='%23ffffff' stroke-opacity='.16'/><rect x='32' y='0' width='22' height='22' rx='5' fill='%23ffffff' fill-opacity='.22' stroke='%23ffffff' stroke-opacity='.12'/><rect x='64' y='0' width='22' height='22' rx='5' fill='%23ffffff' fill-opacity='.22' stroke='%23ffffff' stroke-opacity='.12'/><rect x='96' y='0' width='22' height='22' rx='5' fill='%23ffffff' fill-opacity='.22' stroke='%23ffffff' stroke-opacity='.12'/><rect x='128' y='0' width='22' height='22' rx='5' fill='%23ffffff' fill-opacity='.22' stroke='%23ffffff' stroke-opacity='.12'/><rect x='160' y='0' width='22' height='22' rx='5' fill='%23ffffff' fill-opacity='.22' stroke='%23ffffff' stroke-opacity='.12'/></svg>") center / contain no-repeat;
+  }
+
+  .hr-taskbar__clock {
+    position: absolute;
+    right: 1.25em;
+    font-size: .8125em;
+    color: var(--text);
+  }
+
+  /* Macroblock canvas over remote desktop */
+  .hero__blocks {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 8;
+    pointer-events: none;
+    opacity: 0;
+  }
+
+  /* Packet transfer dot */
+  .hero__packet {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    background: var(--sky);
+    box-shadow: 0 0 10px var(--sky);
+    z-index: 12;
+    pointer-events: none;
+    opacity: 0;
+  }
+
+  /* Touch double-tap white ripple */
+  :global(.hero__ripple) {
+    position: absolute;
+    width: 28px;
+    height: 28px;
+    margin: -14px 0 0 -14px;
+    border-radius: 50%;
+    border: 2px solid #fff;
+    background: rgb(255 255 255 / .22);
+    pointer-events: none;
+    z-index: 12;
+    opacity: 0;
+    transform: scale(0.4);
+  }
+
+  :global(.hero__ripple.is-active) {
+    animation: hero-ripple 420ms var(--ease-ui) forwards;
+  }
+
+  @keyframes hero-ripple {
+    0% {
+      opacity: .9;
+      transform: scale(.4);
+    }
+    100% {
+      opacity: 0;
+      transform: scale(1.7);
+    }
+  }
+
+  /* Overlapping terminal card (hidden at rest / SSR; revealed in beat 2 or reduced-motion end state) */
+  .hero__term {
+    position: relative;
+    z-index: 9;
+    width: 100%;
+    margin-top: 16px;
+    opacity: 0;
+    transform: translate3d(0, 12px, 0);
+    pointer-events: none;
+  }
+
+  .hero__term-body {
+    gap: 4px;
+    overflow-x: auto;
+  }
+
+  .hero__caret {
+    display: inline-block;
+    width: 7px;
+    height: 1.05em;
+    margin-left: 2px;
+    vertical-align: -2px;
+    background: var(--sky);
+  }
+
+  .hero__exit {
+    align-self: flex-end;
+    display: inline-flex;
+    align-items: center;
+    margin-top: 6px;
+    height: 22px;
+    padding-inline: 8px;
+    border-radius: var(--r-pill);
+    background: rgb(63 185 80 / .16);
+    border: 1px solid rgb(63 185 80 / .42);
+    color: var(--exit-ok);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  /* Caption & pause button under composite */
+  .hero__caption {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-top: 14px;
+  }
+
+  .hero__ctl-ic {
+    display: none;
+  }
+
+  .hero__ctl[data-mode="pause"] .hero__ctl-ic--pause,
+  .hero__ctl[data-mode="play"] .hero__ctl-ic--play,
+  .hero__ctl[data-mode="replay"] .hero__ctl-ic--replay {
+    display: block;
+  }
+
+  :global(html.no-js) .hero__ctl,
+  :global(html[data-motion="reduce"]) .hero__ctl {
+    display: none;
+  }
+
+  :global(html[data-motion="reduce"]) .hero__lobby {
+    opacity: 0;
+  }
+
+  :global(html[data-motion="reduce"]) .hero__remote {
+    z-index: 4;
+    opacity: 1;
+  }
+
+  :global(html[data-motion="reduce"]) .hero__back {
+    opacity: 0.4;
+  }
+
+  :global(html[data-motion="reduce"]) .hr-banner {
+    opacity: 1;
+    transform: none;
+  }
+
+  :global(html[data-motion="reduce"]) .hr-banner__pill {
+    opacity: 0;
+  }
+
+  :global(html[data-motion="reduce"]) .hr-banner__tab {
+    opacity: 1;
+  }
+
+  :global(html[data-motion="reduce"]) .hero__term {
+    opacity: 1;
+    transform: none;
+    pointer-events: auto;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .hero__ctl {
+      display: none;
+    }
+
+    .hero__lobby {
+      opacity: 0;
+    }
+
+    .hero__remote {
+      z-index: 4;
+      opacity: 1;
+    }
+
+    .hero__back {
+      opacity: 0.4;
+    }
+
+    .hr-banner {
+      opacity: 1;
+      transform: none;
+    }
+
+    .hr-banner__pill {
+      opacity: 0;
+    }
+
+    .hr-banner__tab {
+      opacity: 1;
+    }
+
+    .hero__term {
+      opacity: 1;
+      transform: none;
+      pointer-events: auto;
+    }
+  }
+
+  /* Proof strip ------------------------------------------------------------------------------- */
+  .hero__proof {
+    margin-top: clamp(40px, 5vw, 64px);
+    padding-top: 28px;
+    border-top: 1px solid var(--hair-1);
+  }
+
+  .hero__stats {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 24px 0;
+  }
+
+  .hero__stat {
+    display: grid;
+    align-content: start;
+    gap: 6px;
+    padding-inline: 10px;
+    border-left: 1px solid var(--hair-1);
+  }
+
+  .hero__stat:nth-child(odd) {
+    padding-left: 0;
+    border-left: 0;
+  }
+
+  .hero__stat-val {
+    font-size: var(--fs-stat);
+    line-height: var(--lh-stat);
+    font-weight: var(--fw-stat);
+    letter-spacing: var(--tr-stat);
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .hero__stat-lbl {
+    font-size: var(--fs-small);
+    line-height: var(--lh-small);
+    color: var(--dim);
+  }
+
+  /* Mobile < 768 px: flat front screen + sky corner shadow ------------------------------------ */
+  @media (width < 768px) {
+    .hero__front {
+      box-shadow: 24px -24px 0 -8px rgb(125 184 255 / .35), var(--glow-local);
+    }
+
+    .hero__copy :global(.hero__demo-btn),
+    .hero__copy .hero__demo-wrap {
+      width: 100%;
+    }
+  }
+
+  /* Tablet 768 - 1023 px: centred composite, back screen visible, terminal full width below --- */
+  @media (width >= 768px) {
+    .hero__visual {
+      --front-w: 640px;
+      --bezel: 14px;
+      --inner-w: calc(var(--front-w) - var(--bezel) * 2);
+      --inner-h: calc(var(--inner-w) * 600 / 920);
+      margin-inline: auto;
+      padding-top: calc(var(--front-w) * 600 / 920 * 0.24);
+    }
+
+    .hero__front {
+      border-radius: var(--r-6);
+    }
+
+    .hero__bezel-tab {
+      display: block;
+      position: absolute;
+      left: 20px;
+      top: 4px;
+      width: 28px;
+      height: 6px;
+      border-radius: 3px;
+      background: var(--sky);
+    }
+
+    .hero__back {
+      display: block;
+      position: absolute;
+      left: calc(var(--front-w) * 0.22);
+      top: calc(var(--front-w) * 600 / 920 * -0.24);
+      width: calc(var(--front-w) * 0.89);
+      height: calc((var(--front-w) * 600 / 920 + var(--bezel) * 2) * 0.86);
+      padding: var(--bezel);
+      border-radius: var(--r-6);
+      background: var(--sky);
+      box-shadow: var(--glow-remote);
+      z-index: 0;
+    }
+
+    .hero__back-inner {
+      width: 100%;
+      height: 100%;
+      border-radius: var(--r-3);
+      background: rgb(255 255 255 / .45);
+      overflow: hidden;
+      position: relative;
+    }
+
+    .hero__back-preview {
+      width: 100%;
+      height: 100%;
+      background: linear-gradient(160deg, rgb(125 184 255 / .7), rgb(59 127 224 / .65) 55%, rgb(21 59 128 / .7));
+      filter: blur(6px);
+      transform: scale(1.06);
+      position: relative;
+    }
+
+    .hero__back-win {
+      position: absolute;
+      left: 14%;
+      top: 12%;
+      width: 56%;
+      height: 52%;
+      border-radius: 8px;
+      background: rgb(29 32 38 / .8);
+    }
+
+    .hero__back-bar {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 8%;
+      background: rgb(11 26 54 / .72);
+    }
+
+    .hero__stats {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0;
+    }
+
+    .hero__stat {
+      padding-inline: 24px;
+      border-left: 1px solid var(--hair-1);
+    }
+
+    .hero__stat:nth-child(odd) {
+      padding-left: 24px;
+      border-left: 1px solid var(--hair-1);
+    }
+
+    .hero__stat:first-child,
+    .hero__stat:first-child:nth-child(odd) {
+      padding-left: 0;
+      border-left: 0;
+    }
+
+    .hero__stat:last-child {
+      padding-right: 0;
+    }
+  }
+
+  /* Desktop >= 1024 px: 12 cols, copy cols 1-5, composite cols 6-12 bleeding right ---------- */
+  @media (width >= 1024px) {
+    .hero {
+      padding-top: calc(var(--nav-h) + 32px);
+    }
+
+    .hero__grid {
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      gap: var(--grid-gap);
+      align-items: center;
+    }
+
+    .hero__copy {
+      grid-column: 1 / 6;
+    }
+
+    .hero__demo-caveat {
+      max-width: calc(100% - 36px);
+    }
+
+    .hero__visual {
+      grid-column: 6 / 13;
+      margin-inline: 0;
+      --front-w: clamp(600px, 52.5vw, 880px);
+      padding-top: calc(var(--front-w) * 600 / 920 * 0.18);
+      padding-bottom: 0;
+    }
+
+    .hero__term {
+      position: absolute;
+      left: -48px;
+      bottom: -56px;
+      width: min(560px, 42vw);
+      margin-top: 0;
+    }
+
+    .hero__term-body {
+      font-size: clamp(11.5px, .82vw, 13px);
+      padding: 12px 14px;
+    }
+
+    .hero__caption {
+      width: min(var(--front-w), calc(100% - 12px));
+      margin-top: 72px;
+      padding-left: 0;
+      justify-content: space-between;
+    }
+
+    .hero__proof {
+      margin-top: clamp(28px, 3vw, 44px);
+    }
+  }
+
+  @media (width >= 1024px) and (width < 1280px) {
+    .hero__term {
+      left: 0;
+      width: min(460px, 44vw);
+    }
+
+    .hero__term-body {
+      font-size: 11px;
+      padding: 10px 12px;
+    }
+  }
+</style>

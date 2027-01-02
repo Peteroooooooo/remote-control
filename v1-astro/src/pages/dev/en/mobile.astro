@@ -1,0 +1,13 @@
+---
+// Dev-only isolation page: renders one section alone so a broken sibling cannot block it.
+// Deleted (or excluded) before release.
+import Base from '../../../layouts/Base.astro';
+import Nav from '../../../components/Nav.astro';
+import Section from '../../../sections/mobile/Mobile.astro';
+import { getReleases } from '../../../lib/release.ts';
+const release = await getReleases();
+---
+<Base lang="en" release={release}>
+  <Nav lang="en" release={release} />
+  <main id="main" tabindex="-1"><Section lang="en" release={release} /></main>
+</Base>

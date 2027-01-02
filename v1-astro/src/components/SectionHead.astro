@@ -1,0 +1,50 @@
+---
+// Section heading block (DESIGN.md 2.8): label, <h2 id="{id}-h">, optional lead.
+// Each of the three carries data-reveal. `title` and `lead` go through rich(), so backticks in
+// copy strings become <code>.
+//   <SectionHead id="relay" label={c.label} title={c.title} lead={c.lead} />
+// Optional: `align="center"`, `class` for the wrapper; a default slot renders after the lead.
+import { rich } from '../lib/i18n.ts';
+
+interface Props {
+  id: string;
+  label: string;
+  title: string;
+  lead?: string;
+  align?: 'start' | 'center';
+  class?: string;
+}
+
+const { id, label, title, lead, align = 'start', class: className } = Astro.props;
+---
+
+<header class:list={['section-head', `section-head--${align}`, className]}>
+  <p class="label" data-reveal>{label}</p>
+  <h2 class="h2" id={`${id}-h`} data-reveal set:html={rich(title)} />
+  {lead && <p class="lead" data-reveal set:html={rich(lead)} />}
+  <slot />
+</header>
+
+<style>
+  .section-head {
+    display: grid;
+    justify-items: start;
+    gap: var(--space-4);
+    max-width: 52rem;
+    margin-bottom: clamp(2.5rem, 1.5rem + 3vw, 4.5rem);
+  }
+
+  .section-head .h2 {
+    margin-top: calc(var(--space-1) * -1);
+  }
+
+  .section-head .lead {
+    margin-top: var(--space-2);
+  }
+
+  .section-head--center {
+    justify-items: center;
+    margin-inline: auto;
+    text-align: center;
+  }
+</style>

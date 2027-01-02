@@ -1,0 +1,58 @@
+.skill-guide {
+  width: min(640px, calc(100vw - 24px)); max-width: none; max-height: 90dvh;
+  border-radius: 26px; border: 1px solid var(--line); padding: 0;
+  box-shadow: var(--shadow); background: var(--bg); color: var(--text);
+}
+.skill-guide::backdrop { background: #06132480; backdrop-filter: blur(9px); }
+html:has(.skill-guide[open]) { overflow: hidden; }
+.guide-sheet { position: relative; padding: clamp(18px, 4.5vw, 34px); }
+.guide-sheet > small { font-size: 13px; color: var(--blue); font-weight: 600; }
+.guide-sheet h3 { font-size: clamp(19px, 4.5vw, 27px); line-height: 1.24; letter-spacing: -.032em; margin: 6px 30px 20px 0; text-wrap: balance; }
+.guide-sheet button { background: none; border: 0; padding: 0; }
+.guide-sheet .guide-close { position: absolute; top: 12px; right: 12px; border-radius: 50%; background: var(--surface); width: 40px; height: 40px; font-size: 22px; }
+.guide-window {
+  display: grid; grid-template-columns: 28% 1fr; gap: 10px;
+  position: relative; padding: clamp(10px, 2vw, 20px);
+  border: 1px solid var(--line); border-radius: 18px;
+  font-size: 14px; background: linear-gradient(165deg, #d8e8fc, #f7efe9);
+  box-shadow: inset 0 1px 2px #fff2;
+}
+:root[data-theme=dark] .guide-window { background: linear-gradient(155deg, #143341, #121a30 70%, #282637); }
+.guide-title { grid-column: span 2; display: flex; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); }
+.guide-title img { width: 18px; height: 18px; }
+.guide-sidebar { display: grid; gap: 4px; align-content: flex-start; padding-top: 26px; }
+.guide-sidebar > * { display: grid; place-items: center; height: 40px; border-radius: 12px; }
+[data-guide-step="0"] .guide-sidebar > span:first-child, .guide-sheet:not([data-guide-step="0"]) .guide-plugins { box-shadow: 0 3px 10px #0b224711; background: var(--surface-strong); }
+.guide-main { display: grid; gap: 6px; min-width: 0; }
+.guide-main > strong { font-size: 16px; line-height: 20px; }
+.guide-main > div { padding: 0 14px; display: flex; align-items: center; gap: 9px; height: 42px; border-radius: 12px; background: var(--surface); }
+.guide-main > div:last-child { height: 70px; }
+.guide-main i { display: block; width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
+.guide-plugin { justify-content: space-between; animation: rise .4s var(--ease); }
+.guide-plugin small { display: block; font-size: 11px; color: var(--muted); margin-top: 4px; }
+.guide-plugin .guide-install, .guide-actions .guide-start { background: #2e5180; color: white; border-radius: 10px; padding: 9px 16px; }
+.guide-ready { color: #087152; animation: rise .36s var(--ease); white-space: nowrap; }
+:root[data-theme=dark] .guide-ready { color: #82ecbe; }
+.guide-plugins:hover, .guide-plugin .guide-install:hover, .guide-actions .guide-start:hover { filter: brightness(1.12); }
+.guide-plugins, .guide-install { position: relative; }
+[data-guide-step="0"] .guide-plugins { box-shadow: inset 0 0 0 1.5px var(--blue-2); color: var(--blue); font-weight: 650; }
+.guide-pointer {
+  position: absolute; width: 21px; left: 72%; top: 68%; z-index: 1;
+  animation: point-action 2.3s var(--ease) infinite; pointer-events: none;
+  filter: drop-shadow(0 4px 3px #06173344);
+}
+@keyframes point-action { from { opacity: 0; transform: translate(20px, 22px); } 30%,65% { opacity: 1; transform: none; } 53% { transform: scale(.8); } to { opacity: 0; } }
+.guide-sheet p { display: flex; gap: 14px; font-size: 15px; line-height: 1.7; margin-top: 20px; }
+.guide-sheet p span { font-weight: 600; color: var(--blue); white-space: nowrap; }
+.guide-actions { margin-top: 18px; display: flex; justify-content: flex-end; align-items: center; gap: 22px; font-size: 14px; }
+@media (max-width: 520px) {
+  .guide-window { font-size: 12px; grid-template-columns: 25% 1fr; gap: 7px; }
+  .guide-main > div { padding-inline: 8px; gap: 5px; }
+  .guide-main > strong { font-size: 14px; }
+  .guide-plugin small { display: none; }
+  .guide-plugin .guide-install { padding: 9px; }
+  .guide-sheet p { font-size: 14px; }
+  .guide-actions { font-size: 13px; gap: 12px; }
+  .guide-actions .guide-start { padding-inline: 10px; }
+  .guide-pointer { width: 16px; top: 74%; }
+}
