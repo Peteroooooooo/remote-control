@@ -1,16 +1,18 @@
 # Remote Control Website Versions (`v1` – `v5`)
 
-本分支存放 Remote Control 官网从早期到当前的 5 个完整源码版本（已排除 `node_modules`、`dist` 与本地测试截图 `artifacts`），方便对比和接手继续优化。
+> **参考建议**：**仅推荐参考 `v2-master/` 与 `v5-latest/`**。其余版本（`v1-astro/`、`v3-redesign/`、`v4-unbox/`）仅作历史归档，**请勿参考**。
+
+本分支存放 Remote Control 官网从早期到当前的 5 个完整源码版本（已排除 `node_modules`、`dist` 与本地测试截图 `artifacts`）。
 
 ## 版本列表
 
-| 目录 | 技术栈 | 来源 | 说明 |
-|---|---|---|---|
-| `v1-astro/` | Astro | 早期独立项目 | 2026 年 12 月初的 Astro 版本（含 `DESIGN.md`、`ARCHITECTURE.md`） |
-| `v2-master/` | Vite + React 19 | `master` (`3d3b629`) | Vite + React 早期版（含 AgentScenario 多机与 MiraMotionField 动画） |
-| `v3-redesign/` | Vite + React 19 | `redesign` (`e79d4ac`) | 去方框改版前的原版快照（画质演示、卡片式传文件/游戏、Bento 网络区、卡片下载中心） |
-| `v4-unbox/` | Vite + React 19 | `redesign-unbox` (`4752f15`) | 「去方框」整体改版（交替设备图文、文件飞行弧线、整宽路线图、隐私屏拖动对比、细线下载栏、底部一行开源链接） |
-| `v5-latest/` | Vite + React 19 | `redesign-unbox` 最新工作区 | 在 `v4-unbox` 基础上继续迭代的最新版本（新增 `MobileDemo`、`ScreenshotLens`、`CopyButton` 及 SVG 插画等） |
+| 目录 | 参考建议 | 技术栈 | 来源 | 说明 |
+|---|---|---|---|---|
+| `v5-latest/` | **推荐参考** | Vite + React 19 | `redesign-unbox` 最新工作区 | 当前最新迭代版（在去方框版基础上新增 `MobileDemo`、`ScreenshotLens`、`CopyButton` 及 SVG 插画等） |
+| `v2-master/` | **推荐参考** | Vite + React 19 | `master` (`3d3b629`) | Vite + React 早期版（含 AgentScenario 多机与 MiraMotionField 动画） |
+| `v4-unbox/` | 请勿参考 | Vite + React 19 | `redesign-unbox` (`4752f15`) | 历史中间版本（已被 `v5-latest` 替代，请勿参考） |
+| `v3-redesign/` | 请勿参考 | Vite + React 19 | `redesign` (`e79d4ac`) | 去方框改版前的卡片布局历史快照（请勿参考） |
+| `v1-astro/` | 请勿参考 | Astro | 早期独立项目 | 2026 年 12 月初的 Astro 历史版本（请勿参考） |
 
 ## 本地运行
 
@@ -18,7 +20,7 @@
 
 ```bash
 git clone -b website --single-branch https://github.com/Peteroooooooo/remote-control.git rc-website
-cd rc-website/v5-latest   # 或切换任意版本目录
+cd rc-website/v5-latest   # 或 cd rc-website/v2-master
 npm install
 npm run dev               # 本地预览
 npm run build             # 构建生产静态产物（输出到 dist/）
